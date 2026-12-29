@@ -1,21 +1,22 @@
 """実行操作の HTTP/WS 境界（ASGI のみ、対象通信なし）。"""
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 import json
 from pathlib import Path
 import threading
 
-import httpx
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from wscan import checkpoint as cp, phase_contract as pc, phase_runtime as runtime
+from wscan import checkpoint as cp, phase_api, phase_contract as pc, phase_runtime as runtime
 from wscan.monitor import MonitorServer
 
 BASE = "http://127.0.0.1:8765"
 CONFIG = {"url": "http://127.0.0.1/", "llm_provider": "none"}
 AUTH = {"Authorization": "Bearer fixture-token"}
+URL = "/api/v1/scans/scan/execution/commands"
+WS = "/ws?token=fixture-token"  # /ws は Cookie か ?token= だけで認証する
 
 
 def start_body():
@@ -274,7 +275,7 @@ def test_ws_shares_validation_receipts_and_connection_principal(server, live):
     principal = server._execution_principal()
     body = command(live, "refuse_boundary", phase_visit_id=conf.phase_visit_id,
                    confirmation_id=conf.confirmation_id)
-    with client(server).websocket_connect("/ws") as ws:
+    with client(server).websocket_connect(WS) as ws:
         ws_result(ws, "scan_snapshot")
         server.auth_token = "rotated-token"
         ws.send_json({"action": "execution_command", "scan_id": "scan", "command": body})
@@ -305,7 +306,7 @@ def test_ws_rejects_unauthenticated_and_foreign_origin(server, live, headers, co
     ({"config": {**CONFIG, "command_id": "old"}}, 400),
     ({**CONFIG, "command_id": "start-test", "start_intent": {}}, 400)])
 def test_ws_typed_start_uses_same_envelope_and_closed_capability(server, body, status):
-    with client(server).websocket_connect("/ws") as ws:
+    with client(server).websocket_connect(WS) as ws:
         ws_result(ws, "scan_snapshot")
         ws.send_json({"action": "start_scan", **body})
         result = ws_result(ws, "scan_rejected")
@@ -336,34 +337,25 @@ def test_parallel_commands_apply_once_and_keep_loop_responsive(server, live):
     live.fault_hook = slow
     body = command(live)
     revision = live.revision
-
-    async def run():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url=BASE,
-                                     headers=AUTH) as c:
-            first = asyncio.create_task(c.post("/api/v1/scans/scan/execution/commands", json=body))
-            second = None
-            try:
-                assert await asyncio.to_thread(entered.wait, 2)
-                second = asyncio.create_task(c.post("/api/v1/scans/scan/execution/commands", json=body))
-                assert (await asyncio.wait_for(c.get("/health"), 1)).status_code == 200
-            finally:
-                release.set()
-                results = await asyncio.gather(first, *([second] if second else []))
-            assert len(results) == 2
-            assert [r.status_code for r in results] == [200, 200]
-            assert results[0].json()["receipt"] == results[1].json()["receipt"]
-    asyncio.run(run())
+    with client(server) as c, ThreadPoolExecutor(3) as pool:
+        try:
+            first = pool.submit(c.post, URL, json=body)
+            assert entered.wait(2)
+            second = pool.submit(c.post, URL, json=body)
+            assert pool.submit(c.get, "/health").result(1).status_code == 200
+        finally:
+            release.set()
+        results = [first.result(3), second.result(3)]
+    assert [r.status_code for r in results] == [200, 200]
+    assert results[0].json()["receipt"] == results[1].json()["receipt"]
     assert live.revision == revision + 1
 
 
 def test_parallel_distinct_commands_do_not_overwrite_revision(server, live):
     body = command(live)
-    async def run():
-        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=server.app), base_url=BASE,
-                                     headers=AUTH) as c:
-            return await asyncio.gather(*[c.post("/api/v1/scans/scan/execution/commands", json=b)
-                for b in (body, {**body, "command_id": "other", "kind": "cancel"})])
-    results = asyncio.run(run())
+    with client(server) as c, ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda b: c.post(URL, json=b),
+                                (body, {**body, "command_id": "other", "kind": "cancel"})))
     assert sorted(r.status_code for r in results) == [200, 409]
     assert len(live.execution_state.receipts) == 2  # start と勝った操作だけ
 
@@ -397,48 +389,31 @@ def test_storage_ack_retry_reconciles_same_receipt_without_reapplication(server,
     assert live.fence_active()  # 再送照合は admission を再開しない
 
 
-def internal_start_client(tmp_path, validate, driver):
-    from wscan import phase_api
-    app = FastAPI()
-    owners = []
-    @app.post("/start")
-    async def start(body: dict):
-        from fastapi.responses import JSONResponse
-        owner, (payload, status) = await asyncio.to_thread(
-            phase_api.commit_start, body, output_base=tmp_path, principal="test-operator",
-            validate=validate, driver=driver)
-        if owner is not None:
-            owners.append(owner)
-        return JSONResponse(payload, status_code=status)
-    return TestClient(app, base_url=BASE), owners
+def typed(tmp_path, validate=lambda: None, driver=lambda _: None, body=None):
+    return phase_api.commit_start(body or start_body()["start_intent"], output_base=tmp_path,
+                                  principal="test-operator", validate=validate, driver=driver)
 
 
 def test_internal_start_validates_commits_then_dispatches_once_after_restart(tmp_path):
-    events = []
+    events, owners = [], []
     def validate():
         events.append("validate")
     def driver(owner):
         assert cp.load_checkpoint(owner.scan_dir).execution["receipts"]["start-test"]
+        owners.append(owner)
         events.append("driver")
-    c, owners = internal_start_client(tmp_path, validate, driver)
-    body = start_body()["start_intent"]
-    first = c.post("/start", json=body)
-    try:
-        assert first.status_code == 200, first.text
-        assert events == ["validate", "driver"]
-        owners[0].close()
-        restarted, _ = internal_start_client(tmp_path, validate, driver)
-        replay = restarted.post("/start", json=body)
-        assert replay.status_code == 200
-        assert replay.json()["receipt"] == first.json()["receipt"]
-        assert replay.json()["driver_dispatched"] is None
-        assert events == ["validate", "driver", "validate"]
-        assert len(list(tmp_path.glob("*/checkpoint.json"))) == 1
-        conflict = restarted.post("/start", json={**body, "config": {**CONFIG, "checks": ["xss"]}})
-        assert conflict.status_code == 409 and conflict.json()["reason_code"] == "command_id_conflict"
-    finally:
-        for owner in owners:
-            owner.close()
+    owner, (first, status) = typed(tmp_path, validate, driver)
+    assert status == 200 and owner is owners[0]
+    assert events == ["validate", "driver"]
+    owner.close()
+    replayed_owner, (replay, status) = typed(tmp_path, validate, driver)
+    assert status == 200 and replayed_owner is None
+    assert replay["receipt"] == first["receipt"] and replay["driver_dispatched"] is None
+    assert events == ["validate", "driver", "validate"]
+    assert len(list(tmp_path.glob("*/checkpoint.json"))) == 1
+    other = {**start_body()["start_intent"], "config": {**CONFIG, "checks": ["xss"]}}
+    _, (conflict, status) = typed(tmp_path, validate, driver, other)
+    assert status == 409 and conflict["reason_code"] == "command_id_conflict"
 
 
 def test_internal_start_crash_after_receipt_before_driver_never_launches_on_retry(tmp_path):
@@ -446,31 +421,156 @@ def test_internal_start_crash_after_receipt_before_driver_never_launches_on_retr
     def interrupted(_):
         events.append("before_driver")
         raise RuntimeError("interrupted")
-    c, owners = internal_start_client(tmp_path, lambda: None, interrupted)
-    try:
-        assert c.post("/start", json=start_body()["start_intent"]).status_code == 503
-        for owner in owners:
-            owner.close()
-        retry, _ = internal_start_client(tmp_path, lambda: None, lambda _: events.append("launched"))
-        result = retry.post("/start", json=start_body()["start_intent"])
-        assert result.status_code == 200
-        assert events == ["before_driver"]
-        assert len(list(tmp_path.glob("*/checkpoint.json"))) == 1
-    finally:
-        for owner in owners:
-            owner.close()
+    owner, (_, status) = typed(tmp_path, driver=interrupted)
+    assert owner is None and status == 503  # 書き手の lease は解放して返す
+    _, (_, status) = typed(tmp_path, driver=lambda _: events.append("launched"))
+    assert status == 200
+    assert events == ["before_driver"]
+    assert len(list(tmp_path.glob("*/checkpoint.json"))) == 1
 
 
 def test_internal_start_failed_validation_or_storage_has_no_driver(tmp_path, monkeypatch):
     events = []
     def fail(*args, **kwargs):
         raise OSError("private storage path")
-    c, _ = internal_start_client(tmp_path, lambda: pc.Rejection("approval_required", "denied"),
-                                 lambda _: events.append("driver"))
-    assert c.post("/start", json=start_body()["start_intent"]).status_code == 409
-    assert not list(tmp_path.iterdir())
+    driver = lambda _: events.append("driver")
+    _, (_, status) = typed(tmp_path, lambda: pc.Rejection("approval_required", "denied"), driver)
+    assert status == 409 and not list(tmp_path.iterdir())
     monkeypatch.setattr(cp, "save_checkpoint", fail)
-    c, _ = internal_start_client(tmp_path, lambda: None, lambda _: events.append("driver"))
-    result = c.post("/start", json=start_body()["start_intent"])
-    assert result.status_code == 503 and "private" not in result.text
+    _, (payload, status) = typed(tmp_path, driver=driver)
+    assert status == 503 and "private" not in str(payload)
     assert not events
+
+
+def test_api_approval_completes_the_boundary_and_wakes_the_waiter(server, live):
+    live.advance_phase(pc.Phase.DISCOVER)
+    conf = live.open_boundary_confirmation(pc.Phase.EXPLORE)
+    with ThreadPoolExecutor(1) as pool:
+        waiter = pool.submit(asyncio.run, live.wait_for_confirmation(conf.confirmation_id, timeout=5))
+        response = post(server, command(live, "confirm_boundary", phase_visit_id=conf.phase_visit_id,
+                                        confirmation_id=conf.confirmation_id))
+        assert response.status_code == 200, response.text
+        assert waiter.result(6)[0] == pc.ConfirmationDecision.APPROVED
+    state = live.execution_state
+    assert (state.phase, state.status, state.admission_closed) == (pc.Phase.EXPLORE, pc.Status.RUNNING, False)
+    ticket = live.reserve_send(CONFIG["url"])
+    live.dispatch_send(ticket)
+    live.settle_send(ticket)
+
+
+def test_resume_from_worker_thread_wakes_the_paused_scan_loop(server, live):
+    from wscan.intervention import ScanController
+
+    async def run():
+        ctrl = ScanController()
+        ctrl._loop = asyncio.get_running_loop()
+        live._controller = ctrl
+        assert (await asyncio.to_thread(
+            live.apply_operator_command, pc.validate_operator_command(command(live, cid="p")),
+            principal="t"))[0].command_id == "p"
+        waiter = asyncio.create_task(ctrl._pause_event.wait())
+        await asyncio.sleep(0)
+        started = asyncio.get_running_loop().time()
+        await asyncio.to_thread(live.apply_operator_command,
+            pc.validate_operator_command(command(live, "resume", "r")), principal="t")
+        await asyncio.wait({waiter}, timeout=3)
+        assert waiter.done() and asyncio.get_running_loop().time() - started < 1.5
+
+    asyncio.run(run(), debug=True)  # 別スレッドからの loop 操作は debug で例外になる
+
+
+@pytest.mark.parametrize("path, body", [
+    ("/api/v1/scan", {"config": CONFIG, "execution": {"depth": "quick"}}),
+    ("/api/v1/scan", {"config": {**CONFIG, "execution_limits": {}}}),
+    ("/api/v1/scan", {**CONFIG, "execution": None}),
+    ("/api/v1/schedules", {"url": CONFIG["url"], "execution": {"depth": "quick"}}),
+])
+def test_execution_fields_never_fall_back_to_a_legacy_scan(server, path, body):
+    response = client(server).post(path, json=body)
+    assert response.status_code == 422
+    assert response.json()["reason_code"] == "unsupported_execution_contract"
+    assert not server.scan_request_event.is_set() and not server.list_schedules()
+
+
+def test_ws_top_level_execution_is_not_dropped(server):
+    with client(server).websocket_connect(WS) as ws:
+        ws_result(ws, "scan_snapshot")
+        ws.send_json({"action": "start_scan", "config": CONFIG, "execution": {"depth": "quick"}})
+        assert ws_result(ws, "scan_rejected")["data"]["status_code"] == 422
+    assert not server.scan_request_event.is_set()
+
+
+def test_depth_command_for_full_run_is_a_conflict(server, live):
+    post(server, command(live))
+    before = cp.checkpoint_path(live.scan_dir).read_bytes()
+    response = post(server, command(live, "continue_with_depth", "deeper", target_depth="full",
+                                    phase_visit_id=live.execution_state.phase_visit_id,
+                                    expected_plan_revision=live.execution_state.plan_revision))
+    assert response.status_code == 409 and response.json()["reason_code"] == "invalid_transition"
+    unchanged(live, before)
+
+
+def test_settling_does_not_rewrite_inherited_receipts(server, live):
+    foreign = pc.CommandReceipt("older", replace(live.identity, run_id="run-older"), 1, None,
+                                pc.ReceiptState.REQUESTED, None, request_fingerprint="0" * 64)
+    live.execution_state = replace(live.execution_state,
+                                   receipts={**live.execution_state.receipts, "older": foreign})
+    assert post(server, command(live)).status_code == 200
+    assert live.execution_state.status == pc.Status.PAUSED
+    assert live.execution_state.receipts["older"].state == pc.ReceiptState.REQUESTED
+
+
+def test_scan_without_authority_keeps_the_existing_read_response(server, tmp_path):
+    (tmp_path / "plain").mkdir()
+    response = client(server).get("/api/v1/scans/plain/execution")
+    assert set(response.json()) == {"phase_execution"}
+
+
+def test_damaged_head_pointer_is_not_a_server_error(server, live, tmp_path):
+    live.close()
+    server.phase_owner = None
+    runtime._lineage_head_path(tmp_path, live.lineage_id).write_text("[]")
+    assert post(server, command(live)).status_code == 404
+    assert client(server).get("/api/v1/scans/scan/execution").status_code == 200
+
+
+def test_internal_concurrent_starts_dispatch_one_driver(tmp_path):
+    launched, barrier = [], threading.Barrier(2)
+
+    def validate():
+        barrier.wait(3)
+
+    def start():
+        return phase_api.commit_start(start_body()["start_intent"], output_base=tmp_path,
+                                      principal="test-operator", validate=validate,
+                                      driver=launched.append)
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda _: start(), range(2)))
+    try:
+        assert [status for _, (_, status) in results] == [200, 200]
+        assert results[0][1][0]["receipt"] == results[1][1][0]["receipt"]
+        assert len(launched) == 1 and len(list(tmp_path.glob("*/checkpoint.json"))) == 1
+    finally:
+        for owner in launched:
+            owner.close()
+
+
+def test_closed_owner_only_replays_and_never_revives_the_run(server, live):
+    body = command(live)
+    first = post(server, body)
+    live.close()
+    before = cp.checkpoint_path(live.scan_dir).read_bytes()
+    response = post(server, command(live, "resume", "after-close"))
+    assert response.status_code == 409 and response.json()["reason_code"] == "invalid_transition"
+    replay = post(server, body)
+    assert replay.status_code == 200 and replay.json()["receipt"] == first.json()["receipt"]
+    assert cp.checkpoint_path(live.scan_dir).read_bytes() == before
+
+
+def test_applied_commands_are_audited_without_request_content(server, live, monkeypatch):
+    records = []
+    monkeypatch.setattr(server, "_audit", lambda *args: records.append(args))
+    assert post(server, command(live)).status_code == 200
+    assert post(server, {**command(live), "expected_revision": 0, "command_id": "stale"}).status_code == 409
+    assert [(action, detail) for action, _, detail in records] == [("execution_command", "scan pause control")]

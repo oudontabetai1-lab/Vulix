@@ -189,10 +189,10 @@ class ScanController:
         if immediate_abort:
             self._abort = True
             self._finish_units = False
-            self._pause_event.set()
+            self._on_loop(self._pause_event.set)
         else:
             self._paused = True
-            self._pause_event.clear()
+            self._on_loop(self._pause_event.clear)
 
     def clear_phase_fence(self) -> None:
         """Clear an explicit phase send fence (called only on committed resume/approval)."""
@@ -200,7 +200,19 @@ class ScanController:
         self._phase_fence_reason = ""
         if not self._abort:
             self._paused = False
-            self._pause_event.set()
+            self._on_loop(self._pause_event.set)
+
+    def _on_loop(self, op) -> None:
+        """asyncio.Event は所属する loop で操作する（操作 API は worker thread から呼ぶ）。"""
+        loop = self._loop
+        try:
+            current = asyncio.get_running_loop()
+        except RuntimeError:
+            current = None
+        if loop is None or current is loop or not loop.is_running():
+            op()
+        else:
+            loop.call_soon_threadsafe(op)
 
     def phase_fenced(self) -> bool:
         """True iff an explicit phase send fence is active (remains True even after stop())."""

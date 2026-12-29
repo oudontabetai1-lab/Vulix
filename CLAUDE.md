@@ -180,6 +180,7 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |
 | `monitor.py` | FastAPI+WebSocket ダッシュボード（`MonitorServer`）。**`None` でも動く**（`--no-monitor`/バッチ） |
 | `phase_contract.py` / `phase_runtime.py` | 5フェーズの型・遷移 reducer と単一 checkpoint owner。通常検査の記録専用訪問、commit 後の読取り投影、writer lease の解放を管理。authority は既定のまま維持し、記録専用を送信証拠へ昇格させない |
+| `phase_api.py` | 実行操作の HTTP（`POST /api/v1/scans/{scan_id}/execution/commands`）と WS（`execution_command`）が共有する入力検証と安全な応答。操作者・方針・認証の事実は本文から取らず、適用は `PhaseRunOwner.apply_operator_command`（CLI の確認も同じ口）。型付き開始（`command_id` + `start_intent`、`commit_start`）は内部配線だけで、`execution` を含む開始要求は入口（HTTP・WS・定期実行）が 422 で断る |
 | `phase_gate.py` | 権限付きの検査の送信口（httpx transport・browser 全体の CDP Fetch・APIRequestContext・TLS handshake）と開始前の拒否一覧。**対象へ送る経路を足すときは必ず通す**（httpx は `engine.httpx_client_kwargs` か `phase_gate.client_kwargs`） |
 | `attack_planner.py` / `action_plan.py` | 攻撃計画とデータ構造 |
 | `adaptive_payload.py` / `payload_gen.py` / `payload_encoder.py` / `payload_learning.py` | バイパス生成(LLM)・ペイロード生成/符号化/成功率学習 |

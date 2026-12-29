@@ -3,19 +3,22 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from pathlib import Path
 
 from . import phase_contract as pc, phase_runtime as runtime
 
 MAX_COMMAND_BYTES = 16 * 1024
 MAX_START_BYTES = 256 * 1024
+_LOG = logging.getLogger(__name__)
 _START_KEYS = {"command_id", "start_intent"}
+_EXECUTION_KEYS = _START_KEYS | {"execution", "execution_limits"}
 _STORAGE_REASONS = {"persistence_failed", "phase_storage_unavailable", "head_snapshot_corrupt",
-                    "lineage_head_unreconciled", "head_revision_mismatch"}
+                    "lineage_head_unreconciled", "head_revision_mismatch", "snapshot_write_failed"}
 _CONFLICT_REASONS = {"command_id_conflict", "stale_revision", "identity_mismatch",
     "approval_expired", "approval_refused", "approval_required", "invalid_transition",
     "scope_changed", "policy_changed", "artifact_stale", "budget_exhausted", "budget_unknown",
-    "auth_revalidation_required", "depth_bounds_required", "in_flight_actions",
+    "auth_revalidation_required", "depth_bounds_required", "invalid_phase_history",
     "recording_only_commands_unsupported", "lineage_active_conflict"}
 
 
@@ -86,18 +89,30 @@ def typed_start(body):
     return pc.validate_start_intent(raw)
 
 
+def requests_execution(*bodies) -> bool:
+    """権限付きの開始を求める項目があるか。置き場所が違っても従来の開始へ落とさない。"""
+    return any(_EXECUTION_KEYS.intersection(body) for body in bodies if isinstance(body, dict))
+
+
 def public_start_denial():
     # 能力公開までの共通ゲート。受付・ID採番・保存・driver より前に呼ぶ。
     return error("unsupported_execution_contract", 422,
                  reasons=["execution_start_not_available"])
 
 
+def _controls_unavailable():
+    return error("unsupported_execution_contract", 422,
+                 reasons=["execution_controls_not_available"])
+
+
+def _identity_view(identity):
+    return {"scan_id": identity.scan_id, "run_id": identity.run_id,
+            "lineage_id": identity.lineage_id, "owner_epoch": identity.owner_epoch}
+
+
 def receipt_view(receipt):
-    identity = receipt.identity
     return {"command_id": receipt.command_id,
-            "identity": ({"scan_id": identity.scan_id, "run_id": identity.run_id,
-                          "lineage_id": identity.lineage_id, "owner_epoch": identity.owner_epoch}
-                         if identity else None),
+            "identity": _identity_view(receipt.identity) if receipt.identity else None,
             "admitted_revision": receipt.admitted_revision,
             "applied_revision": receipt.applied_revision, "state": receipt.state.value,
             "reason_code": receipt.reason_code}
@@ -128,7 +143,8 @@ def stored_state(directory):
     pointer = runtime._lineage_head_path(directory.parent, state.identity.lineage_id)
     runtime._ensure_not_symlink(pointer)
     head = json.loads(pointer.read_text())
-    if (head.get("schema_version") != runtime.HEAD_POINTER_SCHEMA_VERSION
+    if (not isinstance(head, dict)
+            or head.get("schema_version") != runtime.HEAD_POINTER_SCHEMA_VERSION
             or head.get("scan_id") != state.identity.scan_id
             or head.get("run_id") != state.identity.run_id
             or head.get("owner_epoch") != state.identity.owner_epoch
@@ -148,7 +164,7 @@ def execute_stored(directory, scan_id, body):
     except (OSError, ValueError, TypeError, runtime.PhaseRuntimeError):
         return error("scan_not_found", 404)
     if state is None:
-        return public_start_denial()
+        return _controls_unavailable()
     if command.identity != state.identity or scan_id != state.identity.scan_id:
         return error("identity_mismatch", 409)
     saved = state.receipts.get(command.command_id)
@@ -157,7 +173,7 @@ def execute_stored(directory, scan_id, body):
     if saved.request_fingerprint != pc.command_fingerprint(command):
         return error("command_id_conflict", 409)
     return {"receipt": receipt_view(saved), "phase_execution": {
-        "identity": receipt_view(saved)["identity"], "revision": state.revision,
+        "identity": _identity_view(state.identity), "revision": state.revision,
         "plan_revision": state.plan_revision, "status": state.status.value,
         "phase": state.phase.value, "admission_closed": state.admission_closed}}, 200
 
@@ -167,18 +183,19 @@ def execute(owner, scan_id, body, principal):
     if isinstance(command, pc.Rejection):
         return rejection(command)
     if owner is None:
-        return public_start_denial()
+        return _controls_unavailable()
     if owner.recording_only:
         return error("recording_only_commands_unsupported", 409)
     if scan_id != owner.identity.scan_id or command.identity != owner.identity:
         return error("identity_mismatch", 409)
     result, state = owner.apply_operator_command(command, principal=principal)
     if isinstance(result, pc.Rejection):
-        payload, status = rejection(result)
+        # reducer の invalid_spec は要求の形ではなく、有限の上限が無いという現在の状態。
+        payload, status = (error("depth_bounds_required", 409) if result.reason_code == "invalid_spec"
+                           else rejection(result))
         if result.reason_code == "stale_revision":
-            payload["current"] = {"identity": receipt_view(pc.CommandReceipt(
-                "current", state.identity, None, None, pc.ReceiptState.REQUESTED, None))["identity"],
-                "revision": state.revision, "plan_revision": state.plan_revision}
+            payload["current"] = {"identity": _identity_view(state.identity),
+                                  "revision": state.revision, "plan_revision": state.plan_revision}
         return payload, status
     return {"receipt": receipt_view(result), "phase_execution": owner.read_only_projection()}, 200
 
@@ -199,7 +216,7 @@ def commit_start(intent, *, output_base, principal, validate, driver):
     try:
         owner, result = runtime.PhaseRunOwner.start_new(
             output_base=output_base, scan_dir=directory, lineage_id="lineage-" + key,
-            target_url=validated.config["url"], checks=validated.config.get("checks", []),
+            target_url=validated.config["url"], checks=validated.config.get("checks") or [],
             intent=validated)
         if isinstance(result, pc.Rejection):
             return None, rejection(result)
@@ -211,8 +228,11 @@ def commit_start(intent, *, output_base, principal, validate, driver):
         return owner, ({"receipt": receipt_view(result), "receipts": receipts(state),
                        "status": state.status.value,
                        "driver_dispatched": True if owner is not None else None}, 200)
-    except Exception:
+    except Exception as exc:
+        # receipt が残っていれば、同じ ID の再送は driver を動かさずその receipt を返す。
+        _LOG.warning("typed scan start failed: %s", type(exc).__name__)
         if owner is not None:
             owner._persistence_failed = True
             owner._close_admission("persistence_failed")
-        return owner, error("phase_storage_unavailable", 503)
+            owner.close()
+        return None, error("phase_storage_unavailable", 503)

@@ -25,6 +25,7 @@ import copy
 import errno
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -54,6 +55,7 @@ from wscan import output_masks
 from wscan import phase_contract as pc
 from wscan import url_scope
 
+_LOG = logging.getLogger(__name__)
 LINEAGE_CONTROL_DIRNAME = ".phase_lineages"
 HEAD_POINTER_SCHEMA_VERSION = 1
 LEGACY_AGENT_POINTER_SCHEMA_VERSION = 2
@@ -1842,7 +1844,7 @@ class PhaseRunOwner:
         if new_state.status in pc.TERMINAL_STATUSES or new_state.status == pc.Status.PAUSED:
             settled = {cid: replace(rec, state=pc.ReceiptState.APPLIED,
                                     applied_revision=new_state.revision)
-                       if rec.state == pc.ReceiptState.REQUESTED else rec
+                       if rec.state == pc.ReceiptState.REQUESTED and rec.identity == new_state.identity else rec
                        for cid, rec in new_state.receipts.items()}
             new_state = replace(new_state, receipts=settled)
         projected_budget, next_clock_mark = self._project_budget(new_state.budget_ref, new_state.status)
@@ -2664,31 +2666,46 @@ class PhaseRunOwner:
         return self._apply_command(command, guard_facts=guard_facts)
 
     def apply_operator_command(self, command, *, principal: str):
-        """検証済み接続の操作者だけを事実へ加え、保存失敗時は送信を閉じる。"""
+        """操作者の command を適用する（HTTP・WS・CLI の共通口）。保存に失敗したら送信を閉じる。"""
         with self._dispatch_lock:
             if self.recording_only:
                 return self.apply_command(command)
-            if self._persistence_failed:
-                # ACK 前の障害は同じ ID でのみ照合する。修復しても admission は再開しない。
-                with _lineage_commit_lock(self.output_base, self.lineage_id):
-                    recovered = reconcile_lineage_head(self.output_base, self.lineage_id)
-                    state = recovered.head_state
-                    if recovered.reconciled and state is not None and state.identity == self.identity:
-                        saved = state.receipts.get(command.command_id)
-                        if saved is not None:
-                            if saved.request_fingerprint != pc.command_fingerprint(command):
-                                return pc.Rejection("command_id_conflict", "request conflict"), state
-                            self._committed_execution_state = state
-                            return saved, state
-                return pc.Rejection("phase_storage_unavailable", "storage unavailable"), self.execution_state
-            facts = replace(self._default_guard_facts(), decided_by=principal)
             try:
-                receipt, state = self.apply_command(command, guard_facts=facts)
-            except Exception:
+                if self._closed or self._persistence_failed:
+                    return self._replay_only(command)
+                extra: dict[str, str] = {}
+                pending = self.execution_state.pending_confirmation
+                if (getattr(command, "kind", None) == pc.ControlCommandKind.CONFIRM_BOUNDARY
+                        and pending is not None and pending.from_phase != pending.to_phase):
+                    # 区切りをまたぐ承認は、次の訪問への遷移まで同じ保存で確定する。
+                    extra = {"next_visit_id": f"visit-{uuid.uuid4().hex[:12]}",
+                             "exit_transition_id": f"tr-{uuid.uuid4().hex[:12]}",
+                             "enter_transition_id": f"tr-{uuid.uuid4().hex[:12]}"}
+                facts = replace(self._default_guard_facts(), decided_by=principal, **extra)
+                return self.apply_command(command, guard_facts=facts)
+            except Exception as exc:
+                _LOG.warning("phase command was not persisted: %s", type(exc).__name__)
                 self._persistence_failed = True
                 self._close_admission("persistence_failed")
                 return pc.Rejection("phase_storage_unavailable", "storage unavailable"), self.execution_state
-            return receipt, state
+
+    def _replay_only(self, command):
+        """閉じた・保存に失敗した owner は、受理済みの同じ ID の照合だけを返し、何も適用しない。"""
+        state = self.execution_state
+        saved = state.receipts.get(command.command_id)
+        if saved is None and self._persistence_failed:
+            # ACK 前に落ちた保存は snapshot 側にだけ残ることがある。
+            with _lineage_commit_lock(self.output_base, self.lineage_id):
+                recovered = reconcile_lineage_head(self.output_base, self.lineage_id)
+            head = recovered.head_state
+            if recovered.reconciled and head is not None and head.identity == self.identity:
+                state, saved = head, head.receipts.get(command.command_id)
+        if saved is None:
+            reason = "phase_storage_unavailable" if self._persistence_failed else "invalid_transition"
+            return pc.Rejection(reason, "execution does not accept commands"), self.execution_state
+        if saved.request_fingerprint != pc.command_fingerprint(command):
+            return pc.Rejection("command_id_conflict", "request conflict"), state
+        return saved, state
 
     def _has_finite_depth_bounds(self) -> bool:
         lim = self.execution_state.budget_ref.limits
@@ -3963,7 +3980,7 @@ class PhaseRunOwner:
                 return unavailable_phase_projection(self._recording_unavailable)
             return recording_phase_projection(execution_state_to_dict(self._committed_execution_state) |
                                               {"recording_only": True})
-        st = self._committed_execution_state
+        st = self.execution_state
         return sanitize_execution_metadata({
             "identity": _identity_to_dict(st.identity),
             "revision": st.revision,
