@@ -10586,9 +10586,11 @@ class ScanEngine:
         )
         _recover = getattr(self, "_recover_if_dialog_flood", None)
         _dlg_verify = getattr(_browser, "dialog_total", 0)
+        gated = phase_gate.engine_owner(self)
         for i, finding in enumerate(to_verify):
             skipped = False
             state = ""
+            cut = gated.pause_hits - gated.pause_absorbed if gated else 0
             self._profile(
                 f"  verify #{i+1}/{len(to_verify)}: {getattr(finding, 'check_type', '?')} "
                 f"@ {getattr(finding, 'url', '?')}"
@@ -10653,6 +10655,8 @@ class ScanEngine:
                     self.wave_errors.append(
                         f"verify_recovery:{finding.check_type}: {type(exc).__name__}: {exc}"
                     )
+            if state == "unreproduced" and gated and gated.pause_hits - gated.pause_absorbed > cut:
+                skipped = True  # 一時停止で再送を省いた検証は「再現しない」と言えない。
             if skipped:
                 # 検証を実行できなかった＝**再現していない**。report/SARIF で可視化するため
                 # verified を倒し（既存の ⚠ 要確認 + note 経路に載せる）、正常な非再現

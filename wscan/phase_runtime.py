@@ -1740,6 +1740,7 @@ class PhaseRunOwner:
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
         self._abort_requested = False
         self.pause_hits = 0  # 一時停止で断った送信の回数。当たった試行は再開後にやり直す。
+        self.unsafe_dispatches = 0  # 送った状態変更の要求数（やり直しの可否）
         self.pause_absorbed = 0  # やり直しで取り戻した分
         self._pause_commands: set[str] = set()
         self._unit_open = False  # 区切り停止で送り切る単位があるか
@@ -3905,6 +3906,8 @@ class PhaseRunOwner:
                         reserved={"target_requests": -1, "concurrency": -1})
             self._ticket_dispatched.add(reg.ticket_id)
             reg.dispatched = True
+            if reg.method.upper() not in ("GET", "HEAD", "OPTIONS"):
+                self.unsafe_dispatches += 1
             self._in_flight_actions[reg.ticket_id] = work
 
     def recheck_send(self, ticket: SendTicket) -> None:

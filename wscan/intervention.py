@@ -49,6 +49,10 @@ class PhaseInterrupted(AbortScan):
     """一時停止で送る前に断られた。再開後に同じ要求を出し直せる。"""
 
 
+class PhaseSendAbandoned(Exception):
+    """状態を変える要求を送ったあとで一時停止に当たった試行。送り直さず、失敗として扱う。"""
+
+
 # 生成済みの payload を送っている単位の中か（task ごと）。
 _FINISHING_UNIT: ContextVar[bool] = ContextVar("wscan_finishing_unit", default=False)
 

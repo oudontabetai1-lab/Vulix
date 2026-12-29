@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from . import phase_contract as pc
-from .intervention import AbortScan, PhaseInterrupted
+from .intervention import AbortScan, PhaseInterrupted, PhaseSendAbandoned
 from .phase_runtime import PhaseFenceBlocked
 from .runtime_scope_guard import ScopePolicy, runtime_scope_decision
 
@@ -74,30 +74,48 @@ async def wait_resume(owner: Any) -> None:
         raise AbortScan(f"Action fenced: {owner.execution_state.reason_code or 'phase_fence_active'}")
 
 
-async def redo(owner: Any, run: Any, snapshot: Any = None):
+async def redo(owner: Any, run: Any, snapshot: Any = None, *,
+               once: bool = False, abandon: Any = None):
     """一時停止に当たった試行を捨て、再開後にやり直す。入れ子は外側に任せる。
 
     ``snapshot()`` は、捨てる試行が残した失敗の印を戻す関数を返す。
+    ``once`` は、状態を変える要求を送った試行をやり直さない。得た応答はそのまま返し、
+    途中で抜けたら ``abandon()`` の値（無ければ ``PhaseSendAbandoned``）にする。
+    どちらも単位は完了にしない。
     """
     if not authority(owner) or _attempt.get() is not None:
         return await run()
     while True:
         await wait_resume(owner)
-        hits = owner.pause_hits
+        hits, sent = owner.pause_hits, owner.unsafe_dispatches
         restore = snapshot() if snapshot else None
         token = _attempt.set(hits)
+        keep = False  # 中断の印を残し、単位を未完にする。
+
+        def spent() -> bool:
+            return once and owner.unsafe_dispatches != sent
+
         try:
             result = await run()
             if owner.pause_hits == hits:
                 return result
-        except PhaseInterrupted:
-            pass
+            if keep := spent():
+                return result
+        except PhaseInterrupted as exc:
+            if keep := spent():
+                if owner.pause_hits == hits:  # 送信前の確認で断られた分は数えられていない。
+                    owner.pause_hits += 1
+                if abandon is None:
+                    raise PhaseSendAbandoned("state-changing request is not repeated") from exc
+                return abandon()
         except Exception:
-            if owner.pause_hits == hits:
+            keep = spent() and owner.pause_hits != hits
+            if keep or owner.pause_hits == hits:
                 raise
         finally:
             _attempt.reset(token)
-            owner.pause_absorbed += owner.pause_hits - hits
+            if not keep:
+                owner.pause_absorbed += owner.pause_hits - hits
         if restore:
             restore()
 
@@ -962,7 +980,14 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                 tried = True
                 return await operation(*args, **kwargs)
 
-            return await redo(owner, attempt)
+            # chain・multi-param は戻り値で送達を見るので、例外にせず未送達で返す。
+            def undelivered():
+                manager.last_probe_delivered = False
+                if hasattr(engine, "wave_errors"):
+                    engine.wave_errors.append("phase_pause_send_not_repeated")
+                return "", {}
+
+            return await redo(owner, attempt, once=True, abandon=undelivered)
 
         return run
 

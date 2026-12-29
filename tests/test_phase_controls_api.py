@@ -11,7 +11,8 @@ import time
 import pytest
 from fastapi.testclient import TestClient
 
-from wscan import checkpoint as cp, phase_api, phase_contract as pc, phase_runtime as runtime
+from wscan.intervention import PhaseSendAbandoned, ScanController
+from wscan import checkpoint as cp, phase_api, phase_contract as pc, phase_gate, phase_runtime as runtime
 from wscan.monitor import MonitorServer
 
 BASE = "http://127.0.0.1:8765"
@@ -101,7 +102,7 @@ def plan(owner, cid="plan"):
 
 
 def apply(owner, body):
-    """公開の口を通らない適用（pause は公開の口では断る）。"""
+    """公開の口を通らない適用。"""
     return owner.apply_operator_command(pc.validate_operator_command(body), principal="t")[0]
 
 
@@ -474,7 +475,7 @@ def test_api_approval_completes_the_boundary_and_wakes_the_waiter(server, live):
 
 
 def test_resume_from_worker_thread_wakes_the_paused_scan_loop(server, live):
-    from wscan.intervention import ScanController
+    from wscan.intervention import PhaseSendAbandoned, ScanController
 
     async def run():
         ctrl = ScanController()
@@ -605,6 +606,67 @@ def test_applied_commands_are_audited_without_request_content(server, live, monk
 
 
 # ---- pause / resume を公開の口で受け付ける ----
+
+def test_a_pause_that_never_drained_is_not_reported_applied_by_a_later_cancel(server, live):
+    ticket = live.reserve_send(CONFIG["url"])
+    live.dispatch_send(ticket)
+    assert post(server, command(live, "pause", "p")).json()["receipt"]["state"] == "requested"
+    assert post(server, command(live, "cancel", "c")).status_code == 200
+    live.settle_send(ticket)
+    live.finish_execution("aborted")
+    receipts = live.execution_state.receipts
+    assert receipts["p"].state == pc.ReceiptState.REJECTED
+    assert receipts["c"].state == pc.ReceiptState.APPLIED
+
+
+@pytest.mark.parametrize(("method", "sends"), [("POST", 1), ("GET", 2)])
+def test_a_pause_after_a_send_repeats_only_safe_requests(server, live, method, sends):
+    async def run():
+        sent = []
+
+        async def attempt():
+            ticket = phase_gate._reserve(live, CONFIG["url"], method)
+            live.dispatch_send(ticket)
+            sent.append(method)
+            if len(sent) == 1:
+                apply(live, command(live, "pause", "p"))
+            live.settle_send(ticket)
+            phase_gate._reserve(live, CONFIG["url"], "GET")  # 1 回目は一時停止で断られる
+            return "done"
+
+        async def resume():
+            while live.execution_state.status != pc.Status.PAUSED:
+                await asyncio.sleep(0.01)
+            apply(live, command(live, "resume", "r"))
+
+        task = asyncio.create_task(resume())
+        try:
+            result = await asyncio.wait_for(phase_gate.redo(live, attempt, once=True), 5)
+        except PhaseSendAbandoned:
+            result = "abandoned"
+        await asyncio.wait_for(task, 5)
+        assert (len(sent), result) == (sends, "abandoned" if method == "POST" else "done")
+        # 送り直さなかった単位は、中断の印が残って完了にならない。
+        assert (live.pause_hits - live.pause_absorbed > 0) is (method == "POST")
+
+    asyncio.run(run())
+
+
+def test_operator_resume_does_not_release_a_program_pause(server, live):
+    async def run():
+        ctrl = ScanController()
+        ctrl._loop, ctrl._active = asyncio.get_running_loop(), True
+        live._controller = ctrl
+        assert apply(live, command(live, "pause", "p")).command_id == "p"
+        ctrl.request_pause()  # LLM 候補切れなど
+        apply(live, command(live, "resume", "r"))
+        assert ctrl.system_paused()
+        apply(live, command(live, "pause", "p2"))
+        ctrl.request_explicit_resume()
+        assert ctrl.paused()  # プログラム側の再開は、利用者の一時停止を外さない
+
+    asyncio.run(run())
+
 
 def test_public_mouths_accept_pause_and_resume(server, live):
     paused = post(server, command(live, "pause", "p"))
@@ -806,7 +868,7 @@ def test_legacy_controls_are_unchanged_without_authority(server):
 
 
 def test_program_pause_can_still_be_released_on_a_controlled_run(server, live):
-    from wscan.intervention import ScanController
+    from wscan.intervention import PhaseSendAbandoned, ScanController
 
     async def run():
         ctrl = ScanController()
@@ -838,7 +900,7 @@ def test_abort_cancels_the_owner_and_wakes_a_waiting_confirmation(server, live, 
 
 
 def test_keyboard_controls_follow_the_same_rule(live):
-    from wscan.intervention import ScanController
+    from wscan.intervention import PhaseSendAbandoned, ScanController
 
     async def run():
         ctrl = ScanController()

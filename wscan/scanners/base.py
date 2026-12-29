@@ -818,7 +818,7 @@ def _redoable(method):
         if owner is None:
             return await method(self, *args, **kwargs)
         return await phase_gate.redo(
-            owner, lambda: method(self, *args, **kwargs), self._failure_snapshot)
+            owner, lambda: method(self, *args, **kwargs), self._failure_snapshot, once=True)
 
     return wrapper
 
@@ -1540,21 +1540,27 @@ class BaseScanner(ABC):
 
         async def _guarded_send():
             owner = phase_gate.engine_owner(engine)
+            sent = owner.unsafe_dispatches if owner is not None else 0
+
+            def unsent_pause(exc: BaseException | None = None) -> bool:
+                """一時停止に当たり、状態を変える要求は出ていない。"""
+                return owner is not None and owner.unsafe_dispatches == sent and (
+                    isinstance(exc, PhaseInterrupted) or phase_gate.interrupted(owner))
+
             try:
                 res = await send()
             except BaseException as exc:
                 if phase_owner is not None:
                     from wscan import phase_contract as pc
                     # 一時停止で送る前に断った試行は、結果不明にせず未実行に戻す。
-                    paused = isinstance(exc, PhaseInterrupted) or (
-                        owner is not None and phase_gate.interrupted(owner))
+                    paused = unsent_pause(exc)
                     phase_owner.settle_action(
                         lid, outcome=pc.WorkState.PLANNED if paused else pc.WorkState.UNKNOWN,
                         reason_code="paused_before_send" if paused else "send_interrupted")
                 raise
             if phase_owner is not None:
                 from wscan import phase_contract as pc
-                if owner is not None and phase_gate.interrupted(owner):
+                if unsent_pause():
                     phase_owner.settle_action(lid, outcome=pc.WorkState.PLANNED,
                                               reason_code="paused_before_send")
                     return res

@@ -173,6 +173,8 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 
 一時停止は中止ではない（`AbortScan` を投げず fence で待つ）。要求は保留せず**送る前に断り**（`PhaseInterrupted`）、
 再開後にやり直す。保留すると page の timeout や空の画面を陰性と読み、応答時間の判定に停止時間が混ざる。
+ただし scanner の試行とフォーム送信は、状態を変える要求（GET/HEAD/OPTIONS 以外）を送ったあとなら
+やり直さず（`unsafe_dispatches`）、単位を未完に残す。`navigate` / `auto_login` はやり直す。
 やり直しの単位は `scanners/base.py` の `_REDOABLE`（送信意図の記録と時間計測はこの内側）と、`phase_gate` が包む
 `navigate` / `auto_login` / `fill_and_submit_form(_multi)`。単位の中では待たない（意図を持ったまま待つと
 drain が終わらない）。単位の外の httpx 要求は `phase_gate.unsent_retry` がその場で待つ。**scanner に送信の口を
