@@ -60,6 +60,56 @@ def test_serial_engine_records_only_recovered_units(monkeypatch, tmp_path, route
     _paused_run(monkeypatch, body)
 
 
+@pytest.mark.parametrize("evidence", ["none", "failures", "flags", "both"])
+def test_failure_rollback_preserves_peer_evidence_and_incomplete_unit(monkeypatch, evidence):
+    import asyncio
+    from wscan.engine import _FIELD_PROBE_FAILURES
+    from wscan.scanners.base import BaseScanner
+
+    async def body(owner, engine):
+        phase_gate.mark_unit(engine)
+        names = ("_probe_inconclusive", "_json_probe_failed", "_api_auth_failed")
+        for name in names:
+            setattr(engine, name, False)
+        scanner = SimpleNamespace(engine=engine)
+        failures = set()
+        token = _FIELD_PROBE_FAILURES.set(failures)
+        ready, recorded = asyncio.Event(), asyncio.Event()
+        calls = []
+
+        async def retrying():
+            async def operation():
+                calls.append(1)
+                if len(calls) == 1:
+                    ready.set()
+                    await recorded.wait()
+                    owner.deny()
+                return "ok"
+
+            return await phase_gate.redo(
+                owner, operation, lambda: BaseScanner._failure_snapshot(scanner), once=True)
+
+        async def peer():
+            await ready.wait()
+            if evidence in ("failures", "both"):
+                _FIELD_PROBE_FAILURES.get().add("peer_transport_failure")
+            if evidence in ("flags", "both"):
+                for name in names:
+                    setattr(engine, name, True)
+            recorded.set()
+
+        try:
+            await asyncio.gather(retrying(), peer())
+            assert calls == [1, 1]
+            assert failures == ({"peer_transport_failure"} if evidence in ("failures", "both") else set())
+            assert all(getattr(engine, name) is (evidence in ("flags", "both")) for name in names)
+            assert phase_gate.unit_interrupted(engine) is (evidence != "none")
+        finally:
+            _FIELD_PROBE_FAILURES.reset(token)
+
+    _paused_run(monkeypatch, body)
+
+
 @pytest.mark.parametrize("name", ["navigate", "auto_login"])
 @pytest.mark.parametrize("dispatched", [False, True])
 @pytest.mark.parametrize("failure", ["interrupted", "returned", "exception"])

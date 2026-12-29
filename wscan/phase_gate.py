@@ -204,6 +204,13 @@ def mark_unit(engine: Any) -> None:
     _unit_mark.set(_UnitMark(owner, getattr(owner, "pause_background", 0)) if owner is not None else None)
 
 
+def mark_unit_incomplete(engine: Any) -> None:
+    """回復したと証明できない失敗を現在の単位へ残す。"""
+    owner, mark = engine_owner(engine), _unit_mark.get()
+    if owner is not None and mark is not None and mark.owner is owner:
+        mark.lost = True
+
+
 def _blocked(owner: Any, exc: PhaseFenceBlocked):
     """検査全体が閉じたなら中止、その送信だけの拒否ならそのまま伝える。"""
     if exc.reason_code == "operator_pause":

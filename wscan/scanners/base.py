@@ -856,19 +856,15 @@ class BaseScanner(ABC):
         _make_redoable(cls)
 
     def _failure_snapshot(self):
-        """捨てる試行が残した失敗の印を戻す関数を返す。"""
+        """やり直し時に、所属を証明できない共有の失敗を未完として残す。"""
         from wscan.engine import _FIELD_PROBE_FAILURES
         engine, failures = self.engine, _FIELD_PROBE_FAILURES.get()
-        seen = set(failures or ())
-        flags = {name: getattr(engine, name)
-                 for name in ("_probe_inconclusive", "_json_probe_failed", "_api_auth_failed")
-                 if hasattr(engine, name)}
 
         def restore():
-            if failures is not None:
-                failures.intersection_update(seen)
-            for name, value in flags.items():
-                setattr(engine, name, value)
+            # 子 task と並列 worker も書く。差分から書いた試行を特定できないので消さない。
+            if failures or any(getattr(engine, name, False) for name in (
+                    "_probe_inconclusive", "_json_probe_failed", "_api_auth_failed")):
+                phase_gate.mark_unit_incomplete(engine)
 
         return restore
 
