@@ -64,6 +64,17 @@ _RE_AUTHORITY_START = re.compile(r"(?a:\b)https?://|(?:^|(?<=[?&#;=,\s]))//", re
 _RE_AUTH_END_ROOT = re.compile(r"[/?#\s]")
 _RE_AUTH_END_EMBEDDED_PROTO_REL = re.compile(r"[/?#\s]|[&;](?=[^&;=/?#@\s]+=)")
 _RE_TRAILING_HTTP_SCHEME = re.compile(r"(?a:\b)https?:$", re.IGNORECASE)
+# 伏せた後の安全確認用（画面 3 実装と同じ規則）。
+_RE_LEADING_AUTHORITY = re.compile(
+    r"^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*://(?![/\\]))([^/\\?#]*)", re.IGNORECASE | re.ASCII)
+_RE_SAFE_HOSTPORT = re.compile(r"(?:\[[0-9A-Za-z:.%]+\]|[^\s\x00-\x1f\x7f<>\[\]^|:]+)(?::[0-9]*)?")
+# ホストに書けない文字の percent 表記（空白・区切り等）。
+_RE_FORBIDDEN_HOST_ESCAPE = re.compile(r"%(?:[01][0-9a-f]|2[035f]|3[acef]|40|5[b-e]|7[cf])", re.IGNORECASE)
+# file:/// や webpack:/// は userinfo ではない。http(s)・ftp・ws は余分なスラッシュを読み飛ばすので隠す。
+_RE_LEFTOVER_USERINFO = re.compile(
+    r"(?:(?:^|(?<=[?&#;=,\s]))[/\\]{2,}|(?<=:)[/\\]{2}(?![/\\])"
+    r"|(?:(?<=http:)|(?<=https:)|(?<=ftp:)|(?<=ws:)|(?<=wss:))[/\\]{3,})"
+    r"(?!<redacted>@)[^/\\?#\s&;]+@", re.IGNORECASE)
 _RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
@@ -394,9 +405,8 @@ def _redact_authority_userinfo(url: str) -> str:
         prefix_end = m.end()
         matched_lower = m.group(0).lower()
         # 区切り 1 文字だけが前にある // は先頭扱い。
-        is_proto_rel_embedded = m.start() > 1 and not (
-            matched_lower.endswith("http://") or matched_lower.endswith("https://")
-        )
+        # 長い s（httpſ://）も http 側の一致として扱う（IGNORECASE は一致するが lower() では揃わない）。
+        is_proto_rel_embedded = m.start() > 1 and matched_lower == "//"
         end_re = _RE_AUTH_END_EMBEDDED_PROTO_REL if is_proto_rel_embedded else _RE_AUTH_END_ROOT
         end_m = end_re.search(url, prefix_end)
         auth_end = end_m.start() if end_m else n
@@ -417,11 +427,27 @@ def _redact_authority_userinfo(url: str) -> str:
     return "".join(out)
 
 
+def _may_keep_userinfo(original: str, redacted: str) -> bool:
+    """userinfo らしい形が残るか、先頭の authority を安全に解釈できないか。O(N)。"""
+    if "@" not in original:
+        return False
+    lead = _RE_LEADING_AUTHORITY.match(redacted.strip())
+    if lead and lead.group(1).rpartition("@")[0] not in ("", url_scope.REDACTED):
+        return True
+    # ホストは伏せる前の形で調べる（userinfo の伏せ処理が壊れた部分を飲み込むことがある）。
+    lead = _RE_LEADING_AUTHORITY.match(original.strip())
+    if lead:
+        host = lead.group(1).rpartition("@")[2].replace(url_scope.REDACTED, "x")
+        if not _RE_SAFE_HOSTPORT.fullmatch(host) or _RE_FORBIDDEN_HOST_ESCAPE.search(host):
+            return True
+    return _RE_LEFTOVER_USERINFO.search(redacted) is not None
+
+
 def _redact_link_url_params(url: str) -> str:
-    """URL を最初の ? または # で分割し、全 authority の userinfo・path の ;/& パラメータ・query/fragment の機微値を画面と同一規則で伏せる。"""
+    """URL を最初の ? または # で分割し、全 authority の userinfo・path の ;/& パラメータ・query/fragment の機微値を画面と同一規則で伏せる。伏せ切れない壊れた URL は全体を [redacted-url] にする。"""
     if not url:
         return url
-    url = _redact_authority_userinfo(url)
+    original, url = url, _redact_authority_userinfo(url)
     split_m = _RE_LINK_TAIL_SPLIT.search(url)
     before = url[:split_m.start()] if split_m else url
     tail = url[split_m.start():] if split_m else ""
@@ -435,7 +461,8 @@ def _redact_link_url_params(url: str) -> str:
             lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
             tail,
         )
-    return before + tail
+    result = before + tail
+    return "[redacted-url]" if _may_keep_userinfo(original, result) else result
 
 
 def _make_preview(text: Any, max_len: int = MAX_PREVIEW_LENGTH) -> Optional[str]:

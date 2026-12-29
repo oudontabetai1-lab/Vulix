@@ -1364,6 +1364,91 @@ def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIH
         page.close()
 
 
+def test_broken_urls_redacted_to_same_text_do_not_match_each_other():
+    """伏せて [redacted-url] になった別々の URL を、同じ画面・通信として結び付けない。"""
+    import subprocess
+
+    script = r"""
+const fs = require('fs'), vm = require('vm');
+const load = (f, s) => { const c = { document: {}, URL, URLSearchParams, console }; c.window = c;
+  c.VulixWorkspaceLayout = { validId: () => true, buildWorkspaceDeepLink: () => '#/x' };
+  vm.runInNewContext(fs.readFileSync('templates/ui/' + f, 'utf8'), c); return c[s]; };
+const C = load('crawl-module.js', 'VulixCrawlModule'), F = load('findings-module.js', 'VulixFindingsModule');
+const other = [{ id: 'n1', url: 'http://b.test //u:MARKER&x=1@y.test' }];
+const url = 'http://a.test //u:MARKER&x=1@x.test';
+const links = F.resolveFindingCrossLinks({ url }, { scanId: 's', crawl: { state: 'ok', nodes: other },
+  traffic: { state: 'ok', entries: other } });
+console.log(JSON.stringify([C.findCrawlNode(other, { url }).found, links.crawl.href, links.traffic.href]));
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    assert json.loads(proc.stdout) == [False, None, None]
+
+
+def test_traffic_findings_count_and_links_ignore_hidden_urls():
+    """通信画面は、伏せて [redacted-url] になる URL を件数にもリンクの url にも使わない。整った URL は従来どおり。"""
+    import subprocess
+
+    script = r"""
+const fs = require('fs'), vm = require('vm');
+const c = { document: {}, URL, URLSearchParams, console }; c.window = c;
+vm.runInNewContext(fs.readFileSync('templates/ui/traffic-module.js', 'utf8'), c);
+const T = c.VulixTrafficModule;
+const counts = { '[redacted-url]': 12, 'http://a.test/p': 2 };
+const look = (u) => [T.formatFindingsCount(counts, u).count, T.buildFindingsLink('s', u), T.buildCrawlLink('s', u)];
+console.log(JSON.stringify(['[redacted-url]', 'http://b.test //u:MARKER&x=1@y.test', 'ws://u:MARKER@h.test/a',
+  'http://a.test/p'].map(look)));
+"""
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, check=True)
+    hidden = [None, "#/findings?scan=s", "#/crawl?scan=s"]
+    url = "url=http%3A%2F%2Fa.test%2Fp"
+    assert json.loads(proc.stdout) == [hidden, hidden, hidden, [2, f"#/findings?scan=s&{url}", f"#/crawl?scan=s&{url}"]]
+
+
+def test_server_redacts_userinfo_after_long_s_scheme():
+    """IGNORECASE で http と一致する長い s の scheme も、http と同じ区切り方で伏せる。"""
+    from wscan.traffic_reader import traffic_match_url
+
+    assert traffic_match_url("/proxy/http\u017f://u:MARKER;x=1@") == "/proxy/http\u017f://<redacted>@"
+
+
+def test_knowledge_view_does_not_link_pages_and_traffic_across_hidden_urls():
+    """伏せて同じ文字列になった別々の壊れた URL は、ページと通信を対応付けない。"""
+    urls = [f"http://{h}.test //u:MARKER&x=1@x.test" for h in ("a", "b")]
+    view = project_knowledge_view({
+        "scan_id": "s", "status": "done", "visited_urls": urls,
+        "traffic_entries": [{"id": "t_a", "method": "GET", "url": urls[0], "status": 200}],
+    })
+    assert [n for n in view["entities"] if n["kind"] == "page"]
+    assert not [e for e in view["edges"] if e["kind"] == "has_traffic"]
+
+
+@pytest.mark.parametrize("source", ["evidence", "checkpoint_only", "empty_evidence", "running_resume"])
+def test_knowledge_links_a_finding_only_when_findings_api_can_open_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str
+):
+    """Findings API が返さない保存分の Finding には、直接のリンクを出さず URL の絞り込みにする。"""
+    finding = {"id": "f_saved", "url": "http://127.0.0.1:8000/a", "check_type": "xss", "field_name": "q"}
+    scan_dir = tmp_path / "scan_b"
+    scan_dir.mkdir()
+    (scan_dir / "checkpoint.json").write_text(json.dumps({"findings": [finding]}), encoding="utf-8")
+    if source != "checkpoint_only":
+        saved = [] if source == "empty_evidence" else [finding]
+        _seed_scan(tmp_path, "scan_b", findings=saved)
+    monkeypatch.setattr("wscan.monitor.OUTPUT_BASE", tmp_path)
+    srv = MonitorServer(output_dir=scan_dir)
+    if source == "running_resume":
+        srv.scan_in_progress, srv.current_scan_id = True, "scan_b"
+    client = TestClient(srv.app)
+
+    view = client.get("/api/v1/scans/scan_b/knowledge-view").json()
+    links = [r["ui_link"] for n in view["entities"] for r in n.get("evidence_refs") or [] if r["kind"] == "finding"]
+    api = client.get("/api/v1/scans/scan_b/findings").json().get("findings") or []
+
+    assert links and all(link.startswith("#/findings?scan=scan_b&") and "url=" in link for link in links)
+    assert all(("finding=f_saved" in link) == bool(api) for link in links), (api, links)
+    assert bool(api) == (source == "evidence")
+
+
 def test_knowledge_ui_link_and_finding_key_redact_session_token_and_relative_urls():
     """単一入力表（JSON）で Python と画面 3 実装（Findings/Crawl/Traffic）の URL 伏せ字一致、および finding_ref / 互換別名 / 衝突拒否を検証。"""
     import subprocess
@@ -1403,7 +1488,8 @@ const results = cases.map((tc) => ({
   id: tc.id,
   findings: F.redactLinkUrl(tc.input),
   crawl: C.redactLinkUrl(tc.input),
-  traffic: decodeURIComponent(T.buildCrawlLink('s', tc.input).split('&url=')[1]),
+  // 通信画面は伏せ切れない URL を url に付けない。
+  traffic: decodeURIComponent(T.buildCrawlLink('s', tc.input).split('&url=')[1] ?? '%5Bredacted-url%5D'),
 }));
 const fA = { url: 'http://example.test/page?token=MARKER_A', field_name: 'q', check_type: 'xss', evidence_type: 'dom', payload: 'P' };
 const fB = { url: 'http://example.test/page?token=MARKER_B', field_name: 'q', check_type: 'xss', evidence_type: 'dom', payload: 'P' };

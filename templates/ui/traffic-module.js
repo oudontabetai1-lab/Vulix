@@ -120,6 +120,27 @@
     return out;
   }
 
+  // userinfo らしい形が残るか、先頭の authority を安全に解釈できないか（サーバー側と同じ規則）。
+  function mayKeepUserinfo(original, redacted) {
+    if (!original.includes('@')) return false;
+    const leadRe = /^(?:https?:[/\\]*|[/\\]{2,}|[a-z][a-z0-9+.\-]*:\/\/(?![/\\]))([^/\\?#]*)/i;
+    let lead = leadRe.exec(redacted.trim());
+    if (lead) {
+      const userinfo = lead[1].slice(0, Math.max(lead[1].lastIndexOf('@'), 0));
+      if (userinfo !== '' && userinfo !== '<redacted>') return true;
+    }
+    // ホストは伏せる前の形で調べる（userinfo の伏せ処理が壊れた部分を飲み込むことがある）。
+    lead = leadRe.exec(original.trim());
+    if (lead) {
+      const host = lead[1].slice(lead[1].lastIndexOf('@') + 1).split('<redacted>').join('x');
+      if (!/^(?:\[[0-9A-Za-z:.%]+\]|[^\s\x00-\x1f\x7f<>\[\]^|:]+)(?::[0-9]*)?$/.test(host)) return true;
+      // ホストに書けない文字の percent 表記（空白・区切り等）。
+      if (/%(?:[01][0-9a-f]|2[035f]|3[acef]|40|5[b-e]|7[cf])/i.test(host)) return true;
+    }
+    // file:/// や webpack:/// は userinfo ではない。http(s)・ftp・ws は余分なスラッシュを読み飛ばすので隠す。
+    return /(?:(?:^|(?<=[?&#;=,\s]))[/\\]{2,}|(?<=:)[/\\]{2}(?![/\\])|(?<=(?:https?|ftp|wss?):)[/\\]{3,})(?!<redacted>@)[^/\\?#\s&;]+@/i.test(redacted);
+  }
+
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
     if (!str) return '';
@@ -142,7 +163,8 @@
         return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
       });
     }
-    return before + tail;
+    const result = before + tail;
+    return mayKeepUserinfo(str, result) ? '[redacted-url]' : result;
   }
 
   function redactDisplayText(raw) {
@@ -200,10 +222,15 @@
     return q ? `#/traffic?${q}` : '#/traffic';
   }
 
+  // 伏せて [redacted-url] になる URL は別々のものが同じ文字列になるので、件数にもリンクにも使わない。
+  function isHiddenUrl(url) {
+    return redactLinkUrl(url) === '[redacted-url]';
+  }
+
   function buildCrawlLink(scanId, url) {
     const params = new URLSearchParams();
     if (scanId) params.set('scan', scanId);
-    if (url) params.set('url', redactLinkUrl(url));
+    if (url && !isHiddenUrl(url)) params.set('url', redactLinkUrl(url));
     const q = params.toString();
     return q ? `#/crawl?${q}` : '#/crawl';
   }
@@ -211,7 +238,7 @@
   function buildFindingsLink(scanId, url) {
     const params = new URLSearchParams();
     if (scanId) params.set('scan', scanId);
-    if (url) params.set('url', redactLinkUrl(url));
+    if (url && !isHiddenUrl(url)) params.set('url', redactLinkUrl(url));
     const q = params.toString();
     return q ? `#/findings?${q}` : '#/findings';
   }
@@ -222,7 +249,7 @@
    * Only returns isUnknown: false when the findings response actually loaded.
    */
   function formatFindingsCount(findingsByUrl, url) {
-    if (findingsByUrl === null || typeof findingsByUrl !== 'object') {
+    if (findingsByUrl === null || typeof findingsByUrl !== 'object' || isHiddenUrl(url)) {
       return { loaded: false, count: null, isUnknown: true, text: 'unknown / 未読込' };
     }
     const normUrl = (url || '').trim().replace(/\/+$/, '').toLowerCase();
@@ -1342,7 +1369,7 @@
           const map = {};
           res.data.findings.forEach(function (f) {
             const matchUrl = f && ((typeof f.traffic_match_url === 'string' && f.traffic_match_url.trim()) ? f.traffic_match_url : f.url);
-            if (matchUrl) {
+            if (matchUrl && !isHiddenUrl(matchUrl)) {
               const norm = String(matchUrl).trim().replace(/\/+$/, '').toLowerCase();
               map[norm] = (map[norm] || 0) + 1;
             }
