@@ -7,6 +7,7 @@ step budget、進展停止、coverage、checkpoint、証跡完全性を管理す
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import secrets
 import os
@@ -25,7 +26,7 @@ from wscan.content_provenance import (
 )
 from wscan.request_logger import _RE_JSON_TAIL, is_sensitive_header, redact_text, redact_url
 from wscan.url_normalize import normalize_proxy_endpoint
-from wscan.url_scope import is_sensitive_query_key
+from wscan.url_scope import is_sensitive_query_key, redact_config_url
 
 
 STATE_FILENAME = "agent_state.json"
@@ -37,6 +38,8 @@ VERIFICATION_RESULTS_FILENAME = "verification_results.jsonl"
 EVENTS_FILENAME = "agent_events.jsonl"
 TOOL_CALLS_FILENAME = "agent_tool_calls.jsonl"
 SCHEMA_VERSION = 1
+SPEC_HASH_FORMAT_LEGACY = "legacy-sha256"
+SPEC_HASH_FORMAT_SALTED = "scrypt-v2"
 _INTERNAL_ID_KEYS = frozenset({
     "candidate_id",
     "work_id",
@@ -394,6 +397,19 @@ class AgentWorkItem:
         return cls(**{k: v for k, v in values.items() if k in known})
 
 
+def _require_ascii_str(
+    value: Any, field_name: str, *, allow_empty: bool = False
+) -> str:
+    """checkpoint の文字列フィールドの型と ASCII 性を検証する（不正なら ValueError）。"""
+    if not isinstance(value, str):
+        raise ValueError(f"Agent resume state has invalid {field_name}")
+    if not allow_empty and not value:
+        raise ValueError(f"Agent resume state is missing {field_name}")
+    if not value.isascii():
+        raise ValueError(f"Agent resume state has invalid {field_name}")
+    return value
+
+
 def _auth_fingerprint(material: str, salt: str) -> str:
     """認証秘密の resume 照合用フィンガープリント（純粋）。
 
@@ -403,8 +419,9 @@ def _auth_fingerprint(material: str, salt: str) -> str:
     """
     if not material:
         return ""
+    salt_str = _require_ascii_str(salt, "auth_salt", allow_empty=True)
     return hashlib.scrypt(
-        material.encode("utf-8"), salt=bytes.fromhex(salt or ""), n=2 ** 14, r=8, p=1, dklen=32,
+        material.encode("utf-8"), salt=bytes.fromhex(salt_str), n=2 ** 14, r=8, p=1, dklen=32,
     ).hex()
 
 
@@ -678,24 +695,55 @@ class AgentRunSpec:
     def to_dict(self) -> dict:
         return asdict(self)
 
-    @property
-    def spec_hash(self) -> str:
+    def _hash_payload(
+        self,
+        *,
+        redact_urls: bool,
+        auth_context_hash: str | None = None,
+    ) -> str:
         data = self.to_dict()
         # standard / agent は hash に含めない（導入前の checkpoint を resume できるように）
         if data.get("profile") == RuntimeProfile.STANDARD.value:
             data.pop("profile")
         if data.get("execution_profile") == "agent":
             data.pop("execution_profile")
-        payload = json.dumps(
+        if auth_context_hash is not None:
+            data["auth_context_hash"] = auth_context_hash
+        if redact_urls:
+            data["target_url"] = redact_config_url(self.target_url)
+            data["target_urls"] = [redact_config_url(u) for u in self.target_urls]
+            data["access_urls"] = [redact_config_url(u) for u in self.access_urls]
+            data["exclude_urls"] = [redact_config_url(u) for u in self.exclude_urls]
+        return json.dumps(
             data, ensure_ascii=False, sort_keys=True, separators=(",", ":")
         )
+
+    @property
+    def spec_hash(self) -> str:
+        """URL 資格情報を除いた決定論ハッシュ（無塩 SHA-256 へ URL 秘密を入れない）。"""
+        payload = self._hash_payload(redact_urls=True)
         return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def legacy_spec_hash(self, *, auth_context_hash: str | None = None) -> str:
+        """旧形式（修正前 checkpoint）の照合専用。新規保存には使わない。"""
+        payload = self._hash_payload(
+            redact_urls=False, auth_context_hash=auth_context_hash
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def salted_spec_hash(self, salt: str) -> str:
+        """per-run salt 付き scrypt による resume 同一性ハッシュ（URL 資格情報も含む）。"""
+        if not salt:
+            raise ValueError("salt is required for salted spec_hash")
+        payload = "wscan-agent-spec-v2\0" + self._hash_payload(redact_urls=False)
+        return _auth_fingerprint(payload, salt)
 
 
 @dataclass
 class AgentRunState:
     run_id: str
     spec_hash: str
+    spec_hash_format: str = SPEC_HASH_FORMAT_LEGACY
     status: AgentRunStatus = AgentRunStatus.RUNNING
     phase: AgentPhase = AgentPhase.INITIALIZING
     consumed_steps: int = 0
@@ -733,6 +781,8 @@ class AgentRunState:
         data["phase"] = self.phase.value
         data["work_queue"] = [item.to_dict() for item in self.work_queue]
         data["schema_version"] = SCHEMA_VERSION
+        if self.spec_hash_format == SPEC_HASH_FORMAT_LEGACY:
+            data.pop("spec_hash_format", None)
         if not self.notes:
             data.pop("notes", None)
         if not self.llm_usage:
@@ -747,6 +797,17 @@ class AgentRunState:
             raise ValueError("unsupported agent checkpoint schema")
         values = dict(data)
         values.pop("schema_version", None)
+        if "spec_hash_format" not in values:
+            values["spec_hash_format"] = SPEC_HASH_FORMAT_LEGACY
+        elif values["spec_hash_format"] != SPEC_HASH_FORMAT_SALTED:
+            raise ValueError("unsupported agent checkpoint spec_hash_format")
+        values["spec_hash"] = _require_ascii_str(values.get("spec_hash"), "spec_hash")
+        values["auth_salt"] = _require_ascii_str(
+            values.get("auth_salt", ""), "auth_salt", allow_empty=True
+        )
+        values["auth_fingerprint"] = _require_ascii_str(
+            values.get("auth_fingerprint", ""), "auth_fingerprint", allow_empty=True
+        )
         values["reviewer_gaps"] = values.get("reviewer_gaps", [])
         values["exploration_plan"] = _sanitize_loaded_exploration_plan(values.get("exploration_plan"))
         values["status"] = AgentRunStatus(values.get("status", "running"))
@@ -998,6 +1059,8 @@ class AgentHarness:
         repeat_threshold: int = 3,
         secret_values: Iterable[str] = (),
         auth_secret_material: str = "",
+        legacy_auth_context_hash: str | None = None,
+        legacy_auth_secret_material: str | None = None,
         agent_jit_context: bool = False,
         information_gain_shadow: bool = False,
         phase_owner: object = None,
@@ -1031,23 +1094,80 @@ class AgentHarness:
         ))
 
         self.notes_discarded = 0
+        migrate_legacy_spec_hash = False
         if resume:
             self.state = self._load_state()
             self.notes_discarded = getattr(self.state, "notes_discarded", 0)
-            if self.state.spec_hash != spec.spec_hash:
-                raise ValueError(
-                    "Agent resume spec mismatch: target/provider/model/checks/max_steps "
-                    "must match the original run"
+            if self.state.spec_hash_format == SPEC_HASH_FORMAT_SALTED:
+                # 新形式は salt 付き scrypt でのみ照合する（旧形式へ格下げしない）。
+                state_salt = _require_ascii_str(self.state.auth_salt, "auth_salt")
+                state_spec_hash = _require_ascii_str(self.state.spec_hash, "spec_hash")
+                state_auth_fp = _require_ascii_str(
+                    self.state.auth_fingerprint, "auth_fingerprint", allow_empty=True
                 )
-            if self.state.auth_fingerprint != _auth_fingerprint(
-                auth_secret_material, self.state.auth_salt
-            ):
-                raise ValueError(
-                    "Agent resume auth mismatch: credentials/headers must match the original run"
+                try:
+                    bytes.fromhex(state_salt)
+                except ValueError as exc:
+                    raise ValueError("Agent resume state has invalid auth_salt") from exc
+                expected_spec_hash = spec.salted_spec_hash(state_salt)
+                if not hmac.compare_digest(state_spec_hash, expected_spec_hash):
+                    raise ValueError(
+                        "Agent resume spec mismatch: target/provider/model/checks/max_steps "
+                        "must match the original run"
+                    )
+                expected_auth_fp = _auth_fingerprint(auth_secret_material, state_salt)
+                if not hmac.compare_digest(state_auth_fp, expected_auth_fp):
+                    raise ValueError(
+                        "Agent resume auth mismatch: credentials/headers must match the original run"
+                    )
+            elif self.state.spec_hash_format == SPEC_HASH_FORMAT_LEGACY:
+                # 修正前の旧形式 checkpoint は旧方式で照合し、一致したら保存前に新形式へ移行する。
+                state_spec_hash = _require_ascii_str(self.state.spec_hash, "spec_hash")
+                state_salt = _require_ascii_str(
+                    self.state.auth_salt, "auth_salt", allow_empty=True
                 )
+                state_auth_fp = _require_ascii_str(
+                    self.state.auth_fingerprint, "auth_fingerprint", allow_empty=True
+                )
+                expected_legacy_spec = spec.legacy_spec_hash(
+                    auth_context_hash=legacy_auth_context_hash
+                )
+                if not hmac.compare_digest(state_spec_hash, expected_legacy_spec):
+                    raise ValueError(
+                        "Agent resume spec mismatch: target/provider/model/checks/max_steps "
+                        "must match the original run"
+                    )
+                legacy_material = (
+                    auth_secret_material
+                    if legacy_auth_secret_material is None
+                    else legacy_auth_secret_material
+                )
+                try:
+                    expected_legacy_auth = _auth_fingerprint(legacy_material, state_salt)
+                except ValueError as exc:
+                    raise ValueError("Agent resume state has invalid auth_salt") from exc
+                if not hmac.compare_digest(state_auth_fp, expected_legacy_auth):
+                    raise ValueError(
+                        "Agent resume auth mismatch: credentials/headers must match the original run"
+                    )
+                migrate_legacy_spec_hash = True
+            else:
+                raise ValueError("Agent resume state has unsupported spec_hash_format")
             self._base_consumed = self.state.consumed_steps
             if self.remaining_steps <= 0:
                 raise ValueError("Agent resume has no remaining step budget")
+            if migrate_legacy_spec_hash:
+                # 旧ハッシュを state / manifest のどちらにも残さない。
+                # checkpoint 保存より先に既存 manifest を原子的に書き換えることで、
+                # 書き換え不能時は何も変えずに再開を断り、途中終了しても次の再開で直せる。
+                new_salt = secrets.token_hex(16)
+                new_spec_hash = spec.salted_spec_hash(new_salt)
+                new_auth_fp = _auth_fingerprint(auth_secret_material, new_salt)
+                self._migrate_legacy_manifest(new_spec_hash)
+                self.state.auth_salt = new_salt
+                self.state.spec_hash = new_spec_hash
+                self.state.spec_hash_format = SPEC_HASH_FORMAT_SALTED
+                self.state.auth_fingerprint = new_auth_fp
             prev_stop_reason = self.state.stop_reason
             plan = self.state.exploration_plan if isinstance(self.state.exploration_plan, dict) else {}
             plan_status = str(plan.get("status") or "")
@@ -1081,10 +1201,16 @@ class AgentHarness:
                 )
             salt = secrets.token_hex(16)
             self.state = AgentRunState(
-                run_id=f"agent-{uuid.uuid4().hex}", spec_hash=spec.spec_hash,
-                auth_salt=salt, auth_fingerprint=_auth_fingerprint(auth_secret_material, salt),
+                run_id=f"agent-{uuid.uuid4().hex}",
+                spec_hash=spec.salted_spec_hash(salt),
+                spec_hash_format=SPEC_HASH_FORMAT_SALTED,
+                auth_salt=salt,
+                auth_fingerprint=_auth_fingerprint(auth_secret_material, salt),
             )
-        self.checkpoint()
+        if not self.checkpoint() and migrate_legacy_spec_hash:
+            raise ValueError(
+                "Agent resume failed: could not persist migrated checkpoint state"
+            )
 
     @property
     def remaining_steps(self) -> int:
@@ -2189,6 +2315,53 @@ class AgentHarness:
                 pass
             return False
 
+    def _migrate_legacy_manifest(self, new_spec_hash: str) -> None:
+        """旧形式 manifest の spec_hash / spec_hash_format だけを原子的に新形式へ書き換える。
+
+        symlink の manifest はリンク先へ旧ハッシュを残さないため先頭で拒否する。
+        検証がすべて通った後で残存する agent_manifest.json.tmp を削除し（symlink なら
+        リンクのみ削除）、既存 manifest があれば原子的に書き換える。拒否時は何も変えない。
+        """
+        if self.manifest_path.is_symlink():
+            raise ValueError(
+                "Agent resume failed: legacy agent_manifest.json must not be a symlink"
+            )
+        tmp_path = self.manifest_path.with_name(self.manifest_path.name + ".tmp")
+        updated: dict | None = None
+        if self.manifest_path.exists():
+            try:
+                raw_text = self.manifest_path.read_text(encoding="utf-8")
+                manifest = json.loads(raw_text)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise ValueError(
+                    "Agent resume failed: legacy agent_manifest.json is unreadable or corrupt"
+                ) from exc
+            if not isinstance(manifest, dict):
+                raise ValueError(
+                    "Agent resume failed: legacy agent_manifest.json must be a JSON object"
+                )
+            if manifest.get("run_id") != self.state.run_id:
+                raise ValueError(
+                    "Agent resume failed: agent_manifest.json run_id does not match checkpoint state"
+                )
+            updated = dict(manifest)
+            updated["spec_hash"] = new_spec_hash
+            updated["spec_hash_format"] = SPEC_HASH_FORMAT_SALTED
+
+        if tmp_path.exists() or tmp_path.is_symlink():
+            try:
+                tmp_path.unlink()
+            except OSError as exc:
+                raise ValueError(
+                    "Agent resume failed: could not remove leftover agent_manifest.json.tmp"
+                ) from exc
+
+        if updated is not None:
+            if not self._atomic_write_json(self.manifest_path, updated, force=True):
+                raise ValueError(
+                    "Agent resume failed: could not rewrite legacy agent_manifest.json"
+                )
+
     def _note_evidence_error(self, error: str) -> None:
         self._evidence_failed = True
         if error not in self.state.evidence_errors:
@@ -2198,7 +2371,8 @@ class AgentHarness:
         payload = {
             "schema_version": SCHEMA_VERSION,
             "run_id": self.state.run_id,
-            "spec_hash": self.spec.spec_hash,
+            "spec_hash": self.state.spec_hash,
+            "spec_hash_format": self.state.spec_hash_format,
             "status": self.state.status.value,
             "resolved_provider": self.spec.provider,
             "resolved_model": self.spec.model,

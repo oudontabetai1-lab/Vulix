@@ -831,3 +831,485 @@ def test_dynamic_verification_cannot_promote_deterministic_confirmation(tmp_path
     candidate = harness.state.hypotheses[0]
     assert candidate["deterministic_confirmed"] is False
     assert candidate["source_label"] == "agent_dynamic_verified"
+
+
+def _spec_with_url_credentials(
+    *,
+    target_url="https://u1:p1@fixture.test/app?k=v1",
+    target_urls=("https://u2:p2@fixture.test/t?t=v2",),
+    access_urls=("https://u3:p3@fixture.test/a?a=v3",),
+    exclude_urls=("https://u4:p4@fixture.test/logout?x=v4",),
+    model="exact-model",
+    checks=("xss", "sqli"),
+):
+    return AgentRunSpec(
+        mode="agent",
+        target_url=target_url,
+        target_urls=target_urls,
+        access_urls=access_urls,
+        exclude_urls=exclude_urls,
+        exclude_fields=("csrf_token",),
+        checks=checks,
+        provider="ollama",
+        model=model,
+        max_steps=5,
+    )
+
+
+def test_persisted_spec_hash_uses_per_run_salt_and_hides_url_credentials(tmp_path):
+    from wscan.agent_harness import SPEC_HASH_FORMAT_SALTED
+
+    original = _spec_with_url_credentials()
+    changed_cred = _spec_with_url_credentials(
+        target_url="https://u1:other@fixture.test/app?k=v1",
+    )
+    # 無塩の spec_hash プロパティも URL 資格情報を含めない
+    assert original.spec_hash == changed_cred.spec_hash
+    legacy_unsalted = original.legacy_spec_hash()
+    assert original.spec_hash != legacy_unsalted
+
+    run_a = tmp_path / "run_a"
+    run_b = tmp_path / "run_b"
+    harness_a = AgentHarness(run_a, original)
+    harness_a.finalize(success=False, coverage_complete=False)
+    harness_b = AgentHarness(run_b, original)
+    harness_b.finalize(success=False, coverage_complete=False)
+
+    state_a = json.loads((run_a / "agent_state.json").read_text(encoding="utf-8"))
+    manifest_a = json.loads((run_a / "agent_manifest.json").read_text(encoding="utf-8"))
+    state_b = json.loads((run_b / "agent_state.json").read_text(encoding="utf-8"))
+
+    assert state_a["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert manifest_a["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert state_a["spec_hash"] == manifest_a["spec_hash"]
+    # 無塩 SHA-256 を保存せず、run ごとに別 salt で異なる値になる
+    assert state_a["spec_hash"] != legacy_unsalted
+    assert manifest_a["spec_hash"] != legacy_unsalted
+    assert state_a["spec_hash"] != original.spec_hash
+    assert state_a["spec_hash"] != state_b["spec_hash"]
+
+    # 同一条件なら resume 成功
+    AgentHarness(run_a, original, resume=True)
+
+    # URL 資格情報や query のみ異なる resume はすべて拒否
+    variants = (
+        _spec_with_url_credentials(target_url="https://u1:other@fixture.test/app?k=v1"),
+        _spec_with_url_credentials(target_url="https://u1:p1@fixture.test/app?k=other"),
+        _spec_with_url_credentials(target_urls=("https://u2:other@fixture.test/t?t=v2",)),
+        _spec_with_url_credentials(access_urls=("https://u3:p3@fixture.test/a?a=other",)),
+        _spec_with_url_credentials(exclude_urls=("https://u4:other@fixture.test/logout?x=v4",)),
+        _spec_with_url_credentials(model="other-model"),
+        _spec_with_url_credentials(checks=("xss",)),
+    )
+    for variant in variants:
+        with pytest.raises(ValueError, match="spec mismatch"):
+            AgentHarness(run_a, variant, resume=True)
+
+
+def test_legacy_checkpoint_resumes_migrates_and_blocks_downgrade(tmp_path):
+    from wscan.agent_harness import (
+        SCHEMA_VERSION,
+        SPEC_HASH_FORMAT_SALTED,
+        _auth_fingerprint,
+    )
+
+    original = _spec_with_url_credentials()
+    legacy_hash = original.legacy_spec_hash()
+    old_salt = "0123456789abcdef0123456789abcdef"
+    material = '{"auth_pass":"pw","auth_user":"u","headers":[],"totp_secret":""}'
+    legacy_state = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": "agent-legacy-run",
+        "spec_hash": legacy_hash,
+        "status": "partial",
+        "phase": "executing",
+        "consumed_steps": 1,
+        "auth_salt": old_salt,
+        "auth_fingerprint": _auth_fingerprint(material, old_salt),
+    }
+    state_path = tmp_path / "agent_state.json"
+    state_path.write_text(json.dumps(legacy_state), encoding="utf-8")
+
+    # 旧形式でも資格情報だけ違う resume は拒否され、checkpoint は書き換わらない
+    wrong_cred = _spec_with_url_credentials(
+        target_url="https://u1:wrong@fixture.test/app?k=v1",
+    )
+    with pytest.raises(ValueError, match="spec mismatch"):
+        AgentHarness(tmp_path, wrong_cred, resume=True, auth_secret_material=material)
+    assert "spec_hash_format" not in json.loads(state_path.read_text(encoding="utf-8"))
+
+    # 一致すれば resume でき、直後の保存で新形式へ移行して旧ハッシュを残さない
+    resumed = AgentHarness(tmp_path, original, resume=True, auth_secret_material=material)
+    resumed.finalize(success=False, coverage_complete=False)
+    migrated_raw = state_path.read_text(encoding="utf-8")
+    migrated = json.loads(migrated_raw)
+    manifest_raw = (tmp_path / "agent_manifest.json").read_text(encoding="utf-8")
+    manifest = json.loads(manifest_raw)
+
+    assert migrated["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert migrated["spec_hash"] != legacy_hash
+    assert legacy_hash not in migrated_raw
+    assert legacy_hash not in manifest_raw
+    assert manifest["spec_hash"] == migrated["spec_hash"]
+
+    # 移行後の再 resume も同一条件なら成功・資格情報変更は拒否
+    AgentHarness(tmp_path, original, resume=True, auth_secret_material=material)
+    with pytest.raises(ValueError, match="spec mismatch"):
+        AgentHarness(tmp_path, wrong_cred, resume=True, auth_secret_material=material)
+
+    # 格下げ防止: 新形式フラグのまま旧無塩ハッシュを差し込んでも旧方式では通さない
+    downgraded = dict(migrated)
+    downgraded["spec_hash"] = legacy_hash
+    state_path.write_text(json.dumps(downgraded), encoding="utf-8")
+    with pytest.raises(ValueError, match="spec mismatch"):
+        AgentHarness(tmp_path, original, resume=True, auth_secret_material=material)
+
+    # 明示された未知・旧形式ラベルは拒否する
+    for bad_format in ("legacy-sha256", "sha256", "", "v99"):
+        bad = dict(migrated)
+        bad["spec_hash_format"] = bad_format
+        state_path.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match="spec_hash_format"):
+            AgentHarness(tmp_path, original, resume=True, auth_secret_material=material)
+
+
+def test_legacy_resume_migrates_manifest_before_finalize_and_handles_edge_cases(
+    tmp_path, monkeypatch
+):
+    from wscan.agent_harness import (
+        SCHEMA_VERSION,
+        SPEC_HASH_FORMAT_SALTED,
+        _auth_fingerprint,
+    )
+
+    original = _spec_with_url_credentials()
+    legacy_hash = original.legacy_spec_hash()
+    old_salt = "0123456789abcdef0123456789abcdef"
+    material = '{"auth_pass":"pw","auth_user":"u","headers":[],"totp_secret":""}'
+
+    def _seed(directory, *, manifest_data="default"):
+        directory.mkdir(parents=True, exist_ok=True)
+        state = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "agent-legacy-run",
+            "spec_hash": legacy_hash,
+            "status": "partial",
+            "phase": "executing",
+            "consumed_steps": 1,
+            "auth_salt": old_salt,
+            "auth_fingerprint": _auth_fingerprint(material, old_salt),
+        }
+        (directory / "agent_state.json").write_text(json.dumps(state), encoding="utf-8")
+        if manifest_data == "default":
+            manifest = {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": "agent-legacy-run",
+                "spec_hash": legacy_hash,
+                "status": "partial",
+                "visited_url_count": 3,
+                "custom_keep": "preserved",
+            }
+            (directory / "agent_manifest.json").write_text(
+                json.dumps(manifest), encoding="utf-8"
+            )
+        elif manifest_data is not None:
+            (directory / "agent_manifest.json").write_text(manifest_data, encoding="utf-8")
+
+    # 1. 拒否時（資格情報不一致）は state も manifest も書き換えない
+    d_reject = tmp_path / "reject"
+    _seed(d_reject)
+    before_state = (d_reject / "agent_state.json").read_text(encoding="utf-8")
+    before_manifest = (d_reject / "agent_manifest.json").read_text(encoding="utf-8")
+    wrong_cred = _spec_with_url_credentials(
+        target_url="https://u1:wrong@fixture.test/app?k=v1"
+    )
+    with pytest.raises(ValueError, match="spec mismatch"):
+        AgentHarness(d_reject, wrong_cred, resume=True, auth_secret_material=material)
+    assert (d_reject / "agent_state.json").read_text(encoding="utf-8") == before_state
+    assert (d_reject / "agent_manifest.json").read_text(encoding="utf-8") == before_manifest
+
+    # 2. finalize() を呼ばずに終了しても、移行時点で manifest の旧無塩ハッシュが消え他項目は残る
+    d_ok = tmp_path / "ok_no_finalize"
+    _seed(d_ok)
+    AgentHarness(d_ok, original, resume=True, auth_secret_material=material)
+    st_raw = (d_ok / "agent_state.json").read_text(encoding="utf-8")
+    mf_raw = (d_ok / "agent_manifest.json").read_text(encoding="utf-8")
+    st, mf = json.loads(st_raw), json.loads(mf_raw)
+    assert st["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert mf["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert mf["spec_hash"] == st["spec_hash"]
+    assert legacy_hash not in st_raw
+    assert legacy_hash not in mf_raw
+    assert mf["visited_url_count"] == 3
+    assert mf["custom_keep"] == "preserved"
+
+    # 3. manifest が無い旧 checkpoint はそのまま移行でき、不要な manifest を作らない
+    d_missing = tmp_path / "missing_manifest"
+    _seed(d_missing, manifest_data=None)
+    AgentHarness(d_missing, original, resume=True, auth_secret_material=material)
+    assert not (d_missing / "agent_manifest.json").exists()
+    assert json.loads((d_missing / "agent_state.json").read_text(encoding="utf-8"))[
+        "spec_hash_format"
+    ] == SPEC_HASH_FORMAT_SALTED
+
+    # 4. manifest が壊れている場合は無塩ハッシュ残存を防いで再開を断り、どちらも変えない
+    d_corrupt = tmp_path / "corrupt_manifest"
+    _seed(d_corrupt, manifest_data="{broken-json")
+    before_state = (d_corrupt / "agent_state.json").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="agent_manifest.json"):
+        AgentHarness(d_corrupt, original, resume=True, auth_secret_material=material)
+    assert (d_corrupt / "agent_state.json").read_text(encoding="utf-8") == before_state
+    assert (d_corrupt / "agent_manifest.json").read_text(encoding="utf-8") == "{broken-json"
+
+    # 5. manifest の run_id が異なる場合は再開を断り、どちらも変えない
+    d_other = tmp_path / "other_run_id"
+    other_manifest = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "agent-different-run",
+            "spec_hash": legacy_hash,
+        }
+    )
+    _seed(d_other, manifest_data=other_manifest)
+    before_state = (d_other / "agent_state.json").read_text(encoding="utf-8")
+    with pytest.raises(ValueError, match="run_id"):
+        AgentHarness(d_other, original, resume=True, auth_secret_material=material)
+    assert (d_other / "agent_state.json").read_text(encoding="utf-8") == before_state
+    assert (d_other / "agent_manifest.json").read_text(encoding="utf-8") == other_manifest
+
+    # 6. manifest の書き込みに失敗したときは state を変えずに再開を断る
+    d_unwritable = tmp_path / "unwritable_manifest"
+    _seed(d_unwritable)
+    before_state = (d_unwritable / "agent_state.json").read_text(encoding="utf-8")
+    real_write = AgentHarness._atomic_write_json
+
+    def _fail_manifest_write(self, path, data, force=False):
+        if path == self.manifest_path:
+            return False
+        return real_write(self, path, data, force=force)
+
+    monkeypatch.setattr(AgentHarness, "_atomic_write_json", _fail_manifest_write)
+    with pytest.raises(ValueError, match="agent_manifest.json"):
+        AgentHarness(d_unwritable, original, resume=True, auth_secret_material=material)
+    assert (d_unwritable / "agent_state.json").read_text(encoding="utf-8") == before_state
+    monkeypatch.setattr(AgentHarness, "_atomic_write_json", real_write)
+
+    # 7. manifest 書き換え後・checkpoint 保存前に落ちた状態でも、次の再開で両方一致して直る
+    d_partial = tmp_path / "partial_crash"
+    already_migrated_manifest = json.dumps(
+        {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "agent-legacy-run",
+            "spec_hash": "a" * 64,
+            "spec_hash_format": SPEC_HASH_FORMAT_SALTED,
+            "status": "partial",
+        }
+    )
+    _seed(d_partial, manifest_data=already_migrated_manifest)
+    AgentHarness(d_partial, original, resume=True, auth_secret_material=material)
+    st_p = json.loads((d_partial / "agent_state.json").read_text(encoding="utf-8"))
+    mf_p = json.loads((d_partial / "agent_manifest.json").read_text(encoding="utf-8"))
+    assert st_p["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert mf_p["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert st_p["spec_hash"] == mf_p["spec_hash"]
+    assert st_p["spec_hash"] != "a" * 64
+
+
+@pytest.mark.parametrize(
+    "patch",
+    [
+        {"spec_hash": 1},
+        {"spec_hash": "é" * 64},
+        {"auth_fingerprint": 5},
+        {"auth_fingerprint": "é"},
+        {"auth_salt": 5},
+        {"auth_salt": "zz"},
+        {"auth_salt": ""},
+        {"spec_hash_format": 2},
+        {"spec_hash_format": "legacy-sha256"},
+    ],
+)
+@pytest.mark.parametrize("source_format", ["scrypt-v2", "legacy"])
+def test_corrupt_checkpoint_fields_raise_value_error_not_type_error(
+    tmp_path, source_format, patch
+):
+    from wscan.agent_harness import (
+        SCHEMA_VERSION,
+        SPEC_HASH_FORMAT_SALTED,
+        _auth_fingerprint,
+    )
+
+    original = _spec_with_url_credentials()
+    material = '{"auth_pass":"pw","auth_user":"u","headers":[],"totp_secret":""}'
+    salt = "0123456789abcdef0123456789abcdef"
+    if source_format == "scrypt-v2":
+        state = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "agent-tamper-run",
+            "spec_hash": original.salted_spec_hash(salt),
+            "spec_hash_format": SPEC_HASH_FORMAT_SALTED,
+            "status": "partial",
+            "phase": "executing",
+            "consumed_steps": 1,
+            "auth_salt": salt,
+            "auth_fingerprint": _auth_fingerprint(material, salt),
+        }
+    else:
+        state = {
+            "schema_version": SCHEMA_VERSION,
+            "run_id": "agent-tamper-run",
+            "spec_hash": original.legacy_spec_hash(),
+            "status": "partial",
+            "phase": "executing",
+            "consumed_steps": 1,
+            "auth_salt": salt,
+            "auth_fingerprint": _auth_fingerprint(material, salt),
+        }
+    state.update(patch)
+    state_path = tmp_path / "agent_state.json"
+    raw = json.dumps(state)
+    state_path.write_text(raw, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        AgentHarness(tmp_path, original, resume=True, auth_secret_material=material)
+    assert state_path.read_text(encoding="utf-8") == raw
+
+
+def test_legacy_manifest_migration_rejects_symlinks_and_cleans_leftover_tmp(tmp_path):
+    """N1/N2: symlink manifest の拒否、残存 .tmp の削除と失敗時拒否、拒否時のディレクトリ不変性。"""
+    import os
+    from wscan.agent_harness import (
+        SCHEMA_VERSION,
+        SPEC_HASH_FORMAT_SALTED,
+        _auth_fingerprint,
+    )
+
+    original = _spec_with_url_credentials()
+    legacy_hash = original.legacy_spec_hash()
+    old_salt = "0123456789abcdef0123456789abcdef"
+    material = '{"auth_pass":"pw","auth_user":"u","headers":[],"totp_secret":""}'
+
+    def _make_state():
+        return json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": "agent-legacy-run",
+                "spec_hash": legacy_hash,
+                "status": "partial",
+                "phase": "executing",
+                "consumed_steps": 1,
+                "auth_salt": old_salt,
+                "auth_fingerprint": _auth_fingerprint(material, old_salt),
+            }
+        )
+
+    def _make_manifest():
+        return json.dumps(
+            {
+                "schema_version": SCHEMA_VERSION,
+                "run_id": "agent-legacy-run",
+                "spec_hash": legacy_hash,
+                "status": "partial",
+                "keep_field": "ok",
+            }
+        )
+
+    def _snapshot(directory):
+        snap = {}
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name):
+            if entry.is_symlink():
+                snap[entry.name] = ("symlink", os.readlink(entry))
+            elif entry.is_dir():
+                snap[entry.name] = ("dir", sorted(p.name for p in entry.iterdir()))
+            else:
+                snap[entry.name] = ("file", entry.read_bytes())
+        return snap
+
+    # 1. 有効な内容を指す symlink manifest (+ .tmp あり) -> 拒否しリンク・リンク先・.tmp・state すべて不変
+    ext_valid = tmp_path / "external_valid_manifest.json"
+    ext_valid.write_text(_make_manifest(), encoding="utf-8")
+    ext_valid_before = ext_valid.read_bytes()
+    d_sym_valid = tmp_path / "sym_valid"
+    d_sym_valid.mkdir()
+    (d_sym_valid / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_sym_valid / "agent_manifest.json").symlink_to(ext_valid)
+    (d_sym_valid / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    snap_before = _snapshot(d_sym_valid)
+    with pytest.raises(ValueError, match="symlink"):
+        AgentHarness(d_sym_valid, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_sym_valid) == snap_before
+    assert ext_valid.read_bytes() == ext_valid_before
+
+    # 2. 行き先の無い symlink manifest (+ .tmp あり) -> 拒否しディレクトリ全体が不変
+    d_sym_broken = tmp_path / "sym_broken"
+    d_sym_broken.mkdir()
+    (d_sym_broken / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_sym_broken / "agent_manifest.json").symlink_to(tmp_path / "does_not_exist.json")
+    (d_sym_broken / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    snap_before = _snapshot(d_sym_broken)
+    with pytest.raises(ValueError, match="symlink"):
+        AgentHarness(d_sym_broken, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_sym_broken) == snap_before
+
+    # 3. 壊れた manifest + .tmp あり -> 検証失敗で拒否し .tmp を含めディレクトリ全体が不変
+    d_corrupt_tmp = tmp_path / "corrupt_with_tmp"
+    d_corrupt_tmp.mkdir()
+    (d_corrupt_tmp / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_corrupt_tmp / "agent_manifest.json").write_text("{corrupt", encoding="utf-8")
+    (d_corrupt_tmp / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    snap_before = _snapshot(d_corrupt_tmp)
+    with pytest.raises(ValueError, match="agent_manifest.json"):
+        AgentHarness(d_corrupt_tmp, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_corrupt_tmp) == snap_before
+
+    # 4. manifest 無し・.tmp だけ -> .tmp が削除され、旧ハッシュが一切残らない
+    d_tmp_only = tmp_path / "tmp_only"
+    d_tmp_only.mkdir()
+    (d_tmp_only / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_tmp_only / "agent_manifest.json.tmp").write_text(_make_manifest(), encoding="utf-8")
+    AgentHarness(d_tmp_only, original, resume=True, auth_secret_material=material)
+    assert not (d_tmp_only / "agent_manifest.json.tmp").exists()
+    assert not (d_tmp_only / "agent_manifest.json").exists()
+    st = json.loads((d_tmp_only / "agent_state.json").read_text(encoding="utf-8"))
+    assert st["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert legacy_hash not in (d_tmp_only / "agent_state.json").read_text(encoding="utf-8")
+
+    # 5. manifest と .tmp の両方（.tmp が外部ファイルへの symlink）-> リンクのみ消しリンク先は不変、manifest と state は移行
+    ext_tmp_target = tmp_path / "external_tmp_target.txt"
+    ext_tmp_target.write_text("do-not-touch", encoding="utf-8")
+    d_both = tmp_path / "manifest_and_sym_tmp"
+    d_both.mkdir()
+    (d_both / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_both / "agent_manifest.json").write_text(_make_manifest(), encoding="utf-8")
+    (d_both / "agent_manifest.json.tmp").symlink_to(ext_tmp_target)
+    AgentHarness(d_both, original, resume=True, auth_secret_material=material)
+    assert not (d_both / "agent_manifest.json.tmp").exists()
+    assert not (d_both / "agent_manifest.json.tmp").is_symlink()
+    assert ext_tmp_target.read_text(encoding="utf-8") == "do-not-touch"
+    st_both = json.loads((d_both / "agent_state.json").read_text(encoding="utf-8"))
+    mf_both = json.loads((d_both / "agent_manifest.json").read_text(encoding="utf-8"))
+    assert st_both["spec_hash_format"] == mf_both["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert st_both["spec_hash"] == mf_both["spec_hash"]
+    assert mf_both["keep_field"] == "ok"
+    assert legacy_hash not in (d_both / "agent_manifest.json").read_text(encoding="utf-8")
+
+    # 6. .tmp を消せない場合（.tmp がディレクトリ）-> 拒否しディレクトリ全体が不変
+    d_cant_unlink = tmp_path / "cant_unlink_tmp"
+    d_cant_unlink.mkdir()
+    (d_cant_unlink / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_cant_unlink / "agent_manifest.json").write_text(_make_manifest(), encoding="utf-8")
+    (d_cant_unlink / "agent_manifest.json.tmp").mkdir()
+    snap_before = _snapshot(d_cant_unlink)
+    with pytest.raises(ValueError, match=r"agent_manifest\.json\.tmp"):
+        AgentHarness(d_cant_unlink, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_cant_unlink) == snap_before
+
+    # 7. 移行時の checkpoint() が書けない場合（agent_state.json.tmp がディレクトリ）-> 拒否し state は不変
+    d_state_blocked = tmp_path / "state_write_blocked"
+    d_state_blocked.mkdir()
+    (d_state_blocked / "agent_state.json").write_text(_make_state(), encoding="utf-8")
+    (d_state_blocked / "agent_state.json.tmp").mkdir()
+    snap_before = _snapshot(d_state_blocked)
+    with pytest.raises(ValueError, match="migrated checkpoint state"):
+        AgentHarness(d_state_blocked, original, resume=True, auth_secret_material=material)
+    assert _snapshot(d_state_blocked) == snap_before

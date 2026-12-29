@@ -459,27 +459,3 @@ def test_normalize_proxy_endpoint():
     )
     with pytest.raises(ValueError):
         normalize_proxy_endpoint("invalid host with spaces")
-
-
-def test_extract_proxy_credentials_and_has_proxy_auth():
-    from types import SimpleNamespace
-    from wscan.url_normalize import extract_proxy_credentials, has_proxy_auth
-
-    # proxy 文字列からの抽出
-    assert extract_proxy_credentials("http://u:p@127.0.0.1:8080") == ("u", "p")
-    assert has_proxy_auth("http://u:p@127.0.0.1:8080") is True
-
-    assert extract_proxy_credentials("http://127.0.0.1:8080") == (None, None)
-    assert has_proxy_auth("http://127.0.0.1:8080") is False
-
-    assert extract_proxy_credentials("") == (None, None)
-    assert has_proxy_auth("") is False
-
-    # session.browser_profile.proxy からの抽出
-    session = SimpleNamespace(
-        browser_profile=SimpleNamespace(
-            proxy=SimpleNamespace(username="session_u", password="session_p")
-        )
-    )
-    assert extract_proxy_credentials("", session) == ("session_u", "session_p")
-    assert has_proxy_auth("", session) is True

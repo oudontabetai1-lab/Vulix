@@ -341,3 +341,149 @@ async def test_llm_initialization_failure_preserves_only_existing_resume_artifac
     else:
         evidence = json.loads((output_dir / "evidence.json").read_text())
         assert evidence["findings"] == []
+
+
+def test_auth_context_hash_strips_url_credentials_and_resume_enforces_them(tmp_path):
+    """login_url / llm_base_url / ollama_url の資格情報は無塩 hash に入れず scrypt で照合する。"""
+    from wscan.agent_harness import (
+        SCHEMA_VERSION,
+        SPEC_HASH_FORMAT_SALTED,
+        AgentHarness,
+        AgentRunSpec,
+        _auth_fingerprint,
+    )
+
+    base = dict(
+        target_url="https://tuser:tpass@app.example.test/?tkey=tval",
+        login_url="https://luser:lpass@login.example.test/sign-in?lkey=lval",
+        llm_provider="openai_compatible",
+        llm_base_url="https://buser:bpass@llm.example.test/v1?bkey=bval",
+        ollama_url="http://ouser:opass@ollama.example.test:11434?okey=oval",
+        auth_user="acct",
+        auth_pass="acct-pw",
+    )
+    orig_scanner = AgentBrowserScanner(**base)
+    orig_ctx = orig_scanner._auth_context_hash()
+    legacy_ctx = orig_scanner._legacy_auth_context_hash()
+    assert orig_ctx != legacy_ctx
+
+    # 資格情報だけ変えても無塩の _auth_context_hash は変わらない（辞書攻撃できない）
+    for delta in (
+        {"login_url": "https://luser:other@login.example.test/sign-in?lkey=lval"},
+        {"login_url": "https://luser:lpass@login.example.test/sign-in?lkey=other"},
+        {"llm_base_url": "https://buser:other@llm.example.test/v1?bkey=bval"},
+        {"llm_base_url": "https://buser:bpass@llm.example.test/v1?bkey=other"},
+        {"ollama_url": "http://ouser:other@ollama.example.test:11434?okey=oval"},
+        {"ollama_url": "http://ouser:opass@ollama.example.test:11434?okey=other"},
+    ):
+        assert AgentBrowserScanner(**(base | delta))._auth_context_hash() == orig_ctx
+
+    def make_spec(scanner):
+        return AgentRunSpec(
+            "agent",
+            scanner.target_url,
+            (scanner.target_url,),
+            (),
+            (),
+            (),
+            ("xss",),
+            scanner.llm_provider,
+            "m",
+            5,
+            auth_context_hash=scanner._auth_context_hash(),
+        )
+
+    out_new = tmp_path / "new_run"
+    AgentHarness(
+        out_new,
+        make_spec(orig_scanner),
+        auth_secret_material=orig_scanner._auth_secret_material(),
+    )
+    # 同一条件の resume は成功
+    AgentHarness(
+        out_new,
+        make_spec(orig_scanner),
+        resume=True,
+        auth_secret_material=orig_scanner._auth_secret_material(),
+    )
+    # URL 中の資格情報だけ違う resume は拒否
+    for delta in (
+        {"target_url": "https://tuser:other@app.example.test/?tkey=tval"},
+        {"login_url": "https://luser:other@login.example.test/sign-in?lkey=lval"},
+        {"login_url": "https://luser:lpass@login.example.test/sign-in?lkey=other"},
+        {"llm_base_url": "https://buser:other@llm.example.test/v1?bkey=bval"},
+        {"ollama_url": "http://ouser:other@ollama.example.test:11434?okey=oval"},
+    ):
+        other = AgentBrowserScanner(**(base | delta))
+        with pytest.raises(ValueError, match="auth mismatch|spec mismatch"):
+            AgentHarness(
+                out_new,
+                make_spec(other),
+                resume=True,
+                auth_secret_material=other._auth_secret_material(),
+            )
+
+    # 旧形式 checkpoint（login_url 等の生 URL を旧 context hash に含めた状態）からの resume と移行
+    out_legacy = tmp_path / "legacy_run"
+    out_legacy.mkdir()
+    old_salt = "abcdef0123456789abcdef0123456789"
+    old_spec_hash = make_spec(orig_scanner).legacy_spec_hash(
+        auth_context_hash=legacy_ctx
+    )
+    legacy_payload = {
+        "schema_version": SCHEMA_VERSION,
+        "run_id": "agent-legacy-auth",
+        "spec_hash": old_spec_hash,
+        "status": "partial",
+        "phase": "executing",
+        "consumed_steps": 1,
+        "auth_salt": old_salt,
+        "auth_fingerprint": _auth_fingerprint(
+            orig_scanner._legacy_auth_secret_material(), old_salt
+        ),
+    }
+    state_file = out_legacy / "agent_state.json"
+    state_file.write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+    # 旧形式でも login_url の資格情報だけ違う resume は拒否
+    wrong_login = AgentBrowserScanner(
+        **(base | {"login_url": "https://luser:wrong@login.example.test/sign-in?lkey=lval"})
+    )
+    with pytest.raises(ValueError, match="spec mismatch|auth mismatch"):
+        AgentHarness(
+            out_legacy,
+            make_spec(wrong_login),
+            resume=True,
+            auth_secret_material=wrong_login._auth_secret_material(),
+            legacy_auth_context_hash=wrong_login._legacy_auth_context_hash(),
+            legacy_auth_secret_material=wrong_login._legacy_auth_secret_material(),
+        )
+
+    # 一致する resume は成功し、新形式へ移行して旧ハッシュを消す
+    AgentHarness(
+        out_legacy,
+        make_spec(orig_scanner),
+        resume=True,
+        auth_secret_material=orig_scanner._auth_secret_material(),
+        legacy_auth_context_hash=orig_scanner._legacy_auth_context_hash(),
+        legacy_auth_secret_material=orig_scanner._legacy_auth_secret_material(),
+    )
+    migrated_text = state_file.read_text(encoding="utf-8")
+    migrated = json.loads(migrated_text)
+    assert migrated["spec_hash_format"] == SPEC_HASH_FORMAT_SALTED
+    assert old_spec_hash not in migrated_text
+    assert legacy_ctx not in migrated_text
+    # 移行後は新形式で再 resume でき、login_url の資格情報違いは拒否される
+    AgentHarness(
+        out_legacy,
+        make_spec(orig_scanner),
+        resume=True,
+        auth_secret_material=orig_scanner._auth_secret_material(),
+    )
+    with pytest.raises(ValueError, match="auth mismatch|spec mismatch"):
+        AgentHarness(
+            out_legacy,
+            make_spec(wrong_login),
+            resume=True,
+            auth_secret_material=wrong_login._auth_secret_material(),
+        )
