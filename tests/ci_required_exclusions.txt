@@ -1,6 +1,12 @@
 # Explicitly excluded from the required test job; run only in non-required suites.
 tests/test_phase_recording_acceptance.py # owned loopback HTTP target and real Chromium scan; WSCAN_E2E=1 local acceptance
 tests/test_phase_send_boundary_acceptance.py # owned loopback HTTP target and real Chromium scans proving no uncounted or post-stop request; WSCAN_E2E=1 local acceptance
+tests/test_phase_pause_e2e.py::test_pause_in_every_phase_then_resume_matches_an_uninterrupted_scan # owned loopback HTTP target and real Chromium scan compares results across phase pauses; WSCAN_E2E=1 local acceptance
+tests/test_phase_pause_e2e.py::test_pause_around_a_confirmation # owned loopback HTTP target and real Chromium scan verifies pause/resume around authority confirmation; WSCAN_E2E=1 local acceptance
+tests/test_phase_pause_e2e.py::test_stop_at_safe_boundary_finishes_the_unit_and_ends_partial # owned loopback HTTP target and real Chromium scan verifies safe-boundary stop and partial checkpoint; WSCAN_E2E=1 local acceptance
+tests/test_phase_pause_e2e.py::test_waiting_pause_ends_promptly # owned loopback HTTP target and real Chromium scan verifies cancel, stop and save failure while paused; WSCAN_E2E=1 local acceptance
+tests/test_phase_pause_e2e.py::test_finite_depth_pause_does_not_resend_or_skip_reads # owned loopback HTTP target and real Chromium finite-depth engine verifies approved reads across pause/resume; WSCAN_E2E=1 local acceptance
+tests/test_phase_pause_parallel.py::test_parallel_passive_pause_preserves_results_or_leaves_units_incomplete # owned loopback HTTP target and real Chromium parallel passive header scan verifies pause/resume completion; WSCAN_E2E=1 local acceptance
 tests/test_agent_llm_budget.py # real browser-use SDKs, loopback HTTP server and Chromium; run in the related Agent suite
 tests/benchmarks/test_agent_eval_gate.py # excluded from required CI selection
 tests/benchmarks/test_agent_replay_gate.py # excluded from required CI selection
