@@ -1785,7 +1785,10 @@ class PhaseRunOwner:
                 self.execution_state.status in pc.TERMINAL_STATUSES
                 or (self.execution_state.status == pc.Status.STOPPING and not is_pause)
                 or self._persistence_failed
-                or self.execution_state.reason_code in _STOP_REASONS
+                or (self.execution_state.reason_code in _STOP_REASONS
+                    and not (self.execution_state.status == pc.Status.WAITING_FOR_HUMAN
+                             and self.execution_state.pending_confirmation is not None
+                             and self.execution_state.pending_confirmation.decision == pc.ConfirmationDecision.PENDING))
                 or (
                     self.execution_state.control_intent is not None
                     and self.execution_state.control_intent.kind in (

@@ -980,3 +980,114 @@ def test_authority_node_timeout_is_always_positive_and_finite(tmp_path, timeout)
     asyncio.run(phase_gate.api_request(owner, URL, send, timeout=timeout))
     assert len(timeouts) == 1 and math.isfinite(timeouts[0]) and 0 < timeouts[0] <= 30000
     owner.close()
+
+
+import asyncio
+from types import SimpleNamespace
+from wscan import phase_depth, phase_gate
+from wscan.intervention import AbortScan
+
+def test_definitely_unsent_seed_remains_retryable(tmp_path):
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    calls = []
+
+    async def get(url):
+        calls.append(url)
+        return SimpleNamespace(status_code=200, headers={}, text="", url=url,
+                               body_unavailable=False, probe_binding=None)
+
+    engine.scanners["security_headers"]._get = get
+    original = phase_gate.begin_step
+
+    def pause_before_send(engine):
+        raise AbortScan("stopped before the first transport call")
+
+    phase_gate.begin_step = pause_before_send
+    try:
+        with pytest.raises(AbortScan):
+            asyncio.run(phase_depth.observe_seed(engine, URL))
+    finally:
+        phase_gate.begin_step = original
+    assert calls == []
+    assert owner.execution_state.budget_ref.used["target_requests"] == 0
+    asyncio.run(phase_depth.observe_seed(engine, URL))
+    actual = {"calls_after_retry": calls,
+              "seed_states": [(w.logical_id, w.state.value) for w in owner.execution_state.work_refs]}
+    owner.close()
+    assert calls == [URL], actual
+
+
+def test_rejected_continuation_preserves_existing_engine(tmp_path):
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    engine = _read_engine(tmp_path, owner)
+    phase_gate.prepare(engine)
+    with pytest.raises(phase_gate.PhaseUnsupported, match="continuation_invalid"):
+        phase_depth.open_continuation(engine, None, owner._read_plan)
+    try:
+        phase_gate.prepare(engine)
+    finally:
+        owner.close()
+
+
+def test_full_preserves_explicit_timeout_over_30_seconds(tmp_path):
+    from tests.test_phase_controls_depth import _direct_scanner
+    owner = _owner(tmp_path, depth=pc.Depth.FULL, budget_limits=_finite_bounds())
+    seen = []
+
+    async def get(url, **kwargs):
+        seen.append(kwargs["timeout"])
+        async def text():
+            return "ok"
+        async def dispose():
+            pass
+        return SimpleNamespace(status=200, headers={}, url=url, text=text, dispose=dispose)
+
+    scanner = _direct_scanner(owner, get)
+    scanner.engine.timeout = 45
+    asyncio.run(scanner._get(URL))
+    owner.close()
+    assert seen == [45000], seen
+
+
+def test_remaining_active_time_is_recomputed_after_slot_wait(tmp_path):
+    owner = _owner(tmp_path, budget_limits={**_finite_bounds(), "active_seconds": 10})
+    seen = []
+    reserve = owner.reserve_send_async
+
+    async def wait_then_reserve(*args):
+        budget = owner.execution_state.budget_ref
+        owner.execution_state = replace(owner.execution_state,
+                                        budget_ref=replace(budget, used={**budget.used, "active_seconds": 9.99}))
+        return await reserve(*args)
+
+    async def send(timeout):
+        seen.append(timeout)
+
+    owner.reserve_send_async = wait_then_reserve
+    asyncio.run(phase_gate.api_request(owner, URL, send, timeout=30))
+    owner.close()
+    assert seen and seen[0] <= 10.1, seen
+
+
+def test_cancel_before_rpc_starts_blocks_the_send(tmp_path):
+    owner = _owner(tmp_path, budget_limits=_finite_bounds())
+    sends = []
+
+    async def send(timeout):
+        sends.append(owner.execution_state.status.value)
+
+    async def run():
+        task = asyncio.create_task(phase_gate.api_request(owner, URL, send))
+        def cancel():
+            receipt, _ = owner.apply_command(pc.ControlCommand(
+                command_id="cancel-before-rpc", identity=owner.identity,
+                expected_revision=owner.revision, kind=pc.ControlCommandKind.CANCEL))
+            assert isinstance(receipt, pc.CommandReceipt)
+        asyncio.get_running_loop().call_soon(cancel)
+        await asyncio.gather(task, return_exceptions=True)
+        await phase_gate.drain_api_requests(owner)
+
+    asyncio.run(run())
+    owner.close()
+    assert sends == [], sends

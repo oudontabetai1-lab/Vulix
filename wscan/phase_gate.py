@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
+import time
 import hashlib
 import html
 import inspect
@@ -104,26 +106,39 @@ def finite_depth(engine: Any) -> bool:
     return owner is not None and owner.execution_state.spec.depth in (pc.Depth.QUICK, pc.Depth.ADAPTIVE)
 
 
+seed_send_state = contextvars.ContextVar("seed_send_state", default=None)
+
+
 async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     """Python の取消を伝えつつ、Node RPC が終わるまで送信枠を保持する。"""
     seconds = float(timeout or 30)
-    seconds = min(seconds, 30) if math.isfinite(seconds) and seconds > 0 else 30
+    seconds = seconds if math.isfinite(seconds) and seconds > 0 else 30
     if not authority(owner):
         return await send(seconds * 1000)
-    remaining = owner.execution_state.budget_ref.limits.get("active_seconds")
-    used = owner.execution_state.budget_ref.used.get("active_seconds")
-    if remaining is not None and used is not None:
-        seconds = min(seconds, max(.001, remaining - used))
+    state = seed_send_state.get()
+    if state is not None:
+        state["known"] = True
     ticket = await _reserve_async(owner, url, "GET")
-    try:
-        _dispatch(owner, ticket)
-    except BaseException:
-        owner.settle_send(ticket)
-        raise
+    if state is not None:
+        state["tickets"].append(ticket)
+    canceled = False
 
     async def rpc():
         try:
-            return await send(seconds * 1000)
+            if canceled:
+                raise asyncio.CancelledError()
+            budget = owner.execution_state.budget_ref
+            remaining = budget.limits.get("active_seconds")
+            used = budget.used.get("active_seconds")
+            duration = seconds
+            if remaining is not None and used is not None:
+                elapsed = 0 if owner._clock_mark is None else time.monotonic() - owner._clock_mark
+                duration = min(duration, remaining - used - elapsed)
+            if duration <= 0:
+                raise PhaseFenceBlocked("budget_exhausted")
+            # 子 task への移行後、送信と同じ turn で最終判定する。
+            _dispatch(owner, ticket)
+            return await send(duration * 1000)
         finally:
             owner.settle_send(ticket)
 
@@ -136,6 +151,7 @@ async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
+        canceled = True
         def discard_result(done):
             if not done.cancelled():
                 try:

@@ -89,8 +89,11 @@ async def observe_seed(engine, url: str):
             return None
         raise AbortScan(f"Seed blocked: {decision.reason_code}")
     scanner = engine.scanners.get("security_headers") or SecurityHeadersScanner(engine)
+    send_state = {"known": True, "tickets": []}
+    token = phase_gate.seed_send_state.set(send_state)
     try:
         phase_gate.begin_step(engine)
+        send_state["known"] = False
         response = await scanner._get(url)
         raw = {"status": response.status_code, "headers": dict(response.headers),
                "body": response.text, "url": response.url,
@@ -104,8 +107,13 @@ async def observe_seed(engine, url: str):
                  if 200 <= raw["status"] < 300 else None)
         reason = "read_headers_gap" if rules is None or any(rules.values()) else "read_observed"
     except BaseException:
-        owner.settle_action(lid, outcome=pc.WorkState.UNKNOWN, reason_code="read_outcome_unknown")
+        sent = any(t.dispatched for t in send_state["tickets"])
+        unknown = sent or not send_state["known"]
+        owner.settle_action(lid, outcome=pc.WorkState.UNKNOWN if unknown else pc.WorkState.PLANNED,
+                            reason_code="read_outcome_unknown" if unknown else "read_not_sent")
         raise
+    finally:
+        phase_gate.seed_send_state.reset(token)
     if not owner.settle_action(lid, outcome=pc.WorkState.COMPLETE, reason_code=reason):
         raise AbortScan("Seed result persistence failed")
     return raw
@@ -122,6 +130,11 @@ async def run(engine) -> bool:
         await engine.controller.checkpoint()
         depth = owner.execution_state.spec.depth
         if depth == pc.Depth.FULL:
+            completed = {w.logical_id for w in owner.execution_state.work_refs if w.state == pc.WorkState.COMPLETE}
+            inherited = [r.url.split("#", 1)[0] for r in (*owner._read_plan.quick, *owner._read_plan.adaptive)
+                         if seed_id(r.url) in completed and engine._is_attack_target_url(r.url)
+                         and not engine._is_url_excluded(r.url)]
+            engine.seed_urls = engine._normalize_scope_urls([*engine.seed_urls, *inherited])
             return False
         # Quick の永続結果だけを条件に、承認済み候補を承認時の順で追加する。
         candidates = eligible_reads(owner)
@@ -143,8 +156,10 @@ async def run(engine) -> bool:
 
 def open_continuation(engine, intent: pc.StartIntent, read_plan: ReadPlan | None = None):
     """新しい権限付き再開は必ず canonical lineage/lease 検査を通す。"""
+    if getattr(engine, "phase_owner", None) is not None:
+        raise phase_gate.PhaseUnsupported(["continuation_invalid"])
     engine._phase_start_rejected = True
-    if (phase_gate.engine_owner(engine) is not None or not engine.resume_dir
+    if (not engine.resume_dir
             or (read_plan is not None and (not isinstance(read_plan, ReadPlan) or not read_plan.valid()))):
         raise phase_gate.PhaseUnsupported(["continuation_invalid"])
     from . import checkpoint as cp
