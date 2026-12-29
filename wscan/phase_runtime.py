@@ -825,7 +825,7 @@ def _recording_state_to_dict(state: pc.ExecutionState) -> dict[str, Any]:
     """既存の execution 形式を使い、未記録の実行証拠だけを省く。"""
     raw = execution_state_to_dict(state)
     raw.update(recording_only=True, coverage=unknown_recording_coverage(), work_counts=None)
-    for field in ("receipts", "budget_ref", "work_refs", "artifact_refs"):
+    for field in ("receipts", "budget_ref", "work_refs", "artifact_refs", "plan_review_approval"):
         raw.pop(field, None)
     return raw
 
@@ -1564,7 +1564,7 @@ def normalize_gap_ref(raw: Any, *, known_checks: frozenset[str] = frozenset()) -
     for prefix in _PLANNED_GAP_PREFIXES:
         if text.startswith(prefix):
             check = text[len(prefix):]
-            if _SAFE_CHECK_NAME_RE.match(check) and (not known_checks or check in known_checks):
+            if _SAFE_CHECK_NAME_RE.match(check) and check in known_checks:
                 return f"{prefix}{check}"
             return "coverage_gap"
     if text.startswith("llm_budget:"):
@@ -1615,7 +1615,7 @@ def reconcile_coverage_inputs(
             units = cinfo.get("units") if isinstance(cinfo, Mapping) else None
             if not isinstance(units, Mapping) or not units:
                 known_unknown = True
-                gaps.add(normalize_gap_ref(f"unknown_plan:{check}"))
+                gaps.add(normalize_gap_ref(f"unknown_plan:{check}", known_checks=known_checks))
                 continue
             for unit_key, uinfo in sorted(units.items()):
                 lid = _safe_decision_work_id(str(check), str(unit_key))
@@ -1629,7 +1629,7 @@ def reconcile_coverage_inputs(
                     w_state, reason = pc.WorkState.PARTIAL, "detector_decision_partial"
                 else:
                     w_state, reason = pc.WorkState.UNKNOWN, "evidence_incomplete"
-                    gaps.add(normalize_gap_ref(f"evidence_incomplete:{check}"))
+                    gaps.add(normalize_gap_ref(f"evidence_incomplete:{check}", known_checks=known_checks))
                 ref = pc.WorkRef(logical_id=lid, phase_visit_id=phase_visit_id, adapter="normal",
                                  actor=pc.Actor.SCANNER, strategy_id=f"decision:{check}",
                                  dependency_refs=(), attempt_refs=(), state=w_state, reason_code=reason)
@@ -1785,7 +1785,10 @@ class PhaseRunOwner:
                 self.execution_state.status in pc.TERMINAL_STATUSES
                 or (self.execution_state.status == pc.Status.STOPPING and not is_pause)
                 or self._persistence_failed
-                or self.execution_state.reason_code in _STOP_REASONS
+                or (self.execution_state.reason_code in _STOP_REASONS
+                    and not (self.execution_state.status == pc.Status.WAITING_FOR_HUMAN
+                             and self.execution_state.pending_confirmation is not None
+                             and self.execution_state.pending_confirmation.decision == pc.ConfirmationDecision.PENDING))
                 or (
                     self.execution_state.control_intent is not None
                     and self.execution_state.control_intent.kind in (
@@ -2371,6 +2374,7 @@ class PhaseRunOwner:
         controller: Any = None,
         acquire_writer_lease: bool = True,
         recording_only: bool = False,
+        supported_resume_phases: frozenset[pc.Phase] | None = None,
     ) -> tuple["PhaseRunOwner | None", pc.CommandReceipt | pc.Rejection]:
         """Atomically create a continuation (checkpoint_resume or phase_rerun) from a committed source.
 
@@ -2450,6 +2454,15 @@ class PhaseRunOwner:
                 )
             head_state = reconciled.head_state
             head_cp = reconciled.head_checkpoint
+            restore_phase = (validated.rerun_phase if validated.kind == pc.StartIntentKind.PHASE_RERUN
+                             else head_state.phase)
+            bounded_restart = (restore_phase == pc.Phase.FINALIZE
+                               and head_state.spec.depth != pc.Depth.FULL
+                               and validated.execution.depth != pc.Depth.FULL)
+            if (supported_resume_phases is not None
+                    and restore_phase not in supported_resume_phases and not bounded_restart):
+                return None, pc.Rejection(reason_code="artifact_missing",
+                                          message="driver cannot restore artifacts for the continuation phase")
             fp = pc.command_fingerprint(validated)
 
             next_epoch = head_state.identity.owner_epoch + 1
@@ -3144,6 +3157,10 @@ class PhaseRunOwner:
                 reason_code=reason_code or outcome.value,
             )
             next_state = self._upsert_work_ref(self.execution_state, settled)
+            if (next_state.status == pc.Status.STOPPING and not self._in_flight_actions
+                    and next_state.control_intent is not None
+                    and next_state.control_intent.kind == pc.ControlCommandKind.PAUSE):
+                next_state = replace(next_state, status=pc.Status.PAUSED)
             if not persist:
                 if outcome == pc.WorkState.COMPLETE:
                     self._completed_work_ids.add(logical_id)

@@ -8,11 +8,14 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import contextvars
+import time
 import hashlib
 import html
 import inspect
 import ipaddress
 import json
+import math
 import re
 import urllib.request
 from typing import Any
@@ -96,6 +99,85 @@ async def async_send_guard(owner: Any, url: str, method: str = "GET"):
         yield
     finally:
         owner.settle_send(ticket)
+
+
+def finite_depth(engine: Any) -> bool:
+    owner = engine_owner(engine)
+    return owner is not None and owner.execution_state.spec.depth in (pc.Depth.QUICK, pc.Depth.ADAPTIVE)
+
+
+seed_send_state = contextvars.ContextVar("seed_send_state", default=None)
+
+
+async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
+    """Python の取消を伝えつつ、Node RPC が終わるまで送信枠を保持する。"""
+    seconds = float(timeout or 30)
+    seconds = seconds if math.isfinite(seconds) and seconds > 0 else 30
+    if not authority(owner):
+        return await send(seconds * 1000)
+    # ここで取消が届いても seed が未送信と分かるよう、待つ前に券の追跡を始める。
+    state = seed_send_state.get()
+    if state is not None:
+        state["known"] = True
+    # 予約前に未配達の取消を届け、処理済みの取消履歴と区別する。
+    await asyncio.sleep(0)
+    caller = asyncio.current_task()
+    cancellations_before_request = caller.cancelling()
+    ticket = await _reserve_async(owner, url, "GET")
+    if state is not None:
+        state["tickets"].append(ticket)
+    canceled = False
+
+    async def rpc():
+        try:
+            if canceled or caller.cancelling() > cancellations_before_request:
+                raise asyncio.CancelledError()
+            budget = owner.execution_state.budget_ref
+            remaining = budget.limits.get("active_seconds")
+            used = budget.used.get("active_seconds")
+            duration = seconds
+            if remaining is not None and used is not None:
+                elapsed = 0 if owner._clock_mark is None else time.monotonic() - owner._clock_mark
+                duration = min(duration, remaining - used - elapsed)
+            if duration <= 0:
+                raise PhaseFenceBlocked("budget_exhausted")
+            # 子 task への移行後、送信と同じ turn で最終判定する。
+            _dispatch(owner, ticket)
+            return await send(duration * 1000)
+        finally:
+            owner.settle_send(ticket)
+
+    tasks = getattr(owner, "_api_requests", None)
+    if tasks is None:
+        owner._api_requests = tasks = set()
+    task = asyncio.create_task(rpc())
+    tasks.add(task)
+    task.add_done_callback(tasks.discard)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        canceled = True
+        def discard_result(done):
+            if not done.cancelled():
+                try:
+                    result = done.result()
+                    dispose = getattr(result, "dispose", None)
+                    if dispose is not None:
+                        cleanup = asyncio.create_task(dispose())
+                        tasks.add(cleanup)
+                        cleanup.add_done_callback(tasks.discard)
+                except Exception:
+                    pass  # RPC の失敗も finally で一度だけ精算済み。
+        task.add_done_callback(discard_result)
+        raise
+
+
+async def drain_api_requests(owner: Any) -> None:
+    """有限 timeout を持つ残存 RPC を、lease を返す前に精算する。"""
+    while tasks := tuple(getattr(owner, "_api_requests", ())):
+        await asyncio.gather(*(asyncio.shield(t) for t in tasks), return_exceptions=True)
+        # 全て完了済みだと gather は譲らないので、完了 callback の discard をここで走らせる。
+        await asyncio.sleep(0)
 
 
 def begin_step(engine: Any) -> None:
@@ -790,7 +872,7 @@ def body_read_would_send(manager: Any, response: Any) -> bool:
 
 def _policy_rules(engine: Any) -> dict:
     policy = ScopePolicy.from_engine(engine)
-    return {
+    rules = {
         "target_urls": sorted(policy.target_urls),
         "access_urls": sorted(policy.access_urls),
         "exclude_urls": sorted(policy.exclude_urls),
@@ -799,6 +881,10 @@ def _policy_rules(engine: Any) -> dict:
         "allowed_external_origins": sorted(policy.allowed_external_origins),
         "target_only": bool(getattr(engine, "target_only", False)),
     }
+    plan = getattr(engine, "_phase_read_plan", None)
+    if plan is not None:
+        rules["read_plan"] = plan.fingerprint()
+    return rules
 
 
 def policy_fingerprint(engine: Any) -> str:
@@ -818,6 +904,7 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
     """送信 1 回の権限の事実（``phase_runtime.SEND_FACTS``）。``url`` が空なら検査対象そのもの。"""
     from .browser import BrowserManager
 
+    control_facts = not url and not method and not resource_type
     url = url or engine.target_url
     policy = ScopePolicy.from_engine(engine)
     decision = runtime_scope_decision(
@@ -833,6 +920,12 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
     # 開始（または継続）の確定は承認の事実だけに使う。成果物・前提は artifact_refs から確認する。
     approved = any(r.reason_code in ("start_committed", "continuation_committed")
                    for r in state.receipts.values())
+    if state.spec.depth != pc.Depth.FULL:
+        from .phase_depth import ready, eligible_reads
+        approved = (approved and ready(owner)
+                    and getattr(engine, "_phase_read_plan", None) == owner._read_plan
+                    and (control_facts or (method.upper() == "GET" and not resource_type
+                                          and url.split("#", 1)[0] in eligible_reads(owner))))
     artifacts = state.artifact_refs
     required_kinds = pc.PHASE_REQUIRED_ARTIFACTS.get(state.phase, (pc.ArtifactKind.SCAN_CONTEXT,))
     present_kinds = {a.kind for a in artifacts}
@@ -860,7 +953,8 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
     controller = engine.controller
     aborted = bool(getattr(engine, "scan_aborted", False)) or controller.abort_requested()
     return {
-        "registered_capability": owner.mode == pc.Mode.NORMAL and state.spec.depth == pc.Depth.FULL,
+        "registered_capability": owner.mode == pc.Mode.NORMAL and (
+            state.spec.depth == pc.Depth.FULL or getattr(owner, "_read_plan", None) is not None),
         "action_in_scope": policy.is_configured and in_scope,
         "scope_valid": policy.is_configured,
         "grants_valid": approved,
@@ -901,19 +995,32 @@ def unsupported_reasons(engine: Any, owner: Any) -> list[str]:
     reasons = []
     if owner.mode != pc.Mode.NORMAL:
         reasons.append("mode_unsupported")
-    if spec.depth != pc.Depth.FULL or spec.start_phase != pc.Phase.PREPARE:
+    if spec.start_phase != pc.Phase.PREPARE and owner.execution_state.source is None:
         reasons.append("depth_or_start_phase_unsupported")
+    if spec.depth != pc.Depth.FULL:
+        from .phase_depth import ready
+        if not ready(owner):
+            reasons.append("depth_or_start_phase_unsupported")
+    if getattr(engine, "resume_dir", "") and owner.execution_state.source is None:
+        reasons.append("continuation_required")
+    if (owner.execution_state.source is not None
+            and owner.execution_state.phase not in (pc.Phase.PREPARE, pc.Phase.DISCOVER)):
+        reasons.append("continuation_artifact_unavailable")
     reasons.extend(code for code, used in _UNCONTROLLED if used(engine))
     return reasons
 
 
 def prepare(engine: Any) -> Any:
     """権限付きの検査の開始前。通せない構成は断り、事実の供給元と範囲規則の指紋を付けて返す。"""
+    if getattr(engine, "_phase_start_rejected", False):
+        raise PhaseUnsupported(["continuation_rejected"])
     owner = engine_owner(engine)
     if owner is None:
         return None
     if reasons := unsupported_reasons(engine, owner):
         raise PhaseUnsupported(reasons)
+    if getattr(owner, "_read_plan", None) is not None:
+        engine._phase_read_plan = owner._read_plan
     if hasattr(owner, "bind_policy_revision"):
         owner._send_policy_rules = _policy_rules(engine)
         owner._send_policy_revision = policy_fingerprint(engine)
