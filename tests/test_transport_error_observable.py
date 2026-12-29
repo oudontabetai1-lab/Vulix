@@ -266,6 +266,15 @@ class _FakeFormBrowser(BrowserManager):
     async def get_page_source(self):
         return "<html></html>"
 
+    async def _evaluate_value_form(
+        self, _script, _form_index, _arguments, *, flavor, safe_values=None,
+        tail=(), targets=None,
+    ):
+        # Keep these tests focused on submit dispatch and captured request evidence;
+        # the real helper now uses Playwright element handles to fill the DOM form.
+        assert flavor == "single"
+        return self.page._result
+
 
 class FormDeliveryFlagTests(unittest.IsolatedAsyncioTestCase):
     """fill_and_submit_form の送達フラグ。

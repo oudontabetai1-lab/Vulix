@@ -201,3 +201,5 @@ tests/test_report_i18n.py::test_batch_cli_passes_language # pure batch CLI repor
 tests/test_report_i18n.py::test_en_remediation_keeps_specific_ja_guidance_over_generic_family # pure remediation ja/en fallback check
 tests/test_report_i18n.py::test_en_coverage_reasons_translated_or_fall_back_to_japanese # pure coverage reason ja/en fallback check
 tests/test_report_i18n.py::test_capability_matrix_reason_tooltips_translated_in_en_and_ja_byte_identical # pure capability matrix tooltip i18n completeness and ja byte-identity check
+tests/test_adaptive_mutation.py # deterministic in-memory mutation invariants; no browser, server, network, LLM or scan
+tests/test_payload_encoder.py # deterministic in-memory payload encoding contracts; no browser, server, network, LLM or scan

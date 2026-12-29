@@ -23,7 +23,6 @@ tests/test_account_session_signature.py # excluded from required CI selection
 tests/test_action_plan.py # excluded from required CI selection
 tests/test_action_plan_verification_state.py # excluded from required CI selection
 tests/test_adaptive_checkpoint_retry.py # excluded from required CI selection
-tests/test_adaptive_mutation.py # excluded from required CI selection
 tests/test_adaptive_observations.py # excluded from required CI selection
 tests/test_adaptive_role_model_executor.py # excluded from required CI selection
 tests/test_adopted_payload_credential_redaction.py # excluded from required CI selection
@@ -249,7 +248,6 @@ tests/test_passive_page_evidence_e2e.py # excluded from required CI selection
 tests/test_page_check_and_ledger_gaps_e2e.py # excluded from required CI selection (real Chromium and loopback proxy E2E scan)
 tests/test_path_traversal_dispatch.py # excluded from required CI selection
 tests/test_path_traversal_probe_outcome_recording.py # excluded from required CI selection
-tests/test_payload_encoder.py # excluded from required CI selection
 tests/test_payload_gen_retry.py # excluded from required CI selection
 tests/test_payload_gen_role_contextvar.py # excluded from required CI selection
 tests/test_payload_importer.py # excluded from required CI selection

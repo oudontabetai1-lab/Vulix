@@ -19,6 +19,27 @@ from wscan.llm_agent_browser import (
 )
 
 
+class _FakeMonitor:
+    """run_agent が使う MonitorServer の最小状態付き fake。"""
+
+    instances = []
+
+    def __init__(self, **_kwargs):
+        self.app = object()
+        self.events = []
+        self.phase_owner = None
+        self._phase_unavailable_reason = None
+        self._phase_scan_id = ""
+        self.__class__.instances.append(self)
+
+    def bind_phase_owner(self, owner, *, unavailable_reason=None):
+        self.phase_owner = owner
+        self._phase_unavailable_reason = unavailable_reason
+
+    async def emit_status(self, message, state):
+        self.events.append((message, state))
+
+
 def test_agent_config_directory_result_accepts_writable_directory():
     assert _agent_config_directory_result("/writable/config", True) == (True, "")
 
@@ -294,10 +315,6 @@ async def test_monitored_agent_incomplete_empty_returns_before_sleep(monkeypatch
         async def run(self):
             return incomplete
 
-    class _FakeMonitor:
-        def __init__(self, **_kwargs):
-            self.app = object()
-
     class _FakeConfig:
         def __init__(self, **_kwargs):
             pass
@@ -363,17 +380,6 @@ async def test_monitored_agent_cancel_publishes_aborted_outcome(monkeypatch):
         async def run(self):
             raise asyncio.CancelledError
 
-    class _FakeMonitor:
-        instances = []
-
-        def __init__(self, **_kwargs):
-            self.app = object()
-            self.events = []
-            self.__class__.instances.append(self)
-
-        async def emit_status(self, message, state):
-            self.events.append((message, state))
-
     class _FakeConfig:
         def __init__(self, **_kwargs):
             pass
@@ -427,17 +433,6 @@ async def test_monitored_agent_cancel_during_dashboard_wait_keeps_done(monkeypat
         async def run(self):
             await _FakeMonitor.instances[-1].emit_status("Scan complete", "done")
             return completed
-
-    class _FakeMonitor:
-        instances = []
-
-        def __init__(self, **_kwargs):
-            self.app = object()
-            self.events = []
-            self.__class__.instances.append(self)
-
-        async def emit_status(self, message, state):
-            self.events.append((message, state))
 
     class _FakeConfig:
         def __init__(self, **_kwargs):

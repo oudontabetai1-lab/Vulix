@@ -126,7 +126,10 @@ def session(harness):
 
 def test_fields_show_and_lock_per_mode_as_declared(session: Session):
     page = session.page
-    declared = {f["key"]: f for f in FIELDS if f["key"] not in PERSISTENT_KEYS}
+    declared = {
+        f["key"]: f for f in FIELDS
+        if f["key"] not in PERSISTENT_KEYS and f.get("ui_exposed", True)
+    }
     problems: list[str] = []
     for mode in ALL_MODES:
         session.mode(mode)
