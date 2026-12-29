@@ -1369,6 +1369,8 @@ class MonitorServer:
                 self._ws_sync_buffers.pop(ws, None)
                 self.clients.discard(ws)
                 self._manual_crawl_watchdog.on_clients_changed(len(self.clients))
+                if not self.clients:
+                    self.notify_operator_disconnected()
                 if not writer_task.done():
                     while queue.full():
                         try:
@@ -5332,6 +5334,12 @@ class MonitorServer:
                     self.command_queue.put_nowait(cmd)
 
         elif action == "plan_confirm":
+            from wscan import phase_gate
+            if phase_gate.authority(self.phase_owner):
+                return (
+                    "この実行は型付きの実行操作契約が必要です。"
+                    "旧画面の plan_confirm メッセージは拒否されました。"
+                )
             # e.g. {"action": "plan_confirm", "edits": { url: {field: {risk, checks}} }}
             self.confirmed_plan_edits = msg.get("edits", {})
             # 解決済み＝再接続時にプランモーダルを再表示しない。
@@ -5492,6 +5500,12 @@ class MonitorServer:
             self.scan_request_event.set()
 
         elif action == "crawl_review":
+            from wscan import phase_gate
+            if phase_gate.authority(self.phase_owner):
+                return (
+                    "この実行は型付きの実行操作契約が必要です。"
+                    "旧画面の crawl_review メッセージは拒否されました。"
+                )
             # User reviewed crawl results. command: continue|recrawl|cancel
             # Optional extra_urls (list[str]) and manual_crawl_file (str) are
             # consumed by the engine on resume.
@@ -5625,6 +5639,19 @@ class MonitorServer:
         return str(OUTPUT_BASE / self.reserved_scan_id) if self.reserved_scan_id else None
 
     phase_owner = None
+    _phase_disconnect_event: Optional[asyncio.Event] = None
+
+    def notify_operator_disconnected(self) -> None:
+        """操作者接続断を権限付き確認待ちへ通知し、保留中確認を失効させる。"""
+        from wscan import phase_contract as pc, phase_gate
+        ev = getattr(self, "_phase_disconnect_event", None)
+        if ev is not None:
+            ev.set()
+        owner = getattr(self, "phase_owner", None)
+        if phase_gate.authority(owner):
+            pending = owner.execution_state.pending_confirmation
+            if pending is not None and pending.decision == pc.ConfirmationDecision.PENDING:
+                owner.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
 
     def bind_phase_owner(self, owner, *, unavailable_reason: Optional[str] = None) -> None:
         """Bind a canonical PhaseRunOwner for read-only committed state projection."""
@@ -6430,8 +6457,42 @@ class MonitorServer:
         self._mark_pending_interactive("crawl_review", {"pages": pages_data})
         await self.emit("crawl_review", {"pages": pages_data})
 
+    async def _wait_authority_confirmation(
+        self, owner, conf, *, timeout: float, interactive_kind: str
+    ) -> tuple[bool, str, str]:
+        """権限付き実行の確認待ちを fail-closed（timeout/切断=不承認）で待機する。"""
+        from wscan import phase_contract as pc
+        if isinstance(conf, pc.Rejection):
+            self._clear_pending_interactive(interactive_kind)
+            await self.emit_status(f"[warn] Confirmation blocked ({conf.reason_code}).", "warning")
+            return False, conf.reason_code, ""
+        disconnect_ev = asyncio.Event()
+        self._phase_disconnect_event = disconnect_ev
+        try:
+            eff_timeout = min(float(timeout), float(pc.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS))
+            decision, reason = await owner.wait_for_confirmation(
+                conf.confirmation_id, timeout=eff_timeout, disconnect_event=disconnect_ev,
+            )
+        finally:
+            if self._phase_disconnect_event is disconnect_ev:
+                self._phase_disconnect_event = None
+            self._clear_pending_interactive(interactive_kind)
+        if decision == pc.ConfirmationDecision.APPROVED:
+            return True, reason, conf.confirmation_id
+        await self.emit_status(f"[warn] Confirmation not approved ({reason}) — stopping.", "warning")
+        return False, reason, conf.confirmation_id
+
     async def wait_for_crawl_review(self, timeout: float = 1800.0) -> dict:
         """Block until the operator clicks a button in the crawl review modal."""
+        from wscan import phase_contract as pc, phase_gate
+        owner = getattr(self, "phase_owner", None)
+        if phase_gate.authority(owner):
+            ok, reason, cid = await self._wait_authority_confirmation(
+                owner, owner.open_boundary_confirmation(pc.Phase.EXPLORE),
+                timeout=timeout, interactive_kind="crawl_review",
+            )
+            return ({"command": "continue", "approved": True, "confirmation_id": cid}
+                    if ok else {"command": "cancel", "approved": False, "reason_code": reason})
         try:
             await asyncio.wait_for(self.crawl_review_event.wait(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -6454,7 +6515,7 @@ class MonitorServer:
     # Blocking wait helpers (called from engine coroutine)
     # ------------------------------------------------------------------
 
-    async def wait_for_plan_confirm(self, timeout: float = 600.0) -> dict:
+    async def wait_for_plan_confirm(self, timeout: float = 600.0) -> Optional[dict]:
         """
         Block until the operator clicks 'Start Attack' in the web UI.
         If *timeout* elapses without confirmation, a warning is emitted and
@@ -6464,6 +6525,14 @@ class MonitorServer:
         Returns the edits dict (empty if no changes were made or if the
         operator did not confirm within the timeout).
         """
+        from wscan import phase_gate
+        owner = getattr(self, "phase_owner", None)
+        if phase_gate.authority(owner):
+            ok, _reason, _cid = await self._wait_authority_confirmation(
+                owner, owner.open_plan_confirmation(),
+                timeout=timeout, interactive_kind="plan_review",
+            )
+            return {} if ok else None
         try:
             await asyncio.wait_for(
                 self.plan_confirm_event.wait(),

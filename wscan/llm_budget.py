@@ -193,6 +193,7 @@ class ScanBudgetState:
         self.budget = budget
         self.ledger = Ledger()
         self.on_change = None
+        self.on_blocked = None
         self.unknown_tokens = False
         self.unknown_cost = False
 
@@ -342,8 +343,23 @@ async def reserve(conn: Any, scan: ScanBudgetState | None, *, provider: str, bas
         if scan is not None and (
                 (scan.budget.tokens is not None and scan.unknown_tokens)
                 or (scan.budget.cost_usd is not None and scan.unknown_cost)):
+            if scan.on_blocked is not None:
+                dims = tuple(
+                    d for d, flag in (("llm_tokens", scan.budget.tokens is not None and scan.unknown_tokens),
+                                      ("llm_cost_usd", scan.budget.cost_usd is not None and scan.unknown_cost))
+                    if flag
+                )
+                scan.on_blocked("budget_unknown", dims)
             raise BudgetBlocked("budget_unknown")
         if scan is not None and scan.ledger.over(tokens, cost, scan.budget.tokens, scan.budget.cost_usd):
+            if scan.on_blocked is not None:
+                dims = tuple(
+                    d for d, over in (
+                        ("llm_tokens", scan.budget.tokens is not None and scan.ledger.over(tokens, 0.0, scan.budget.tokens, None)),
+                        ("llm_cost_usd", scan.budget.cost_usd is not None and scan.ledger.over(0, cost, None, scan.budget.cost_usd)),
+                    ) if over
+                )
+                scan.on_blocked("scan_budget", dims)
             raise BudgetBlocked("scan_budget")
         if limited is None:
             break

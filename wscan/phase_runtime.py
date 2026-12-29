@@ -25,6 +25,7 @@ import copy
 import errno
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -1496,6 +1497,66 @@ def _default_budget_snapshot(
     )
 
 
+def _safe_decision_work_id(check: str, unit_key: str) -> str:
+    digest = hashlib.sha256(f"{check}\0{unit_key}".encode("utf-8", "replace")).hexdigest()[:16]
+    safe_check = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(check or "check"))[:32] or "check"
+    return f"decision:{safe_check}:{digest}"
+
+
+def reconcile_coverage_inputs(
+    reconciled: Mapping[str, Any] | None, *, selected_checks: Sequence[str],
+    existing_work_refs: Sequence[pc.WorkRef], phase_visit_id: str,
+    frontier: pc.FrontierState, extra_gaps: Sequence[str] = (),
+) -> tuple[tuple[pc.WorkRef, ...], pc.FrontierState, bool, tuple[str, ...]]:
+    """永続 detector 判定（reconcile_evidence 出力）を compute_coverage_view 入力へ変換する（純粋）。"""
+    by_logical: dict[str, pc.WorkRef] = {w.logical_id: w for w in existing_work_refs}
+    order: list[str] = [w.logical_id for w in existing_work_refs]
+    gaps: set[str] = {str(g) for g in extra_gaps if str(g).strip()}
+    known_unknown = False
+    selected = sorted({str(c) for c in selected_checks if str(c).strip()})
+    checks_map = reconciled.get("checks") if isinstance(reconciled, Mapping) else None
+    if not isinstance(checks_map, Mapping):
+        if selected:
+            known_unknown = True
+            gaps.add("evidence_missing")
+    else:
+        if reconciled.get("logging_failed"):
+            known_unknown = True
+            gaps.add("evidence_logging_failed")
+        for check in selected:
+            if check not in checks_map:
+                known_unknown = True
+                gaps.add(f"unknown_plan:{check}")
+        for check, cinfo in sorted(checks_map.items()):
+            units = cinfo.get("units") if isinstance(cinfo, Mapping) else None
+            if not isinstance(units, Mapping) or not units:
+                known_unknown = True
+                gaps.add(f"unknown_plan:{check}")
+                continue
+            for unit_key, uinfo in sorted(units.items()):
+                lid = _safe_decision_work_id(str(check), str(unit_key))
+                prev = by_logical.get(lid)
+                if prev is not None and prev.state == pc.WorkState.COMPLETE:
+                    continue
+                u_status = str((uinfo or {}).get("status", "")) if isinstance(uinfo, Mapping) else ""
+                if u_status == "COMPLETE":
+                    w_state, reason = pc.WorkState.COMPLETE, "detector_decision_complete"
+                elif u_status == "PARTIAL":
+                    w_state, reason = pc.WorkState.PARTIAL, "detector_decision_partial"
+                else:
+                    w_state, reason = pc.WorkState.UNKNOWN, "evidence_incomplete"
+                    gaps.add(f"evidence_incomplete:{check}")
+                ref = pc.WorkRef(logical_id=lid, phase_visit_id=phase_visit_id, adapter="normal",
+                                 actor=pc.Actor.SCANNER, strategy_id=f"decision:{check}",
+                                 dependency_refs=(), attempt_refs=(), state=w_state, reason_code=reason)
+                if lid not in by_logical:
+                    order.append(lid)
+                by_logical[lid] = ref
+    if not by_logical and frontier == pc.FrontierState.UNKNOWN:
+        known_unknown = True
+    return tuple(by_logical[lid] for lid in order), frontier, known_unknown, tuple(sorted(gaps))
+
+
 def _compute_initial_coverage(
     *,
     spec: pc.ExecutionSpec,
@@ -1504,6 +1565,7 @@ def _compute_initial_coverage(
     work_refs: Sequence[pc.WorkRef] = (),
     frontier: pc.FrontierState = pc.FrontierState.OPEN,
     known_required_unknown: bool = False,
+    gap_refs: Sequence[str] = (),
 ) -> pc.CoverageView:
     cov = pc.compute_coverage_view(
         plan_revision=plan_revision,
@@ -1512,6 +1574,7 @@ def _compute_initial_coverage(
         work_refs=tuple(work_refs),
         frontier=frontier,
         known_required_unknown=known_required_unknown,
+        gap_refs=tuple(gap_refs),
     )
     if isinstance(cov, pc.Rejection):
         raise PhaseStorageError(f"failed to compute coverage view: {cov.reason_code}")
@@ -1576,6 +1639,9 @@ class PhaseRunOwner:
         self._open_tickets: dict[str, SendTicket] = {}
         self._ticket_dispatched: set[str] = set()
         self._slot_waiters: set[tuple[Any, Any]] = set()
+        self._state_waiters: set[tuple[Any, Any]] = set()
+        self.plan_review_completed: bool = False
+        self._llm_exhausted_dimensions: set[str] = set()
         self._closed_early = False  # 後の区切りが reason_code を上書きしても残す
         self._clock_mark = (None if self.__recording_only or execution_state.status != pc.Status.RUNNING
                             else time.monotonic())
@@ -1741,6 +1807,7 @@ class PhaseRunOwner:
         self.execution_state = new_state
         self._committed_execution_state = new_state
         self._sync_controller_fence()
+        self._notify_state_waiters()
         self._fire_fault("after_pointer_before_ack")
         return state_dict
 
@@ -2493,11 +2560,20 @@ class PhaseRunOwner:
                     self.execution_state)
         return self._apply_command(command, guard_facts=guard_facts)
 
+    def _has_finite_depth_bounds(self) -> bool:
+        lim = self.execution_state.budget_ref.limits
+        for key in ("target_requests", "active_seconds", "work_steps", "concurrency"):
+            val = lim.get(key)
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or val <= 0:
+                return False
+        return True
+
     def _apply_command(
         self,
         command: (
             pc.ControlCommand
             | pc.BoundaryPlanUpdate
+            | pc.ContinueWithDepthCommand
             | pc.BoundaryReachedCommand
             | pc.ExpireConfirmationCommand
             | pc.CloseToFinalizeCommand
@@ -2589,13 +2665,53 @@ class PhaseRunOwner:
                     )
 
                 facts = self._default_guard_facts(guard_facts)
+                is_depth_cmd = isinstance(command, pc.ContinueWithDepthCommand) or (
+                    isinstance(command, Mapping)
+                    and command.get("kind") in (
+                        pc.ControlCommandKind.CONTINUE_WITH_DEPTH,
+                        pc.ControlCommandKind.CONTINUE_WITH_DEPTH.value,
+                    )
+                )
+                if is_depth_cmd:
+                    # 実行中の実 in-flight 件数は override より常に優先して guard する。
+                    bounds_ok = facts.depth_bounds_finite_positive
+                    if guard_facts is None:
+                        bounds_ok = self._has_finite_depth_bounds()
+                    facts = replace(
+                        facts,
+                        in_flight_actions=max(facts.in_flight_actions, self.in_flight_count),
+                        depth_bounds_finite_positive=bounds_ok,
+                    )
                 delta_or_rej = pc.reduce_command(self.execution_state, command, facts)
                 if isinstance(delta_or_rej, pc.Rejection):
                     return delta_or_rej, self.execution_state
                 if delta_or_rej.is_duplicate_replay:
                     return delta_or_rej.receipt, self.execution_state
 
+                prev_pending = self.execution_state.pending_confirmation
                 next_state = pc.apply_state_delta(self.execution_state, delta_or_rej)
+                if (
+                    prev_pending is not None
+                    and prev_pending.from_phase == pc.Phase.EXPLORE
+                    and prev_pending.to_phase == pc.Phase.EXPLORE
+                    and next_state.pending_confirmation is None
+                    and next_state.status == pc.Status.RUNNING
+                ):
+                    self.plan_review_completed = True
+                if delta_or_rej.next_spec is not None:
+                    cov = pc.compute_coverage_view(
+                        plan_revision=next_state.plan_revision,
+                        as_of_revision=next_state.revision,
+                        requested_depth=next_state.spec.depth,
+                        work_refs=next_state.work_refs,
+                        frontier=next_state.coverage.frontier,
+                        known_required_unknown=next_state.coverage.known_required_count is None,
+                        gap_refs=next_state.coverage.gap_refs,
+                        current_work_refs=next_state.coverage.current_work_refs,
+                        next_work_refs=next_state.coverage.next_work_refs,
+                    )
+                    if not isinstance(cov, pc.Rejection):
+                        next_state = replace(next_state, coverage=cov)
                 self._persist_locked(next_state, update_pointer=True)
                 return delta_or_rej.receipt, self.execution_state
 
@@ -2690,6 +2806,8 @@ class PhaseRunOwner:
             revision=state.revision,
             work_refs=new_work_refs,
             frontier=state.coverage.frontier,
+            known_required_unknown=state.coverage.known_required_count is None,
+            gap_refs=state.coverage.gap_refs,
         )
         return replace(state, work_refs=new_work_refs, coverage=new_cov)
 
@@ -2805,6 +2923,12 @@ class PhaseRunOwner:
                 return pc.ActionDecision(
                     allowed=False,
                     reason_code="unknown_outcome_blocks_auto_replay",
+                    details={"logical_id": work_ref.logical_id},
+                )
+            if work_ref.logical_id in self._completed_work_ids:
+                return pc.ActionDecision(
+                    allowed=False,
+                    reason_code="work_already_completed",
                     details={"logical_id": work_ref.logical_id},
                 )
             with _lineage_commit_lock(self.output_base, self.lineage_id):
@@ -3087,6 +3211,176 @@ class PhaseRunOwner:
             except Exception:
                 self._slot_waiters.discard((loop, event))
 
+    def _notify_state_waiters(self) -> None:
+        for loop, event in list(self._state_waiters):
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except Exception:
+                self._state_waiters.discard((loop, event))
+
+    def open_boundary_confirmation(
+        self,
+        target_phase: pc.Phase,
+        *,
+        grant_remaining_seconds: float | None = None,
+        session_remaining_seconds: float | None = None,
+    ) -> pc.ConfirmationRecord | pc.Rejection:
+        """フェーズ出口の確認待ちを ConfirmationRecord として永続化する（fail-closed）。"""
+        if self.recording_only:
+            return pc.Rejection("recording_only_commands_unsupported", "recording does not support confirmations")
+        st = self.execution_state
+        if (st.pending_confirmation is not None
+                and st.pending_confirmation.decision == pc.ConfirmationDecision.PENDING
+                and st.pending_confirmation.to_phase == target_phase):
+            return st.pending_confirmation
+        if st.spec.boundary_for(st.phase) != pc.BoundaryAction.CONFIRM and (
+            st.boundary_plan_update is None
+            or st.boundary_plan_update.phase_visit_id != st.phase_visit_id
+            or st.boundary_plan_update.boundary_action != pc.BoundaryAction.CONFIRM
+        ):
+            upd, st = self._apply_command(pc.BoundaryPlanUpdate(
+                command_id=f"confirm-plan-{uuid.uuid4().hex[:12]}", identity=self.identity,
+                expected_revision=st.revision, phase_visit_id=st.phase_visit_id,
+                kind=pc.BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY,
+                boundary_action=pc.BoundaryAction.CONFIRM, expected_plan_revision=st.plan_revision))
+            if isinstance(upd, pc.Rejection):
+                return upd
+        facts = replace(self._default_guard_facts(),
+                        grant_remaining_seconds=grant_remaining_seconds,
+                        session_remaining_seconds=session_remaining_seconds)
+        res, st = self._apply_command(pc.BoundaryReachedCommand(
+            command_id=f"confirm-open-{uuid.uuid4().hex[:12]}", identity=self.identity,
+            expected_revision=st.revision, phase_visit_id=st.phase_visit_id,
+            target_phase=target_phase, visit_outcome=pc.PhaseVisitOutcome.COMPLETED,
+            reason_code="driver_phase_exited", confirmation_id=f"confirm-{uuid.uuid4().hex[:16]}",
+            waiting_transition_id=f"tr-{uuid.uuid4().hex[:12]}"), guard_facts=facts)
+        return res if isinstance(res, pc.Rejection) else st.pending_confirmation  # type: ignore[return-value]
+
+    def open_plan_confirmation(
+        self,
+        *,
+        grant_remaining_seconds: float | None = None,
+        session_remaining_seconds: float | None = None,
+    ) -> pc.ConfirmationRecord | pc.Rejection:
+        """Explore 送信前の計画確認待ちを ConfirmationRecord/TTL 付きで永続化する。"""
+        if self.recording_only:
+            return pc.Rejection("recording_only_commands_unsupported", "recording does not support confirmations")
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            st = self.execution_state
+            if (st.pending_confirmation is not None
+                    and st.pending_confirmation.decision == pc.ConfirmationDecision.PENDING
+                    and st.pending_confirmation.from_phase == st.phase
+                    and st.pending_confirmation.to_phase == st.phase):
+                return st.pending_confirmation
+            ttl = pc.compute_capped_confirmation_ttl(
+                default_seconds=pc.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
+                grant_remaining_seconds=grant_remaining_seconds,
+                session_remaining_seconds=session_remaining_seconds)
+            if isinstance(ttl, pc.Rejection):
+                self._close_admission(ttl.reason_code)
+                self._commit_counts()
+                return ttl
+            now_utc, now_mono = time.time(), time.monotonic()
+            base_facts = self._default_guard_facts()
+            conf = pc.ConfirmationRecord(
+                confirmation_id=f"confirm-{uuid.uuid4().hex[:16]}", identity=self.identity,
+                phase_visit_id=st.phase_visit_id, from_phase=st.phase, to_phase=st.phase,
+                plan_revision=st.plan_revision, policy_revision=base_facts.policy_revision,
+                auth_context_id=base_facts.auth_context_id, scope_revision=base_facts.scope_revision,
+                permitted_work_refs=base_facts.permitted_work_refs, budget_revision=base_facts.budget_revision,
+                created_at_utc=now_utc, expires_at_utc=now_utc + ttl,
+                monotonic_deadline=now_mono + ttl, decision=pc.ConfirmationDecision.PENDING)
+            next_state = replace(st, status=pc.Status.WAITING_FOR_HUMAN, reason_code="approval_required",
+                                 admission_closed=True, pending_confirmation=conf)
+            self._persist_locked(next_state, update_pointer=True)
+            return conf
+
+    def expire_pending_confirmation(
+        self,
+        *,
+        reason_code: str = "approval_expired",
+        disconnected: bool = False,
+        restarted: bool = False,
+        force_timeout: bool = False,
+    ) -> pc.CommandReceipt | pc.Rejection:
+        """未回答の保留中確認を期限切れ/切断として不承認で永続確定する。"""
+        if self.recording_only:
+            return pc.Rejection("recording_only_commands_unsupported", "recording does not support confirmations")
+        st = self.execution_state
+        pending = st.pending_confirmation
+        if pending is None or pending.decision != pc.ConfirmationDecision.PENDING:
+            return pc.Rejection("invalid_transition", "no pending confirmation to expire")
+        now_utc = max(time.time(), pending.expires_at_utc) if force_timeout else time.time()
+        now_mono = (max(time.monotonic(), pending.monotonic_deadline)
+                    if (force_timeout and pending.monotonic_deadline is not None) else time.monotonic())
+        facts = replace(self._default_guard_facts(), now_utc=now_utc, now_monotonic=now_mono,
+                        disconnected=disconnected, restarted=restarted)
+        res, _ = self._apply_command(pc.ExpireConfirmationCommand(
+            command_id=f"expire-{uuid.uuid4().hex[:12]}", identity=self.identity,
+            expected_revision=st.revision, confirmation_id=pending.confirmation_id,
+            transition_id=f"tr-{uuid.uuid4().hex[:12]}", reason_code=reason_code), guard_facts=facts)
+        return res
+
+    async def wait_for_confirmation(
+        self,
+        confirmation_id: str,
+        *,
+        timeout: float | None = None,
+        disconnect_event: Any = None,
+    ) -> tuple[pc.ConfirmationDecision, str]:
+        """保留中確認の永続決定を待つ。timeout/切断/未解決は必ず不承認で閉じる。"""
+        import asyncio
+
+        cap = float(pc.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS)
+        if timeout is not None:
+            cap = min(cap, max(0.0, float(timeout)))
+        wait_deadline = time.monotonic() + cap
+        loop = asyncio.get_running_loop()
+        while True:
+            st = self.execution_state
+            pending = st.pending_confirmation
+            if pending is None:
+                if st.status == pc.Status.RUNNING and not st.admission_closed:
+                    return pc.ConfirmationDecision.APPROVED, "boundary_approved"
+                return pc.ConfirmationDecision.SUPERSEDED, st.reason_code or "approval_expired"
+            if pending.confirmation_id != confirmation_id:
+                return pc.ConfirmationDecision.SUPERSEDED, st.reason_code or "approval_expired"
+            if pending.decision != pc.ConfirmationDecision.PENDING:
+                return pending.decision, st.reason_code or pending.decision.value
+            if disconnect_event is not None and disconnect_event.is_set():
+                self.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
+                return pc.ConfirmationDecision.EXPIRED, "approval_expired"
+            now_mono, now_utc = time.monotonic(), time.time()
+            rem = min([wait_deadline - now_mono, pending.expires_at_utc - now_utc,
+                       *([] if pending.monotonic_deadline is None else [pending.monotonic_deadline - now_mono])])
+            if rem <= 0.0:
+                self.expire_pending_confirmation(reason_code="approval_expired", force_timeout=True)
+                return pc.ConfirmationDecision.EXPIRED, "approval_expired"
+            state_ev = asyncio.Event()
+            entry = (loop, state_ev)
+            with self._dispatch_lock:
+                self._state_waiters.add(entry)
+                cur = self.execution_state
+                if (cur.pending_confirmation is None
+                        or cur.pending_confirmation.confirmation_id != confirmation_id
+                        or cur.pending_confirmation.decision != pc.ConfirmationDecision.PENDING):
+                    state_ev.set()
+            try:
+                tasks = [asyncio.create_task(state_ev.wait())]
+                if disconnect_event is not None:
+                    tasks.append(asyncio.create_task(disconnect_event.wait()))
+                done, pending_tasks = await asyncio.wait(tasks, timeout=rem, return_when=asyncio.FIRST_COMPLETED)
+                for pt in pending_tasks:
+                    pt.cancel()
+                if pending_tasks:
+                    await asyncio.gather(*pending_tasks, return_exceptions=True)
+                if not done:
+                    self.expire_pending_confirmation(reason_code="approval_expired", force_timeout=True)
+                    return pc.ConfirmationDecision.EXPIRED, "approval_expired"
+            finally:
+                with self._dispatch_lock:
+                    self._state_waiters.discard(entry)
+
     def _guard_facts(self, facts: Mapping[str, Any], **extra: Any) -> pc.GuardFacts:
         return pc.GuardFacts(
             current_owner_epoch=self.owner_epoch, now_utc=time.time(), now_monotonic=time.monotonic(),
@@ -3151,7 +3445,34 @@ class PhaseRunOwner:
             else:
                 target["llm_tokens"] = None
                 target["llm_cost_usd"] = None
-        return self._with_exhausted(budget, used, reserved), next_clock_mark
+        projected = self._with_exhausted(budget, used, reserved)
+        if self._llm_exhausted_dimensions:
+            merged = tuple(sorted(set(projected.exhausted_dimensions) | self._llm_exhausted_dimensions))
+            projected = replace(projected, exhausted_dimensions=merged)
+        return projected, next_clock_mark
+
+    def record_llm_budget_exhausted(self, reason: str, dimensions: Sequence[str] = ()) -> None:
+        """LLM の scan_budget / budget_unknown 枯渇を phase_runtime の budget_ref と reason へ反映する。"""
+        if self.recording_only:
+            return
+        reason_code = "budget_unknown" if reason == "budget_unknown" else "budget_exhausted"
+        valid_dims = [d for d in dimensions if d in ("llm_tokens", "llm_cost_usd")]
+        gap_tag = f"llm_budget:{reason}"
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            self._llm_exhausted_dimensions.update(valid_dims)
+            st = self.execution_state
+            gaps = tuple(sorted(set(st.coverage.gap_refs) | {gap_tag}))
+            cov = _compute_initial_coverage(
+                spec=st.spec, plan_revision=st.plan_revision, revision=st.revision,
+                work_refs=st.work_refs, frontier=st.coverage.frontier,
+                known_required_unknown=st.coverage.known_required_count is None, gap_refs=gaps,
+            )
+            self.execution_state = replace(
+                st,
+                reason_code=st.reason_code or reason_code,
+                coverage=cov,
+            )
+            self._commit_counts()
 
     def _close_admission(self, reason_code: str) -> None:
         self._closed_early = True
@@ -3322,6 +3643,7 @@ class PhaseRunOwner:
             reg.closed = True
             was_dispatched = reg.ticket_id in self._ticket_dispatched
             self._ticket_dispatched.discard(reg.ticket_id)
+            transition_to_paused = False
             if was_dispatched:
                 self._in_flight_actions.pop(reg.ticket_id, None)
                 self._count(used={"concurrency": -1})
@@ -3331,12 +3653,14 @@ class PhaseRunOwner:
                         and not self._in_flight_actions
                         and st.control_intent is not None
                         and st.control_intent.kind == pc.ControlCommandKind.PAUSE):
-                    self.execution_state = replace(st, status=pc.Status.PAUSED)
+                    transition_to_paused = True
             else:
                 self._count(reserved={"target_requests": -1, "concurrency": -1})
             with _lineage_commit_lock(self.output_base, self.lineage_id):
                 head_ok, head_reason = self._check_durable_head_owner_current()
                 if head_ok:
+                    if transition_to_paused:
+                        self.execution_state = replace(self.execution_state, status=pc.Status.PAUSED)
                     self._commit_counts()
                 else:
                     self._persistence_failed = True
@@ -3403,13 +3727,36 @@ class PhaseRunOwner:
                 self.execution_state = replace(st, artifact_refs=(*kept, new_art))
                 self._commit_counts()
 
-    def _drive(self, command) -> pc.CommandReceipt | pc.Rejection:
+    def _drive(self, command, *, guard_facts: pc.GuardFacts | None = None) -> pc.CommandReceipt | pc.Rejection:
         """driver の区切りを適用する。保存できなければ送信を閉じ、後始末は続ける。"""
         try:
-            return self._apply_command(command)[0]
+            return self._apply_command(command, guard_facts=guard_facts)[0]
         except Exception:
             self._persistence_failed = True
             return pc.Rejection(reason_code="persistence_failed", message="phase commit failed")
+
+    def update_coverage(
+        self, reconciled: Mapping[str, Any] | None, *, selected_checks: Sequence[str] = (),
+        frontier: pc.FrontierState = pc.FrontierState.OPEN, extra_gaps: Sequence[str] = (),
+        known_required_unknown: bool = False,
+    ) -> pc.CoverageView:
+        """永続 detector 判定・gap・frontier を CoverageView へ反映し永続化する。"""
+        st = self.execution_state
+        work_refs, eff_frontier, derived_unknown, gaps = reconcile_coverage_inputs(
+            reconciled, selected_checks=selected_checks, existing_work_refs=st.work_refs,
+            phase_visit_id=st.phase_visit_id, frontier=frontier, extra_gaps=(*st.coverage.gap_refs, *extra_gaps),
+        )
+        cov = _compute_initial_coverage(
+            spec=st.spec, plan_revision=st.plan_revision, revision=st.revision, work_refs=work_refs,
+            frontier=eff_frontier, known_required_unknown=bool(known_required_unknown or derived_unknown), gap_refs=gaps,
+        )
+        if self.recording_only:
+            return cov
+        with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            self._completed_work_ids.update(w.logical_id for w in work_refs if w.state == pc.WorkState.COMPLETE)
+            self.execution_state = replace(self.execution_state, work_refs=work_refs, coverage=cov)
+            self._commit_counts()
+        return cov
 
     def report_sends_closed(self) -> bool:
         """LLM など対象以外への送信も止めるか。最後まで進んだ検査のレポート分析は止めない。"""
@@ -3422,12 +3769,21 @@ class PhaseRunOwner:
                      == [pc.Phase.VALIDATE, pc.Phase.FINALIZE])
         return not completed
 
+    def _is_full_coverage_satisfied(self) -> bool:
+        cov = self.execution_state.coverage
+        return (cov.full_fulfillment == pc.CoverageFulfillment.SATISFIED
+                and cov.frontier == pc.FrontierState.CLOSED
+                and not cov.gap_refs and not self._closed_early)
+
     def finish_execution(self, observed_status: str) -> None:
-        """Finalize を閉じて終端にする。coverage は記録しないので done でも partial。"""
+        """Finalize を閉じて終端にする。coverage の充足事実に基づいて終端状態を決める。"""
         if self.recording_only or self.execution_state.status in pc.TERMINAL_STATUSES:
             return
         self.advance_phase(pc.Phase.FINALIZE, interrupted=observed_status != "done")
-        receipt = self._drive(self._complete_command(observed_status))
+        cov = self.execution_state.coverage
+        facts = replace(self._default_guard_facts(), full_coverage_satisfied=self._is_full_coverage_satisfied(),
+                        has_required_gaps=bool(cov.gap_refs) or cov.frontier != pc.FrontierState.CLOSED)
+        receipt = self._drive(self._complete_command(observed_status), guard_facts=facts)
         if isinstance(receipt, pc.Rejection):
             with self._dispatch_lock:
                 self._close_admission(receipt.reason_code)
@@ -3509,17 +3865,20 @@ class PhaseRunOwner:
             reason_code="driver_interrupted" if interrupted else "driver_phase_exited")
 
     def _complete_command(self, observed_status: str) -> pc.CompleteFinalizeCommand:
-        # done は従来の終了値。作業 coverage を記録しないので Full 完了へ昇格しない。
-        status = {"aborted": pc.Status.CANCELED, "failed": pc.Status.FAILED}.get(
-            observed_status, pc.Status.PARTIAL)
         prefix = "record" if self.recording_only else "drive"
+        st = self.execution_state
+        status = {"aborted": pc.Status.CANCELED, "failed": pc.Status.FAILED}.get(observed_status, pc.Status.PARTIAL)
+        reason = {"aborted": "driver_aborted", "failed": "driver_failed", "incomplete": "driver_incomplete"}.get(
+            observed_status, "execution_finished_coverage_unknown")
+        if not self.recording_only and observed_status == "done":
+            if st.spec.depth in (pc.Depth.QUICK, pc.Depth.ADAPTIVE):
+                status, reason = pc.Status.PARTIAL, "planned_depth_stop"
+            elif self._is_full_coverage_satisfied():
+                status, reason = pc.Status.COMPLETED, "full_coverage_satisfied"
         return pc.CompleteFinalizeCommand(
             command_id=f"{prefix}-{uuid.uuid4().hex}", identity=self.identity,
-            expected_revision=self.revision, phase_visit_id=self.execution_state.phase_visit_id,
-            exit_transition_id=f"tr-{uuid.uuid4().hex}", terminal_status=status,
-            reason_code={"aborted": "driver_aborted", "failed": "driver_failed"}.get(
-                observed_status, "driver_incomplete" if observed_status == "incomplete"
-                else "execution_finished_coverage_unknown"))
+            expected_revision=self.revision, phase_visit_id=st.phase_visit_id,
+            exit_transition_id=f"tr-{uuid.uuid4().hex}", terminal_status=status, reason_code=reason)
 
     def finish_recording(self, observed_status: str) -> None:
         if not self.recording_only or self._recording_unavailable:
