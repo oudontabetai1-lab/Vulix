@@ -394,25 +394,32 @@ class _BrowserCDPConnection:
             self._receive_task = None
 
 
-def _header_fetch_enable_params(relay) -> dict:
+def _header_fetch_enable_params(relay, authority: bool = False) -> dict:
     """ヘッダ付与用 Fetch.enable の引数。中継があるときだけ認証要求も受ける。
 
     受けないと、傍受している要求への proxy の認証要求に誰も答えず 407 になる。
+    権限付きの検査では常に受ける（傍受している要求の認証要求は判定口へ来ない）。
     """
     params: dict = {"patterns": [{"urlPattern": "*"}]}
-    if relay is not None and relay.authenticates:
+    if authority or (relay is not None and relay.authenticates):
         params["handleAuthRequests"] = True
     return params
 
 
-def _fetch_auth_response(source: str, relay, answered: set, key) -> dict:
+def _fetch_auth_response(source: str, relay, answered: set, key, owner=None) -> dict:
     """Fetch.authRequired への答え。中継の乱数を返すのは proxy の認証要求だけ。
 
     1 要求につき 1 回まで（2 回目は打ち切り、407 の答え直しを繰り返さない）。
     対象の認証要求は Default にして、ブラウザの既定の扱いに任せる。
+    ``owner`` があるのは権限付きの検査。対象の認証要求は打ち切り（401 が応答になり、枠が戻る）、
+    停止後は proxy にも資格情報を返さない（返すと要求が対象へ進む）。
     """
     if relay is None or source != "Proxy":
-        return {"response": "Default"}
+        return {"response": "Default" if owner is None else "CancelAuth"}
+    if owner is not None and (owner.pause_pending() or owner.sends_halted()):
+        if owner.pause_pending():
+            phase_gate.note_pause(owner)  # 407 を結果と読まず、再開後にやり直す。
+        return {"response": "CancelAuth"}
     if key in answered:
         answered.discard(key)  # 打ち切った要求には次が来ないので、記録を残さない。
         return {"response": "CancelAuth"}
@@ -1341,7 +1348,9 @@ class BrowserManager:
                     pass
 
         try:
-            await self._context.route("**/*", _scope_route)
+            # 権限付きの検査は route を張らない（認証要求が判定口へ来なくなる）。判定口が同じ判定を呼ぶ。
+            if not getattr(self, "require_prefetch_off", False):
+                await self._context.route("**/*", _scope_route)
             self._runtime_scope_route = (self._context, _scope_route)
             self._runtime_scope_check = _allowed
             return True
@@ -1531,7 +1540,7 @@ class BrowserManager:
                 # responseStage は指定せず、応答ストリームを止めない。
                 await cdp.send(
                     "Fetch.enable",
-                    _header_fetch_enable_params(self._active_proxy_relay),
+                    _header_fetch_enable_params(self._active_proxy_relay, getattr(self, "require_prefetch_off", False)),
                     session_id=cdp_session_id,
                 )
                 self._header_auto_target_sessions[target_id] = cdp_session_id
@@ -1671,6 +1680,7 @@ class BrowserManager:
             self._active_proxy_relay,
             self._header_auth_answered.setdefault(getattr(cdp, "_session_id", cdp), set()),
             request_id,
+            getattr(getattr(self, "_browser", None), "_vulix_phase_owner", None),
         )
         try:
             await cdp.send(
@@ -1754,7 +1764,7 @@ class BrowserManager:
                         lambda event: self._dispatch_fetch_auth_required(cdp, event),
                     )
                 # responseStage は指定しない。応答本文を待たずストリームを維持する。
-                await cdp.send("Fetch.enable", _header_fetch_enable_params(relay))
+                await cdp.send("Fetch.enable", _header_fetch_enable_params(relay, getattr(self, "require_prefetch_off", False)))
                 try:
                     target = await cdp.send("Target.getTargetInfo")
                     target_id = str(
@@ -3978,7 +3988,7 @@ class BrowserManager:
                 except Exception:
                     pass
             scope_guard = getattr(self, "_runtime_scope_route", None)
-            if scope_guard:
+            if scope_guard and not getattr(self, "require_prefetch_off", False):
                 # ヘッダ付与 route の後に張り、先に scope 判定させる（fail-closed）。
                 try:
                     await worker_ctx.route("**/*", scope_guard[1])
@@ -4014,6 +4024,7 @@ class BrowserManager:
         settle/harvest 後に剥がすために使う（遅延リクエストを settle 中も遮断するため
         探索直後には剥がさない）。
         """
+        self._spa_scope_check = None
         handle = getattr(self, "_spa_scope_route", None)
         if not handle:
             return
@@ -4104,7 +4115,10 @@ class BrowserManager:
                         pass
             try:
                 _scope_ctx = page.context
-                await _scope_ctx.route("**/*", _scope_route)
+                if getattr(self, "require_prefetch_off", False):
+                    self._spa_scope_check = (_scope_ctx, is_in_scope)  # route の代わりに判定口が見る。
+                else:
+                    await _scope_ctx.route("**/*", _scope_route)
             except Exception:
                 _scope_route = None
                 _scope_ctx = None
