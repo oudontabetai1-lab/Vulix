@@ -99,10 +99,10 @@ WebSocket（`/ws`）経由のリアルタイム通知を受信・処理するク
 | **Crawl** | `templates/ui/crawl-module.js` | サイト巡回構造と観測投影の可視化。5 つの表示モード（SVG インタラクティブグラフ、ツリーエクスプローラー、テーブルリスト、知識ビュー、タスクビュー）。ノード詳細ドロワー（フォーム、入力パラメータ、検出脆弱性）と証跡参照リンク。 |
 | **Findings** | `templates/ui/findings-module.js` | 検出脆弱性の一覧・詳細分割表示（2 ペイン）。重要度、検証状態（reproduced / assumed 等）、出自（通常スキャナ / Agent 発見）によるフィルタリングと検索。証拠ビューアの描画。 |
 | **Traffic** | `templates/ui/traffic-module.js` | スキャン中に記録された HTTP リクエスト/レスポンスログ（`http_requests.jsonl`）の読み取り専用閲覧。メソッド・ステータス・URL フィルタリング。機密パラメータのマスキング。 |
-| **Settings** | `templates/ui/settings-module.js` と `templates/ui/llm-settings-module.js` | 設定スキーマと実効値の表示、Webhook 通知、OOB/MFA メール、保持ポリシー、サーバー設定に加え、LLM 接続 CRUD・モデル/能力・10 役割・予算を専用画面で管理。 |
+| **Settings** | `templates/ui/settings-module.js`、`templates/ui/llm-settings-module.js`、`templates/ui/test-values-module.js` | 設定スキーマと実効値の表示、Webhook 通知、OOB/MFA メール、保持ポリシー、サーバー設定に加え、LLM 接続 CRUD・モデル/能力・10 役割・予算、およびテスト値プロファイル/ルール管理を提供。 |
 | **Agent Skills** | `templates/ui/agent-skills-module.js` | 静的機能マニフェスト（Capability Manifest）に基づく Agent / Hybrid / 通常スキャナの機能一覧・契約メタデータの閲覧。 |
-| **History** | `templates/ui/summary-modules.js` | 過去スキャンの一覧表示、フィルタ検索、スキャン結果 ZIP のダウンロード、差分（Diff）比較モーダル表示。 |
-| **Audit** | `templates/ui/summary-modules.js` | 管理操作監査ログ（スキャン開始・中止・削除、履歴整理、定期実行の追加/切替/削除、ファイル配置、設定変更など）の一覧表示。時刻・操作名・クライアント IP・詳細の有無を表示し、`detail` の本文は描画しません（文字列なら「（詳細非表示）」、それ以外は「（詳細なし）」、`summary-modules.js:96`）。 |
+| **History** | `templates/ui/summary-modules.js` | 過去スキャンの一覧表示（ページ送り・フィルタ検索）、HTML/SARIF/JSON/ZIP 出力、成果物の個別削除、中断スキャンの再開、差分（Diff）比較モーダル表示。 |
+| **Audit** | `templates/ui/summary-modules.js` | 管理操作監査ログ（スキャン開始・中止・削除、履歴整理、定期実行の追加/切替/削除、ファイル配置、設定変更など）の一覧表示。時刻・操作名・クライアント IP に加え、サーバー側（`wscan/audit_detail.py`）の許可リスト書式に合う詳細のみ伏せ字化して描画し、合わない行（`detail_suppressed: true`）は「（詳細非表示）」、詳細が無い行は「（詳細なし）」と表示します（`summary-modules.js:119-127`）。 |
 
 ### 1.7 新規画面モジュールの追加手順
 
@@ -182,7 +182,7 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 
 | HTTPメソッド | パス | 主な呼び出し元 | 処理概要・レスポンス形式 |
 |---|---|---|---|
-| `GET` | `/api/v1/scans` | `summary-reader.js`, `app-entry.js`, `findings-module.js`, `crawl-module.js`, `traffic-module.js` | 過去および実行中スキャンの一覧とストレージ容量情報を返却。`{scans: [...], storage: {...}}` |
+| `GET` | `/api/v1/scans` | `summary-reader.js`, `app-entry.js`, `findings-module.js`, `crawl-module.js`, `traffic-module.js` | 過去および実行中スキャンの一覧とストレージ容量情報を返却（任意の `offset` / `limit` ページ送り対応）。`{scans: [...], storage: {...}}` |
 | `GET` | `/api/v1/scans/{id}/download` | `summary-modules.js` | 指定スキャンの成果物一式（レポート、ログ、JSON）を ZIP 形式でダウンロード。 |
 | `GET` | `/api/v1/scans/{id}/diff` | `summary-modules.js` | 同一対象の直前スキャンとの脆弱性差分（新規/修正済み/継続）を返却。比較対象がなければ 404。 |
 | `POST` | `/api/v1/scans/prune` | `summary-modules.js` | 保持ポリシーに基づき古いスキャンディレクトリを削除。`{status: "ok", deleted: [...]}` |
@@ -211,7 +211,7 @@ UI スクリプト（`templates/ui/*.js`）から実際に呼び出されるサ�
 | `GET` | `/api/v1/scans/{id}/knowledge-view`<br>`/api/v1/scan/knowledge-view` | `crawl-module.js`, `knowledge-task-module.js` | 取得済み観測データから生成する読み取り専用の知識ビュー（出自・検査状況・証跡参照付き）を返却。新規通信は発生しません。 |
 | `GET` | `/api/v1/scans/{id}/task-view`<br>`/api/v1/scan/task-view` | `crawl-module.js`, `knowledge-task-module.js` | 探索目的・WorkItem・依存・完了理由・欠落観測と知識エンティティ参照を含む読み取り専用のタスクビューを返却。 |
 | `GET` | `/api/v1/scans/{id}/dual-graph`<br>`/api/v1/scan/dual-graph` | 外部連携 / UI | 知識ビューとタスクビューを同一スナップショットからまとめて返却する読み取り専用エンドポイント。 |
-| `GET` | `/api/v1/scans/{id}/traffic?limit=500`<br>`/api/v1/scan/traffic?limit=500` | `traffic-module.js` | 記録された HTTP リクエスト/レスポンス履歴（`http_requests.jsonl`）を返却。 |
+| `GET` | `/api/v1/scans/{id}/traffic`<br>`/api/v1/scan/traffic` | `traffic-module.js` | 記録された HTTP リクエスト/レスポンス履歴（`http_requests.jsonl`）を返却。`offset` / `limit` / `method` / `status` / `source` / `type` / `search` / `entry_id` によるサーバー側ページ送り・絞り込み・検索に対応し、`total`・`truncated` を返却（`wscan/traffic_reader.py`）。 |
 | `GET` | `/api/v1/context-chat/status` | `context-chat-module.js` | Advisor 権限境界・LLM 利用可否・送信ポリシー状態・選択可能な `(assessment_id, scan_id)` スコープ一覧を返却。 |
 | `GET` | `/api/v1/context-chat/catalog` | `context-chat-module.js` | 指定 `(assessment_id, scan_id)` 内で添付可能な通信・画面・Finding・受動アラート・Check Catalog・要約一覧を返却（他案件は 403）。 |
 | `POST` | `/api/v1/context-chat/resolve` | `context-chat-module.js` | 選択アイテムを解決・最小化し、証跡 ID・鮮度・欠損・上限省略内訳を返却。 |

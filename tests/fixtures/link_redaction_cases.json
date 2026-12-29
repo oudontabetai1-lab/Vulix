@@ -1,0 +1,167 @@
+[
+  {
+    "id": "root_relative_session",
+    "input": "/path?session=MARKER&q=ok",
+    "expected": "/path?session=<redacted>&q=ok"
+  },
+  {
+    "id": "proto_relative_userinfo_and_token",
+    "input": "//user:MARKER@host.test/path?token=MARKER&q=ok",
+    "expected": "//<redacted>@host.test/path?token=<redacted>&q=ok"
+  },
+  {
+    "id": "relative_child_token",
+    "input": "child?token=MARKER&q=ok",
+    "expected": "child?token=<redacted>&q=ok"
+  },
+  {
+    "id": "query_only_token",
+    "input": "?token=MARKER&q=ok",
+    "expected": "?token=<redacted>&q=ok"
+  },
+  {
+    "id": "path_matrix_params",
+    "input": "/path;session=MARKER/x&token=MARKER?q=ok",
+    "expected": "/path;session=<redacted>/x&token=<redacted>?q=ok"
+  },
+  {
+    "id": "percent_encoded_key",
+    "input": "/path?%74oken=MARKER&q=ok",
+    "expected": "/path?%74oken=<redacted>&q=ok"
+  },
+  {
+    "id": "percent_encoded_key_with_invalid_utf8",
+    "input": "/path?%74oken%FF=MARKER&q=ok",
+    "expected": "/path?%74oken%FF=<redacted>&q=ok"
+  },
+  {
+    "id": "proto_relative_multi_at_userinfo",
+    "input": "//user:first@second:MARKER@host.test/path?q=ok",
+    "expected": "//<redacted>@host.test/path?q=ok"
+  },
+  {
+    "id": "absolute_multi_at_userinfo",
+    "input": "http://user:first@second:MARKER@host.test/path?q=ok",
+    "expected": "http://<redacted>@host.test/path?q=ok"
+  },
+  {
+    "id": "absolute_at_in_path_and_query_preserved",
+    "input": "http://host.test/@user/profile?email=a@b.test&q=ok",
+    "expected": "http://host.test/@user/profile?email=a@b.test&q=ok"
+  },
+  {
+    "id": "relative_nested_proto_relative_userinfo",
+    "input": "/path?next=//user:MARKER@host.test/child&q=ok",
+    "expected": "/path?next=//<redacted>@host.test/child&q=ok"
+  },
+  {
+    "id": "absolute_nested_proto_relative_userinfo",
+    "input": "http://host.test/path?next=//user:MARKER@host.test/child&q=ok",
+    "expected": "http://host.test/path?next=//<redacted>@host.test/child&q=ok"
+  },
+  {
+    "id": "non_sensitive_params_preserved",
+    "input": "/keep/path;sort=MARKER/x&category=MARKER?q=ok",
+    "expected": "/keep/path;sort=MARKER/x&category=MARKER?q=ok"
+  },
+  {
+    "id": "embedded_http_in_path_absolute",
+    "input": "http://h.test/proxy/http://user:MARKER@x.test/a",
+    "expected": "http://h.test/proxy/http://<redacted>@x.test/a"
+  },
+  {
+    "id": "embedded_http_in_path_relative",
+    "input": "/proxy/http://user:MARKER@x.test/a",
+    "expected": "/proxy/http://<redacted>@x.test/a"
+  },
+  {
+    "id": "embedded_http_after_comma_in_query",
+    "input": "http://h.test/a?next=x,http://user:MARKER@x.test/",
+    "expected": "http://h.test/a?next=x,http://<redacted>@x.test/"
+  },
+  {
+    "id": "embedded_http_in_fragment",
+    "input": "http://h.test/a?u=1#go/http://user:MARKER@x.test/",
+    "expected": "http://h.test/a?u=1#go/http://<redacted>@x.test/"
+  },
+  {
+    "id": "embedded_http_in_matrix_param",
+    "input": "http://h.test/a;u=http://user:MARKER@x.test",
+    "expected": "http://h.test/a;u=http://<redacted>@x.test"
+  },
+  {
+    "id": "embedded_multi_at_in_query",
+    "input": "http://h.test/a?next=http://u:first@second:MARKER@x.test/p&email=a@b.test",
+    "expected": "http://h.test/a?next=http://<redacted>@x.test/p&email=a@b.test"
+  },
+  {
+    "id": "embedded_proto_rel_stops_at_ampersand_preserving_email",
+    "input": "http://h.test/a?next=//h.test&email=a@b.test",
+    "expected": "http://h.test/a?next=//h.test&email=a@b.test"
+  },
+  {
+    "id": "embedded_proto_rel_stops_at_semicolon_preserving_email",
+    "input": "http://h.test/a;next=//h.test;email=a@b.test",
+    "expected": "http://h.test/a;next=//h.test;email=a@b.test"
+  },
+  {
+    "id": "double_slash_in_path_not_treated_as_authority",
+    "input": "http://h.test//a/b@c",
+    "expected": "http://h.test//a/b@c"
+  },
+  {
+    "id": "chained_urls_pipe_separator",
+    "input": "http://h.test/p?n=http://u:MARKER@x.test|http://u:MARKER@x.test",
+    "expected": "http://h.test/p?n=http://<redacted>@x.test|http://<redacted>@x.test"
+  },
+  {
+    "id": "chained_urls_comma_separator",
+    "input": "http://h.test/p?n=http://u:MARKER@x.test,http://u:MARKER@y.test",
+    "expected": "http://h.test/p?n=http://<redacted>@x.test,http://<redacted>@y.test"
+  },
+  {
+    "id": "chained_three_urls_mixed_case",
+    "input": "http://h.test/p?n=http://u:MARKER@a.test|HTTPS://u:MARKER@b.test,HTTP://u:MARKER@c.test",
+    "expected": "http://h.test/p?n=http://<redacted>@a.test|HTTPS://<redacted>@b.test,HTTP://<redacted>@c.test"
+  },
+  {
+    "id": "chained_urls_starting_at_root_authority",
+    "input": "http://u:MARKER@h.test,http://u:MARKER@x.test",
+    "expected": "http://<redacted>@h.test,http://<redacted>@x.test"
+  },
+  {
+    "id": "embedded_http_userinfo_with_semicolon",
+    "input": "http://h.test/r?u=http://admin:pa;MARKER@in.test/",
+    "expected": "http://h.test/r?u=http://<redacted>@in.test/"
+  },
+  {
+    "id": "embedded_http_userinfo_with_ampersand_in_password",
+    "input": "http://h.test/proxy/http://u:MARKER&z@x.test/a",
+    "expected": "http://h.test/proxy/http://<redacted>@x.test/a"
+  },
+  {
+    "id": "embedded_http_userinfo_with_ampersand_in_user",
+    "input": "http://h.test/proxy/http://u&v:MARKER@x.test/a",
+    "expected": "http://h.test/proxy/http://<redacted>@x.test/a"
+  },
+  {
+    "id": "embedded_http_userinfo_with_ampersand_kv",
+    "input": "http://h.test/r?u=http://u:MARKER&x=1@h.test/",
+    "expected": "http://h.test/r?u=http://<redacted>@h.test/"
+  },
+  {
+    "id": "embedded_http_userinfo_with_semicolon_kv",
+    "input": "http://h.test/r?u=http://u:MARKER;x=1@h.test/",
+    "expected": "http://h.test/r?u=http://<redacted>@h.test/"
+  },
+  {
+    "id": "embedded_http_without_path_redacts_to_at_like_main",
+    "input": "http://h.test/r?next=http://h.test&email=a@b.test",
+    "expected": "http://h.test/r?next=http://<redacted>@b.test"
+  },
+  {
+    "id": "embedded_proto_rel_userinfo_with_semicolon_non_kv",
+    "input": "/a?n=//u:MARKER;z@x.test/",
+    "expected": "/a?n=//<redacted>@x.test/"
+  }
+]

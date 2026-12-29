@@ -446,6 +446,34 @@ _MESSAGES["en"].update({
         "State profile '{profile}' does not send state-changing checks "
         "(state_change=always), so no probes were sent"
     ),
+    # capability matrix のセル理由（ja 原文は各 scanner の CONTRACT。未訳は ja へフォールバック）。
+    "report.matrix.reason.api_spec_json_only": "Specialized for JSON body derived from API specs",
+    "report.matrix.reason.dom_xss_dispatcher_unwired": "Per-carrier dispatcher for DOM XSS is not wired",
+    "report.matrix.reason.dom_xss_json_unwired": "JSON body path with DOM execution is not wired",
+    "report.matrix.reason.graphql_endpoint_only": "Specialized for GraphQL endpoints",
+    "report.matrix.reason.http_framing_header_only": "Specialized for HTTP request framing headers",
+    "report.matrix.reason.host_header_only": "Specialized for Host header injection",
+    "report.matrix.reason.json_body_unsupported": "JSON body detection is not supported",
+    "report.matrix.reason.tls_observation_only": "Observes TLS transport settings without parameter injection",
+    "report.matrix.reason.ws_message_only": "Specialized for WebSocket messages",
+    "report.matrix.reason.xxe_xml_only": "XXE is specialized for XML documents",
+    "report.matrix.reason.cache_header_path_only": "Only probes cache headers and paths without other injection",
+    "report.matrix.reason.carrier_dispatcher_unwired": "Per-carrier dispatcher is not wired",
+    "report.matrix.reason.cookie_analyze_only": "Analyzes cookies without injecting into cookie values",
+    "report.matrix.reason.file_upload_multipart_only": "File upload is specialized for multipart requests",
+    "report.matrix.reason.privesc_cookie_carry_only": "Carries auth cookies across identities without injecting payloads into cookie values",
+    "report.matrix.reason.mail_header_dispatcher_unwired": "Per-carrier dispatcher for mail header injection is not wired",
+    "report.matrix.reason.page_response_analysis_only": "Page/response analysis without parameter injection",
+    "report.matrix.reason.prototype_pollution_out_of_scope": "Outside current prototype pollution probe scope",
+    "report.matrix.reason.graphql_json_not_generic": "Query/variables are modeled by the graphql carrier; transport is JSON, not generic JSON body injection",
+    "report.matrix.reason.raw_path_probe_unwired": "Raw path probe is not wired",
+    "report.matrix.reason.redirect_param_only": "Specialized for redirect parameters",
+    "report.matrix.reason.stored_xss_dispatcher_unwired": "Per-carrier dispatcher for stored XSS is not wired",
+    "report.matrix.reason.http_methods_observation_only": "Observes origin HTTP method configuration without parameter injection",
+    "report.matrix.reason.response_banner_analysis_only": "Response banner analysis without parameter injection",
+    "report.matrix.reason.graphql_path_discovery_only": "Candidate path probing only discovers endpoints and does not inject into path carriers",
+    "report.matrix.reason.graphql_query_carrier_only": "Injection targets GraphQL operations/variables (graphql carrier), not URL query parameters",
+    "report.matrix.reason.directory_artifacts_readonly_get": "Read-only GET checks on observed resources without parameter injection",
 })
 
 

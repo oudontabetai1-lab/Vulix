@@ -64,10 +64,78 @@
     return before + tail;
   }
 
+  function safeDecodePercent(raw) {
+    try { return decodeURIComponent(raw); } catch (_) {}
+    return String(raw).replace(/%[0-9a-f]{2}/gi, function (hex) {
+      const code = parseInt(hex.slice(1), 16);
+      return code < 0x80 ? String.fromCharCode(code) : '\uFFFD';
+    });
+  }
+
+  function redactAuthorityUserinfo(url) {
+    if (!url || !url.includes('@')) return url;
+    const authStartRe = /\bhttps?:\/\/|(?:^|[?&#;=,\s])\/\//gi;
+    const endRootRe = /[/?#\s]/g;
+    const endEmbProtoRelRe = /[/?#\s]|[&;](?=[^&;=/?#@\s]+=)/g;
+    let out = '';
+    let pos = 0;
+    const n = url.length;
+    while (pos < n) {
+      authStartRe.lastIndex = pos;
+      const m = authStartRe.exec(url);
+      if (!m) {
+        out += url.slice(pos);
+        break;
+      }
+      const prefixEnd = m.index + m[0].length;
+      const matchedLower = m[0].toLowerCase();
+      const isProtoRelEmbedded = m.index > 0 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
+      const endRe = isProtoRelEmbedded ? endEmbProtoRelRe : endRootRe;
+      endRe.lastIndex = prefixEnd;
+      const endM = endRe.exec(url);
+      let authEnd = endM ? endM.index : n;
+      let authority = url.slice(prefixEnd, authEnd);
+      if (url.slice(authEnd, authEnd + 2) === '//') {
+        const tm = /\bhttps?:$/i.exec(authority);
+        if (tm) {
+          authEnd = prefixEnd + tm.index;
+          authority = authority.slice(0, tm.index);
+        }
+      }
+      const at = authority.lastIndexOf('@');
+      if (at > 0) {
+        out += url.slice(pos, prefixEnd) + '<redacted>@' + authority.slice(at + 1);
+      } else {
+        out += url.slice(pos, authEnd);
+      }
+      pos = authEnd;
+    }
+    return out;
+  }
+
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
     if (!str) return '';
-    return /^https?:\/\//i.test(str) ? redactDisplayUrl(str) : str;
+    const url = redactAuthorityUserinfo(str);
+    const cut = url.search(/[?#]/);
+    let before = cut === -1 ? url : url.slice(0, cut);
+    let tail = cut === -1 ? '' : url.slice(cut);
+    const isSensitiveKey = function (k) {
+      if (SENSITIVE_KEY_REGEX.test(k)) return true;
+      const decoded = safeDecodePercent(k);
+      return decoded !== k && SENSITIVE_KEY_REGEX.test(decoded);
+    };
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
+      });
+    }
+    if (tail) {
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
+      });
+    }
+    return before + tail;
   }
 
   function redactDisplayText(raw) {
@@ -95,12 +163,7 @@
     return global.VulixContextHelp.attachContextHelp(container, options || {});
   }
 
-  /**
-   * Deterministic finding key matching legacy dashboard and backend dedup key.
-   * @param {Object} d
-   * @returns {string}
-   */
-  function findingKey(d) {
+  function rawFindingKey(d) {
     if (!d || typeof d !== 'object') return '';
     const base = [
       d.url || '',
@@ -116,16 +179,66 @@
   }
 
   /**
-   * Resolve finding ID: uses explicit id/finding_id when present,
-   * otherwise falls back to deterministic findingKey or index.
+   * Deterministic redacted finding key (used only as fallback when finding_ref is absent).
+   * @param {Object} d
+   * @returns {string}
    */
-  function getFindingId(finding, index) {
+  function findingKey(d) {
+    if (!d || typeof d !== 'object') return '';
+    const base = [
+      redactLinkUrl(d.url || ''),
+      d.field_name || '',
+      d.check_type || '',
+      d.evidence_type || '',
+      d.payload || '',
+    ];
+    if (d.injection_location === 'json_body') {
+      base.push(JSON.stringify(d.injection_method ?? null), JSON.stringify(d.injection_pointer ?? null));
+    }
+    return base.join('||');
+  }
+
+  function _baseFallbackId(finding, index) {
     if (!finding || typeof finding !== 'object') return String(index ?? '');
     if (finding.id != null && String(finding.id).trim()) return String(finding.id).trim();
     if (finding.finding_id != null && String(finding.finding_id).trim()) return String(finding.finding_id).trim();
     const key = findingKey(finding);
     if (key) return key;
     return String(index ?? '');
+  }
+
+  /**
+   * Resolve finding ID: uses server-assigned finding_ref when present,
+   * otherwise falls back to redacted key disambiguated by list order.
+   */
+  function getFindingId(finding, index, findingsList) {
+    if (!finding || typeof finding !== 'object') return String(index ?? '');
+    if (finding.finding_ref != null && String(finding.finding_ref).trim()) {
+      return String(finding.finding_ref).trim();
+    }
+    const base = _baseFallbackId(finding, index);
+    if (!Array.isArray(findingsList) || findingsList.length <= 1) return base;
+    const used = new Set();
+    const targetIdx = typeof index === 'number' && index >= 0 ? index : findingsList.indexOf(finding);
+    if (targetIdx < 0) return base;
+    for (let i = 0; i <= targetIdx; i++) {
+      const f = findingsList[i];
+      if (!f || typeof f !== 'object') continue;
+      if (f.finding_ref != null && String(f.finding_ref).trim()) {
+        used.add(String(f.finding_ref).trim());
+        continue;
+      }
+      const b = _baseFallbackId(f, i);
+      let cand = b;
+      let n = 2;
+      while (used.has(cand)) {
+        cand = `${b}-${n}`;
+        n += 1;
+      }
+      used.add(cand);
+      if (i === targetIdx) return cand;
+    }
+    return base;
   }
 
   /**
@@ -376,21 +489,89 @@
   }
 
   /**
-   * Find a finding by its ID (id, finding_id, findingKey, or index).
+   * Resolve a finding by canonical finding_ref or read-only legacy alias.
+   * Ambiguous legacy aliases never silently pick one record.
    */
-  function findFindingById(findings, findingId) {
-    if (!Array.isArray(findings) || findingId == null || findingId === '') return null;
+  function resolveFindingById(findings, findingId) {
+    if (!Array.isArray(findings) || findingId == null || findingId === '') {
+      return { status: 'not_found', finding: null, index: -1, canonicalId: null, viaAlias: false };
+    }
     const target = String(findingId).trim();
 
+    // 1. Canonical finding_ref / list-disambiguated ID (unambiguous).
     for (let i = 0; i < findings.length; i++) {
       const f = findings[i];
       if (!f || typeof f !== 'object') continue;
-      if (f.id != null && String(f.id).trim() === target) return f;
-      if (f.finding_id != null && String(f.finding_id).trim() === target) return f;
-      if (findingKey(f) === target) return f;
-      if (String(i) === target) return f;
+      const cid = getFindingId(f, i, findings);
+      if (cid === target) {
+        return { status: 'found', finding: f, index: i, canonicalId: cid, viaAlias: false };
+      }
+    }
+
+    // 2. Read-only legacy aliases (explicit id/finding_id, raw key, redacted key, index).
+    const matches = [];
+    for (let i = 0; i < findings.length; i++) {
+      const f = findings[i];
+      if (!f || typeof f !== 'object') continue;
+      const hit =
+        (f.id != null && String(f.id).trim() === target) ||
+        (f.finding_id != null && String(f.finding_id).trim() === target) ||
+        rawFindingKey(f) === target ||
+        findingKey(f) === target ||
+        String(i) === target;
+      if (hit) matches.push({ finding: f, index: i, canonicalId: getFindingId(f, i, findings) });
+    }
+    if (matches.length === 1) {
+      return {
+        status: 'found',
+        finding: matches[0].finding,
+        index: matches[0].index,
+        canonicalId: matches[0].canonicalId,
+        viaAlias: true,
+      };
+    }
+    if (matches.length > 1) {
+      return { status: 'ambiguous', finding: null, index: -1, canonicalId: null, viaAlias: true };
+    }
+    return { status: 'not_found', finding: null, index: -1, canonicalId: null, viaAlias: false };
+  }
+
+  async function resolveLegacyDigestFinding(findings, findingId) {
+    const target = String(findingId || '').trim();
+    if (!target.startsWith('finding_') || !Array.isArray(findings) || !global.crypto || !global.crypto.subtle) {
+      return null;
+    }
+    const enc = typeof TextEncoder !== 'undefined' ? new TextEncoder() : null;
+    if (!enc) return null;
+    const matches = [];
+    for (let i = 0; i < findings.length; i++) {
+      const f = findings[i];
+      if (!f || typeof f !== 'object') continue;
+      for (const candidateKey of [rawFindingKey(f), findingKey(f)]) {
+        if (!candidateKey || !candidateKey.replace(/\|/g, '')) continue;
+        const buf = await global.crypto.subtle.digest('SHA-256', enc.encode(candidateKey));
+        const hex = Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('').slice(0, 16);
+        if (`finding_${hex}` === target) {
+          matches.push({ finding: f, index: i, canonicalId: getFindingId(f, i, findings) });
+          break;
+        }
+      }
+    }
+    if (matches.length === 1) {
+      return { status: 'found', finding: matches[0].finding, index: matches[0].index, canonicalId: matches[0].canonicalId, viaAlias: true };
+    }
+    if (matches.length > 1) {
+      return { status: 'ambiguous', finding: null, index: -1, canonicalId: null, viaAlias: true };
     }
     return null;
+  }
+
+  /**
+   * Find a finding by its ID (finding_ref, explicit id/finding_id, legacy key, or index).
+   */
+  function findFindingById(findings, findingId) {
+    const res = resolveFindingById(findings, findingId);
+    return res.status === 'found' ? res.finding : null;
   }
 
   /**
@@ -1275,13 +1456,19 @@
         dom.detailContent.hidden = false;
 
         const errBox = document.createElement('div');
-        errBox.className = 'ui-status error';
+        errBox.className = 'ui-status error finding-not-found';
         const h = document.createElement('h3');
         h.className = 'findings-notfound-title';
-        h.textContent = '指定された Finding は見つかりません';
         const p = document.createElement('p');
         p.className = 'findings-notfound-text';
-        p.textContent = `ID: "${notFoundId}" は現在のスキャンデータに存在しないか、既に変更された可能性があります。一覧から選択してください。`;
+        if (renderOpts && renderOpts.notFoundReason === 'ambiguous') {
+          h.textContent = '指定された Finding を特定できません';
+          p.textContent = '指定された参照は複数の Finding に一致するため特定できません。一覧から選択してください。';
+        } else {
+          h.textContent = '指定された Finding は見つかりません';
+          const safeId = redactDisplayText(redactLinkUrl(String(notFoundId)));
+          p.textContent = `ID: "${safeId}" は現在のスキャンデータに存在しないか、既に変更された可能性があります。一覧から選択してください。`;
+        }
         errBox.append(h, p);
         dom.detailContent.appendChild(errBox);
         return;
@@ -1605,7 +1792,7 @@
 
       function createFindingCard(f) {
         const canonicalIdx = allFindings.indexOf(f);
-        const fid = getFindingId(f, canonicalIdx >= 0 ? canonicalIdx : 0);
+        const fid = getFindingId(f, canonicalIdx >= 0 ? canonicalIdx : 0, allFindings);
         const card = document.createElement('div');
         card.className = 'findings-list-card';
         card.setAttribute('role', 'button');
@@ -1613,7 +1800,7 @@
         card.dataset.findingId = fid;
 
         const isCurrent = (selectedFindingId && fid === selectedFindingId) ||
-          (selectedFinding && (f === selectedFinding || fid === getFindingId(selectedFinding, allFindings.indexOf(selectedFinding))));
+          (selectedFinding && (f === selectedFinding || fid === getFindingId(selectedFinding, allFindings.indexOf(selectedFinding), allFindings)));
 
         if (isCurrent) {
           card.classList.add('active');
@@ -1878,18 +2065,29 @@
         updateTypeFilterOptions(allFindings);
 
         if (targetFindingId) {
-          selectedFindingId = targetFindingId;
-          selectedFinding = findFindingById(allFindings, targetFindingId);
-          if (!selectedFinding) {
+          let resolved = resolveFindingById(allFindings, targetFindingId);
+          if (resolved.status === 'not_found') {
+            const legacyMatch = await resolveLegacyDigestFinding(allFindings, targetFindingId);
+            if (mySeq !== findingsLoadSeq) return;
+            if (legacyMatch) resolved = legacyMatch;
+          }
+          if (resolved.status !== 'found') {
+            selectedFinding = null;
+            selectedFindingId = null;
             renderList();
-            renderDetail(null, targetFindingId);
+            renderDetail(null, targetFindingId, { notFoundReason: resolved.status });
             return;
+          }
+          selectedFinding = resolved.finding;
+          selectedFindingId = resolved.canonicalId;
+          if (resolved.viaAlias) {
+            shouldSyncInitialHash = true;
           }
         } else {
           const initialFiltered = filterFindings(allFindings, getFilters());
           if (initialFiltered.length > 0) {
             selectedFinding = initialFiltered[0];
-            selectedFindingId = getFindingId(initialFiltered[0], allFindings.indexOf(initialFiltered[0]));
+            selectedFindingId = getFindingId(initialFiltered[0], allFindings.indexOf(initialFiltered[0]), allFindings);
           } else {
             selectedFinding = null;
             selectedFindingId = null;
@@ -2121,7 +2319,9 @@
   const exportObj = {
     escapeHtml: escapeHtml,
     redactDisplayUrl: redactDisplayUrl,
+    redactLinkUrl: redactLinkUrl,
     redactDisplayText: redactDisplayText,
+    resolveFindingById: resolveFindingById,
     findingViewerHelpers: findingViewerHelpers,
     attachFindingsContextHelp: attachFindingsContextHelp,
     findingKey: findingKey,

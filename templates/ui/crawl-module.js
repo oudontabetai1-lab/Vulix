@@ -19,26 +19,76 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const SENSITIVE_KEY_REGEX = /(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|cookie|session[_-]?id|csrf|xsrf|credentials?|signature|samlresponse|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)/i;
 
+  function safeDecodePercent(raw) {
+    try { return decodeURIComponent(raw); } catch (_) {}
+    return String(raw).replace(/%[0-9a-f]{2}/gi, function (hex) {
+      const code = parseInt(hex.slice(1), 16);
+      return code < 0x80 ? String.fromCharCode(code) : '\uFFFD';
+    });
+  }
+
+  function redactAuthorityUserinfo(url) {
+    if (!url || !url.includes('@')) return url;
+    const authStartRe = /\bhttps?:\/\/|(?:^|[?&#;=,\s])\/\//gi;
+    const endRootRe = /[/?#\s]/g;
+    const endEmbProtoRelRe = /[/?#\s]|[&;](?=[^&;=/?#@\s]+=)/g;
+    let out = '';
+    let pos = 0;
+    const n = url.length;
+    while (pos < n) {
+      authStartRe.lastIndex = pos;
+      const m = authStartRe.exec(url);
+      if (!m) {
+        out += url.slice(pos);
+        break;
+      }
+      const prefixEnd = m.index + m[0].length;
+      const matchedLower = m[0].toLowerCase();
+      const isProtoRelEmbedded = m.index > 0 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
+      const endRe = isProtoRelEmbedded ? endEmbProtoRelRe : endRootRe;
+      endRe.lastIndex = prefixEnd;
+      const endM = endRe.exec(url);
+      let authEnd = endM ? endM.index : n;
+      let authority = url.slice(prefixEnd, authEnd);
+      if (url.slice(authEnd, authEnd + 2) === '//') {
+        const tm = /\bhttps?:$/i.exec(authority);
+        if (tm) {
+          authEnd = prefixEnd + tm.index;
+          authority = authority.slice(0, tm.index);
+        }
+      }
+      const at = authority.lastIndexOf('@');
+      if (at > 0) {
+        out += url.slice(pos, prefixEnd) + '<redacted>@' + authority.slice(at + 1);
+      } else {
+        out += url.slice(pos, authEnd);
+      }
+      pos = authEnd;
+    }
+    return out;
+  }
+
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
-    if (!str || !/^https?:\/\//i.test(str)) return str;
-    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
+    if (!str) return '';
+    const url = redactAuthorityUserinfo(str);
     const cut = url.search(/[?#]/);
     let before = cut === -1 ? url : url.slice(0, cut);
     let tail = cut === -1 ? '' : url.slice(cut);
-    const maskParam = function (match, sep, k) {
-      let decoded = k;
-      try { decoded = decodeURIComponent(k); } catch (_) {}
-      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
-        return sep + k + '=<redacted>';
-      }
-      return match;
+    const isSensitiveKey = function (k) {
+      if (SENSITIVE_KEY_REGEX.test(k)) return true;
+      const decoded = safeDecodePercent(k);
+      return decoded !== k && SENSITIVE_KEY_REGEX.test(decoded);
     };
     if (before.includes(';') || before.includes('&')) {
-      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
+      });
     }
     if (tail) {
-      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
+      });
     }
     return before + tail;
   }
