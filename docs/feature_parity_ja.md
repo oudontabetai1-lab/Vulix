@@ -5,15 +5,15 @@
 ## 分類と表記ルール
 
 - **区分（6 分類）**:
-  - `実際に動作`: UI から API まで通る自動テストがある、またはローカル loopback で実動作確認済みの機能。
-  - `新UI実装`: `/app` 側に実装済みだが、UI〜API 通貫の動作根拠が未確認の機能。
-  - `旧UI実装`: 旧画面（`/` または `/monitor`）にのみ実装されている機能。
+  - `実際に動作`: 実ブラウザから実物の API（`page.route` で差し替えない `MonitorServer` / `UIHarness`）まで通る自動テストがある、またはローカル loopback で操作と実 API 応答・保存結果を確認済みの機能。
+  - `新UI実装`: `/app` 側に実装済みだが、実ブラウザから実 API までの通し確認が未実施（画面側モックと API 単体のみ等）の機能。
+  - `旧UI実装`: 旧画面（`/` または `/monitor`）または共通旧フォームにのみ実装されている機能。
   - `Backend対応`: Backend / API または CLI に実装されているが、UI 画面が未接続の機能。
   - `未実装`: 対象面（`/app` や実行配線など）が未実装の機能。理由を併記する。
   - `意図的非対応`: 設計上 UI 化しない（CLI 専用・自動化専用など）機能。理由を併記する。
 - **実際に動作するか（根拠のテスト名）**:
-  - 画面から API まで通る自動テストが存在するものだけテストファイル名を記載する。
-  - テストで通貫確認していないものは `未確認` と記載する。
+  - `実際に動作` の行には、実 API へ通る自動テスト関数（`file::test`）または `loopback で確認（YYYY-MM-DD）` を記載する。
+  - 通し確認が無い行は `未確認` と記載し、画面側モックや API 単体テストがある場合はその旨を併記する。
 - **更新ルール**:
   - `tests/test_feature_parity_doc.py` が `MonitorServer().app` の全 route と `main.py` の全サブコマンドを機械的に抽出し、本書の台帳または末尾の「除外一覧」に記載が無い場合は失敗する。
   - 進行中タスクの完了時は、該当する 1 行だけを最新の事実に合わせて更新する。
@@ -24,9 +24,11 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| ポータル / モニター / `/app` シェル表示 | `/` (`portal.html`)・`/monitor` (`dashboard.html`) | `/app` (`app.html`) | `serve` | `GET /`, `GET /monitor`, `GET /app` | 動作 (`tests/test_normal_smoke.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| ログイン・ログアウト・認証状態確認 | 対応（ログイン画面・ログアウト） | 対応（ヘッダーログアウト・401/4401 検知） | `serve --auth-token` | `GET /login`, `POST /login`, `GET /logout`, `POST /logout`, `GET /api/auth-status` | 動作 (`tests/test_server_auth.py`, `tests/test_ui_ops_history_logout.py`, `tests/test_ui_monitor_auth_expiry.py`) | 実際に動作 |
-| 権限境界情報の取得 | 非対応 | 非対応（Backend/API 提供） | なし | `GET /api/permission-boundary`, `GET /api/v1/permission-boundary` | 未確認（API 単体は `tests/test_permission_boundary_serve.py`） | Backend対応 |
+| ポータル / モニター / `/app` シェル表示 | `/` (`portal.html`)・`/monitor` (`dashboard.html`) | `/app` (`app.html`) | `serve` | `GET /`, `GET /monitor`, `GET /app` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_shell_full_navigation_and_history`, `tests/test_ui_app_screens_e2e.py::test_legacy_dashboard_surfaces_doc_images`) | 実際に動作 |
+| 認証状態確認・セッション失効検知（401 / 4401） | `/`・`/monitor` 対応 | 対応（401 / 4401 検知） | `serve --auth-token` | `GET /api/auth-status` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_session_expiry_401_behavior`, `tests/test_ui_monitor_auth_expiry.py::test_expired_session_asks_for_login_and_stops_retrying`) | 実際に動作 |
+| ログインフォーム送信 | 対応（共通 `/login`） | 401 時に `/login` へ誘導 | `serve --auth-token` | `GET /login`, `POST /login` | 未確認（HTTP 単体: `tests/test_server_auth.py`） | 旧UI実装（共通 HTML フォーム `/login` を利用） |
+| ログアウト実行 | 対応 | 対応（ヘッダーログアウト） | なし | `GET /logout`, `POST /logout` | 動作（loopback で確認（2026-12-29）: `/app` ログアウトボタンから `POST /logout -> 200`） | 実際に動作 |
+| 権限境界情報の取得 | 非対応 | 非対応（Backend/API 提供） | なし | `GET /api/permission-boundary`, `GET /api/v1/permission-boundary` | 未確認（API 単体: `tests/test_permission_boundary_serve.py`） | Backend対応 |
 
 ---
 
@@ -34,15 +36,17 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| スキャン履歴一覧・ページ送り・ストレージ容量表示 | `/`・`/monitor` 対応 | Portal / History (`summary-modules.js`) | なし | `GET /api/v1/scans` | 動作 (`tests/test_ui_app_screens_e2e.py`, `tests/test_ui_ops_history_logout.py`) | 実際に動作 |
-| 実行中スキャン状態確認・中止 | `/`・`/monitor` 対応 | Portal (`summary-modules.js`) | なし | `GET /api/v1/scan/status`, `POST /api/v1/scan/abort` | 動作 (`tests/test_ui_ops_history_logout.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| スキャン成果物 ZIP ダウンロード | `/`・`/monitor` 対応 | History (`summary-modules.js`) | なし | `GET /api/v1/scans/{scan_id}/download` | 動作 (`tests/test_ui_ops_history_logout.py`) | 実際に動作 |
-| スキャン成果物の個別削除 | `/` 対応 | History (`summary-modules.js`) | なし | `DELETE /api/v1/scans/{scan_id}` | 動作 (`tests/test_ui_ops_history_logout.py`) | 実際に動作 |
-| 保持ポリシーに基づく履歴一括整理（Prune） | `/` 対応 | Portal (`summary-modules.js`) | なし | `POST /api/v1/scans/prune` | 動作 (`tests/test_ui_ops_history_logout.py`) | 実際に動作 |
-| 過去スキャンとの差分比較（Diff） | `/` 対応 | History (`summary-modules.js`) | `scan --previous-scan` | `GET /api/v1/scans/{scan_id}/diff` | 動作 (`tests/test_ui_ops_history_logout.py`) | 実際に動作 |
-| HTML / SARIF / JSON レポート閲覧・実行詳細取得 | `/`・`/monitor` 対応 | History (`summary-modules.js`) | `scan`（ファイル出力） | `GET /reports/{scan_id}/{file_path:path}`, `GET /api/v1/scan/report`, `GET /api/v1/scan/results`, `GET /api/v1/scans/{scan_id}/execution` | 動作 (`tests/test_ui_ops_history_logout.py`, `tests/test_monitor_findings_api.py`) | 実際に動作 |
-| 定期実行スケジュールの一覧・追加・切替・削除 | `/` 対応 | Portal (`summary-modules.js`) | なし | `GET /api/v1/schedules`, `POST /api/v1/schedules`, `POST /api/v1/schedules/{sched_id}/toggle`, `DELETE /api/v1/schedules/{sched_id}` | 動作 (`tests/test_ui_ops_history_logout.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| 管理操作監査ログの閲覧・詳細伏せ字表示 | `/`・`/monitor` 対応 | Audit (`summary-modules.js`) | なし | `GET /api/v1/audit` | 動作 (`tests/test_ui_app_screens_e2e.py`, `tests/test_ui_ops_history_logout.py`) | 実際に動作 |
+| スキャン履歴一覧・ページ送り・ストレージ容量表示 | `/`・`/monitor` 対応 | Portal / History (`summary-modules.js`) | なし | `GET /api/v1/scans` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_portal_and_history_screens`) | 実際に動作 |
+| 実行中スキャン状態確認 | `/`・`/monitor` 対応 | Portal (`summary-modules.js`) | なし | `GET /api/v1/scan/status` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_portal_and_history_screens`) | 実際に動作 |
+| 実行中スキャンの中止（Portal） | `/`・`/monitor` 対応 | Portal (`summary-modules.js`) | なし | `POST /api/v1/scan/abort` | 未確認（画面側モック: `tests/test_ui_ops_history_logout.py`、Monitor 停止遷移: `tests/test_ui_monitor_connection_state.py::test_stop_request_to_end_transition`） | 新UI実装 |
+| スキャン成果物 ZIP ダウンロード | `/`・`/monitor` 対応 | History (`summary-modules.js`) | なし | `GET /api/v1/scans/{scan_id}/download` | 動作（loopback で確認（2026-12-29）: `/app#/history` から ZIP 200 応答を確認） | 実際に動作 |
+| スキャン成果物の個別削除 | `/` 対応 | History (`summary-modules.js`) | なし | `DELETE /api/v1/scans/{scan_id}` | 動作（loopback で確認（2026-12-29）: `/app#/history` 削除→確認ダイアログから 200 とディレクトリ削除を確認） | 実際に動作 |
+| 保持ポリシーに基づく履歴一括整理（Prune） | `/` 対応 | Portal (`summary-modules.js`) | なし | `POST /api/v1/scans/prune` | 未確認（画面側モック: `tests/test_ui_ops_history_logout.py::test_app_logout_schedules_prune_and_settings_confirmations`、API 単体: `tests/test_server_reliability.py`） | 新UI実装 |
+| 過去スキャンとの差分比較（Diff） | `/` 対応 | History (`summary-modules.js`) | `scan --previous-scan` | `GET /api/v1/scans/{scan_id}/diff` | 動作 (`tests/test_large_data_views.py::test_e2e_history_diff_dialog_and_audit_safe_details`) | 実際に動作 |
+| HTML / SARIF / JSON レポートファイル閲覧 | `/`・`/monitor` 対応 | History (`summary-modules.js`) | `scan`（ファイル出力） | `GET /reports/{scan_id}/{file_path:path}` | 動作（loopback で確認（2026-12-29）: `/app#/history` のレポートリンクから 200 応答を確認） | 実際に動作 |
+| スキャンレポート / 結果 / 実行詳細 API | 非対応 | 非対応 | なし | `GET /api/v1/scan/report`, `GET /api/v1/scan/results`, `GET /api/v1/scans/{scan_id}/execution` | 未確認（API 単体: `tests/test_monitor_findings_api.py`） | Backend対応 |
+| 定期実行スケジュールの一覧・追加・切替・削除 | `/` 対応 | Portal (`summary-modules.js`) | なし | `GET /api/v1/schedules`, `POST /api/v1/schedules`, `POST /api/v1/schedules/{sched_id}/toggle`, `DELETE /api/v1/schedules/{sched_id}` | 動作（loopback で確認（2026-12-29）: `/app#/portal` から追加 200・切替 200・削除 200 を確認） | 実際に動作 |
+| 管理操作監査ログの閲覧・詳細伏せ字表示 | `/`・`/monitor` 対応 | Audit (`summary-modules.js`) | なし | `GET /api/v1/audit` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_portal_and_history_screens`) | 実際に動作 |
 
 ---
 
@@ -50,18 +54,18 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| スキャン設定フォーム・スキーマ・実効設定差分表示 | `/monitor`（静的フォーム） | Setup (`setup-module.js`) | `scan` / `agent` | `GET /api/v1/settings/schema`, `GET /api/v1/settings/effective`, `GET /api/config/defaults` | 動作 (`tests/test_ui_app_setup_view.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| 検査項目カタログ参照・ヘルプ表示 | `/monitor` 非対応 | Setup / Findings (`check-help.js`) | `checks`, `check` | `GET /api/v1/check-catalog` | 動作 (`tests/test_ui_check_help.py`) | 実際に動作 |
-| 事前診断（Preflight）の実行・結果取得 | `/monitor` 非対応 | Setup (`setup-module.js`) | `scan --preflight`, `--preflight-only` | `POST /api/v1/preflight`, `GET /api/v1/scans/{scan_id}/preflight` | 動作 (`tests/test_ui_app_setup_view.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| 危険設定・未利用秘密の事前確認 | `/monitor` 非対応 | Setup (`confirm-risk.js`) | なし | `POST /api/v1/scan/check` | 動作 (`tests/test_ui_confirm_risk_e2e.py`) | 実際に動作 |
-| 文章からの自動設定（Auto-Config） | `/monitor` 対応 | Setup (`config-transfer.js`) | `setup` | `POST /api/auto-config` | 動作 (`tests/test_ui_ops_config_transfer.py`) | 実際に動作 |
-| 設定 JSON のエクスポート / インポート（秘密除外） | `/monitor` 対応 | Setup (`config-transfer.js`) | なし | なし（クライアント JSON 入出力） | 動作 (`tests/test_ui_ops_config_transfer.py`, `tests/test_ui_config_export_values.py`) | 実際に動作 |
-| ファイルアップロード（Cookie・ヘッダ・証明書・フロー・API 仕様） | `/monitor` 対応 | Setup (`setup-module.js`) | `scan --cookie-file` 等 | `POST /api/v1/upload` | 動作 (`tests/test_ui_ops_upload_totp.py`) | 実際に動作 |
-| TOTP コードのプレビュー検証 | `/monitor` 対応 | Setup (`setup-module.js`) | `scan --mfa-totp-*` | `POST /api/v1/mfa/totp/preview` | 動作 (`tests/test_ui_ops_upload_totp.py`) | 実際に動作 |
-| 複数アカウント登録（権限昇格・水平権限検査用） | `/monitor` 対応 | Setup (`setup-module.js`) | `scan --accounts`, `--accounts-file` | `POST /api/v1/scan` / `WS /ws` (`start_scan`) | 動作 (`tests/test_config_accounts_notifications_serve.py`, `tests/test_ui_ops_config_transfer.py`) | 実際に動作 |
-| フローシナリオ構築（多段手順・状態遷移） | `/monitor` 対応 | Setup (`setup-module.js`) | `record`, `scan --flows` | `POST /api/v1/scan` / `WS /ws` (`start_scan`) | 動作 (`tests/test_scenario_builder.py`, `tests/test_ui_ops_config_transfer.py`) | 実際に動作 |
-| スキャン開始（通常 / Agent / Hybrid） | `/monitor` 対応 | Setup (`setup-module.js`, `app-entry.js`) | `scan`, `agent`, `replay` | `POST /api/v1/scan`, `WS /ws` | 動作 (`tests/test_ui_app_scan_identity_e2e.py`, `tests/test_serve_request_paths_run.py`) | 実際に動作 |
-| 中断スキャンの再開（通常 / Hybrid） | `/monitor` 非対応 | Setup / History (`config-transfer.js`, `summary-modules.js`) | `scan --resume` | `GET /api/v1/scans/{scan_id}/resume`, `POST /api/v1/scan` | 動作 (`tests/test_ui_resume_scan_serve.py`, `tests/test_serve_scan_resume.py`) | 実際に動作 |
+| スキャン設定フォーム・スキーマ・実効設定差分表示 | `/monitor`（静的フォーム） | Setup (`setup-module.js`) | `scan` / `agent` | `GET /api/v1/settings/schema`, `GET /api/v1/settings/effective`, `GET /api/config/defaults` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_setup_screen_tabs_readiness_and_dummy_secret_protection`) | 実際に動作 |
+| 検査項目カタログ参照・ヘルプ表示 | `/monitor` 非対応 | Setup / Findings (`check-help.js`) | `checks`, `check` | `GET /api/v1/check-catalog` | 未確認（画面単体: `tests/test_ui_check_help.py`、API 単体: `tests/test_ui_app_setup_view.py::test_check_catalog_api_locales_and_empty_fallback`） | 新UI実装 |
+| 事前診断（Preflight）の実行・結果取得 | `/monitor` 非対応 | Setup (`setup-module.js`) | `scan --preflight`, `--preflight-only` | `POST /api/v1/preflight`, `GET /api/v1/scans/{scan_id}/preflight` | 未確認（画面側モック: `tests/test_ui_app_screens_e2e.py::test_app_setup_screen_tabs_readiness_and_dummy_secret_protection`, `tests/test_setup_readiness_panel.py::test_setup_readiness_panel_ui`、API 単体: `tests/test_setup_readiness_panel.py::test_preflight_api_auth_and_live_channel_checks`） | 新UI実装 |
+| 危険設定・未利用秘密の事前確認 | `/monitor` 非対応 | Setup (`confirm-risk.js`) | なし | `POST /api/v1/scan/check` | 動作 (`tests/test_ui_confirm_risk_e2e.py::test_webhook_is_saved_only_after_confirmation`) | 実際に動作 |
+| 文章からの自動設定（Auto-Config） | `/monitor` 対応 | Setup (`config-transfer.js`) | `setup` | `POST /api/auto-config` | 未確認（画面側モック: `tests/test_ui_ops_config_transfer.py::test_auto_config_applies_only_its_own_keys_and_reports_failures`） | 新UI実装 |
+| 設定 JSON のエクスポート / インポート（秘密除外） | `/monitor` 対応 | Setup (`config-transfer.js`) | なし | なし（クライアント JSON 入出力） | 動作 (`tests/test_ui_ops_config_transfer.py::test_export_then_import_gives_the_same_request_without_secrets`) | 実際に動作 |
+| ファイルアップロード（Cookie・ヘッダ・証明書・フロー・API 仕様） | `/monitor` 対応 | Setup (`setup-module.js`) | `scan --cookie-file` 等 | `POST /api/v1/upload` | 未確認（画面側モック: `tests/test_ui_ops_upload_totp.py::test_app_setup_upload_totp_mode_and_a11y_e2e`、API 単体: `tests/test_ui_ops_upload_totp.py::test_upload_returns_relative_path_and_request_paths_accept_relative_and_legacy_absolute`） | 新UI実装 |
+| TOTP コードのプレビュー検証 | `/monitor` 対応 | Setup (`setup-module.js`) | `scan --mfa-totp-*` | `POST /api/v1/mfa/totp/preview` | 未確認（画面側モック: `tests/test_ui_ops_upload_totp.py::test_app_setup_upload_totp_mode_and_a11y_e2e`、API 単体: `tests/test_ui_ops_upload_totp.py::test_totp_preview_is_no_store_and_leaves_no_disk_audit_or_event_secret`） | 新UI実装 |
+| 複数アカウント登録（権限昇格・水平権限検査用） | `/monitor` 対応 | Setup (`setup-module.js`) | `scan --accounts`, `--accounts-file` | `POST /api/v1/scan` / `WS /ws` (`start_scan`) | 未確認（画面側設定 JSON 入出力: `tests/test_ui_ops_config_transfer.py::test_export_then_import_gives_the_same_request_without_secrets`、API/engine 単体: `tests/test_config_accounts_notifications_serve.py`） | 新UI実装 |
+| フローシナリオ構築（多段手順・状態遷移） | `/monitor` 対応 | Setup (`setup-module.js`) | `record`, `scan --flows` | `POST /api/v1/scan` / `WS /ws` (`start_scan`) | 未確認（画面側設定 JSON 入出力: `tests/test_ui_ops_config_transfer.py::test_export_then_import_gives_the_same_request_without_secrets`、API/モデル単体: `tests/test_scenario_builder.py`） | 新UI実装 |
+| スキャン開始（通常 / Agent / Hybrid） | `/monitor` 対応 | Setup (`setup-module.js`, `app-entry.js`) | `scan`, `agent`, `replay` | `POST /api/v1/scan`, `WS /ws` | 動作 (`tests/test_ui_app_scan_identity_e2e.py::test_scan_started_after_connecting_is_shown_to_the_end_and_a_second_start_is_refused`, `tests/test_ui_app_setup_view.py::test_setup_start_scan_accepted_navigates_and_updates_context`) | 実際に動作 |
+| 中断スキャンの再開（通常 / Hybrid） | `/monitor` 非対応 | Setup / History (`config-transfer.js`, `summary-modules.js`) | `scan --resume` | `GET /api/v1/scans/{scan_id}/resume`, `POST /api/v1/scan` | 動作 (`tests/test_ui_resume_scan_serve.py::test_interrupted_scan_resumes_from_history_without_resending_done_units`) | 実際に動作 |
 | 中断スキャンの再開（Agent・`/app`） | 非対応 | 未実装 | `agent --resume` | 未実装（Agent 再開 API なし） | 未確認 | 未実装（`/app` と API は未実装。別作業で進行中。現状は CLI `main.py agent --resume` を使用） |
 | クローラープロバイダ一覧取得 | `/monitor` 対応 | 非対応（スキーマ経由） | `scan --sasori-crawl` | `GET /api/crawler-providers`, `GET /api/v1/crawler-providers` | 未確認 | 旧UI実装（`/monitor` が直接参照、`/app` はスキーマ側で制御） |
 
@@ -71,10 +75,10 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| 手動巡回の開始・停止・状態確認・遠隔ブラウザ操作 | `/monitor` 対応 | Setup (`manual-crawl-panel.js` + `VulixAppBridge`) | `manual-crawl`, `scan --manual-crawl` | `POST /api/v1/manual-crawl/start`, `POST /api/v1/manual-crawl/stop`, `GET /api/v1/manual-crawl/status`, `WS /ws` | 動作 (`tests/test_ui_ops_manual_crawl.py`, `tests/test_ui_manual_crawl_remote_serve.py`) | 実際に動作 |
-| 手動巡回 URL リスト取込 | `/monitor` 対応 | Setup (`manual-crawl-panel.js`) | `manual-crawl` | `POST /api/v1/manual-crawl/import` | 動作 (`tests/test_ui_ops_manual_crawl.py`) | 実際に動作 |
-| 遠隔ブラウザでの TOTP 入力・MFA セレクタ指定 | `/monitor` 対応 | Setup (`manual-crawl-panel.js`) | なし | `POST /api/v1/manual-crawl/fill-totp`, `POST /api/v1/manual-crawl/mfa-selector` | 動作 (`tests/test_ui_ops_manual_crawl.py`) | 実際に動作 |
-| 遠隔ブラウザの「Advisor へ添付（読取専用）」 | `/monitor` 対応 (`templates/dashboard.html`) | 未実装 | なし | `PUT /api/v1/context-chat/conversations/{conv_id}/context` | 未確認 | 旧UI実装（`/app` の `manual-crawl-panel.js` は未実装。別作業で進行中） |
+| 手動巡回の開始・停止・状態確認・遠隔ブラウザ操作 | `/monitor` 対応 | Setup (`manual-crawl-panel.js` + `VulixAppBridge`) | `manual-crawl`, `scan --manual-crawl` | `POST /api/v1/manual-crawl/start`, `POST /api/v1/manual-crawl/stop`, `GET /api/v1/manual-crawl/status`, `WS /ws` | 動作 (`tests/test_ui_ops_manual_crawl.py::test_manual_crawl_panel_start_stop_import_and_errors`, `tests/test_ui_manual_crawl_remote_serve.py::test_remote_browser_end_to_end`) | 実際に動作 |
+| 手動巡回 URL リスト取込 | `/monitor` 対応 | Setup (`manual-crawl-panel.js`) | `manual-crawl` | `POST /api/v1/manual-crawl/import` | 動作 (`tests/test_ui_ops_manual_crawl.py::test_manual_crawl_panel_start_stop_import_and_errors`) | 実際に動作 |
+| 遠隔ブラウザでの TOTP 入力・MFA セレクタ指定 | `/monitor` 対応 | Setup (`manual-crawl-panel.js`) | なし | `POST /api/v1/manual-crawl/fill-totp`, `POST /api/v1/manual-crawl/mfa-selector` | 未確認 | 新UI実装 |
+| 遠隔ブラウザの「Advisor へ添付（読取専用）」 | `/monitor` 対応 (`templates/dashboard.html`) | 未実装 | なし | `PUT /api/v1/context-chat/conversations/{conv_id}/context` | 未確認（`/monitor` iframe 経路のみ: `tests/test_workspace_advisor_ui.py::test_advisor_review_buttons_popover_and_browser_workbench_bridge`） | 旧UI実装（`/app` の `manual-crawl-panel.js` は未実装。別作業で進行中） |
 
 ---
 
@@ -82,7 +86,7 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| 3 ペインライブモニター・WebSocket イベントストリーム・再同期 | `/monitor` 対応 | Monitor (`monitor-module.js` + `event-stream.js` + iframe 投影) | なし | `WS /ws`, `GET /api/v1/monitor/events`, `GET /api/v1/monitor/metrics` | 動作 (`tests/test_ui_event_stream.py`, `tests/test_ui_monitor_connection_state.py`, `tests/test_ui_monitor_layout_browser.py`, `tests/test_monitor_longrun.py`) | 実際に動作 |
+| 3 ペインライブモニター・WebSocket イベントストリーム・再同期 | `/monitor` 対応 | Monitor (`monitor-module.js` + `event-stream.js` + iframe 投影) | なし | `WS /ws`, `GET /api/v1/monitor/events`, `GET /api/v1/monitor/metrics` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_monitor_screen_panes_and_live_channel`, `tests/test_ui_monitor_connection_state.py::test_drop_and_reconnect`, `tests/test_ui_monitor_layout_browser.py::test_narrow_monitor_can_reach_all_panes_repro`) | 実際に動作 |
 | 攻撃計画レビュー / 巡回レビュー / 手動介入 / 手動ペイロード投入 | `/monitor` 対応 (`WS /ws`) | Monitor（iframe 投影経由で動作） | `scan --interactive-plan` | `WS /ws` (`plan_confirm`, `crawl_review`, `intervention`, `manual_payload`) | 未確認（WS 経路は `tests/test_ui_event_stream.py` で単体検証） | 旧UI実装（`/app` Monitor は `dashboard.html` iframe 投影に依存） |
 
 ---
@@ -91,10 +95,10 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| Findings 一覧・詳細・証拠ビューア・フィルタ | `/monitor`（ライブ一覧のみ） | Findings (`findings-module.js`, `evidence-viewer-registry.js`) | なし | `GET /api/v1/scan/findings`, `GET /api/v1/scans/{scan_id}/findings` | 動作 (`tests/test_ui_app_screens_e2e.py`, `tests/test_monitor_findings_api.py`, `tests/test_ui_evidence_viewer.py`) | 実際に動作 |
-| Crawl グラフ / ツリー / リスト閲覧 | `/monitor`（巡回マップ） | Crawl (`crawl-module.js`) | なし | `GET /api/v1/scan/crawl-graph`, `GET /api/v1/scans/{scan_id}/crawl-graph` | 動作 (`tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| 知識ビュー / タスクビュー / Dual Graph 投影 | 非対応 | Crawl (`knowledge-task-module.js`) | なし | `GET /api/v1/scan/knowledge-view`, `GET /api/v1/scans/{scan_id}/knowledge-view`, `GET /api/v1/scan/task-view`, `GET /api/v1/scans/{scan_id}/task-view`, `GET /api/v1/scan/dual-graph`, `GET /api/v1/scans/{scan_id}/dual-graph` | 動作 (`tests/test_ui_knowledge_task_views.py`) | 実際に動作 |
-| HTTP トラフィック閲覧・ページ送り・検索・絞り込み | `/monitor`（ライブログのみ） | Traffic (`traffic-module.js`) | なし | `GET /api/v1/scan/traffic`, `GET /api/v1/scans/{scan_id}/traffic` | 動作 (`tests/test_ui_app_traffic.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
+| Findings 一覧・詳細・証拠ビューア・フィルタ | `/monitor`（ライブ一覧のみ） | Findings (`findings-module.js`, `evidence-viewer-registry.js`) | なし | `GET /api/v1/scan/findings`, `GET /api/v1/scans/{scan_id}/findings` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_findings_screen_filters_and_deep_links`, `tests/test_large_data_views.py::test_e2e_findings_beyond_500_crosslink_and_filter_sync`) | 実際に動作 |
+| Crawl グラフ / ツリー / リスト閲覧 | `/monitor`（巡回マップ） | Crawl (`crawl-module.js`) | なし | `GET /api/v1/scan/crawl-graph`, `GET /api/v1/scans/{scan_id}/crawl-graph` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_crawl_screen_graph_and_completeness`) | 実際に動作 |
+| 知識ビュー / タスクビュー / Dual Graph 投影 | 非対応 | Crawl (`knowledge-task-module.js`) | なし | `GET /api/v1/scan/knowledge-view`, `GET /api/v1/scans/{scan_id}/knowledge-view`, `GET /api/v1/scan/task-view`, `GET /api/v1/scans/{scan_id}/task-view`, `GET /api/v1/scan/dual-graph`, `GET /api/v1/scans/{scan_id}/dual-graph` | 動作 (`tests/test_ui_knowledge_task_views.py::test_app_crawl_knowledge_and_task_views_reach_evidence`) | 実際に動作 |
+| HTTP トラフィック閲覧・ページ送り・検索・絞り込み | `/monitor`（ライブログのみ） | Traffic (`traffic-module.js`) | なし | `GET /api/v1/scan/traffic`, `GET /api/v1/scans/{scan_id}/traffic` | 動作 (`tests/test_large_data_views.py::test_e2e_traffic_large_scale_reach_last_search_and_dom_cap`) | 実際に動作 |
 | 受動観測設定・マーカートレース・パージ | 非対応 | 非対応 | `scan --passive-observation` | `GET /api/v1/observation/status`, `POST /api/v1/observation/config`, `POST /api/v1/observation/marker-trace`, `POST /api/v1/observation/purge` | 未確認 | Backend対応（API 実装済み、UI 未接続） |
 
 ---
@@ -103,13 +107,15 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| ワークスペース記述子・作業ビュー切替・遷移・ジョブ停止 | 非対応 | ヘッダーバー (`workspace-module.js`) | なし | `GET /api/v1/workspace/descriptor`, `POST /api/v1/workspace/view-state`, `POST /api/v1/workspace/transition`, `POST /api/v1/workspace/stop` | 動作 (`tests/test_common_workspace_e2e.py`, `tests/test_workspace_transition_matrix_e2e.py`) | 実際に動作 |
-| 探索ジョブ開始・状態確認・停止 | 非対応 | 探索パネル (`exploration-launch-module.js`) | なし | `POST /api/v1/workspace/exploration/start`, `GET /api/v1/workspace/exploration/status`, `POST /api/v1/workspace/exploration/stop` | 動作 (`tests/test_workspace_exploration_ui_e2e.py`, `tests/test_exploration_advisor_ci_e2e.py`) | 実際に動作 |
-| 旧モード移行プレビュー・適用・ロールバック | 非対応 | ヘッダーバー (`workspace-module.js`) | なし | `POST /api/v1/workspace/migration-preview`, `POST /api/v1/workspace/migration-apply`, `POST /api/v1/workspace/migration-rollback` | 動作 (`tests/test_common_workspace_e2e.py`) | 実際に動作 |
-| ワークスペース通知・既読化・通知設定 | 非対応 | 通知パネル (`advisor-panel-module.js`) | なし | `GET /api/v1/workspace/notifications`, `POST /api/v1/workspace/notifications/read`, `POST /api/v1/workspace/notifications/preferences` | 動作 (`tests/test_workspace_advisor_ui.py`, `tests/test_workspace_notifications_and_exploration_guards.py`) | 実際に動作 |
-| Advisor カード閲覧・レビュー | 非対応 | Advisor パネル (`advisor-panel-module.js`, `crawl-module.js`) | なし | `GET /api/v1/scan/advisor-cards`, `GET /api/v1/scans/{scan_id}/advisor-cards`, `POST /api/v1/scan/advisor-cards/{card_id}/review`, `POST /api/v1/scans/{scan_id}/advisor-cards/{card_id}/review` | 動作 (`tests/test_workspace_advisor_ui.py`, `tests/test_advisor_cards.py`) | 実際に動作 |
-| コンテキストチャット（Advisor 会話・資料添付・解決・エクスポート） | 非対応 | コパイロットパネル (`context-chat-module.js`) | なし | `GET /api/v1/context-chat/status`, `GET /api/v1/context-chat/catalog`, `POST /api/v1/context-chat/resolve`, `GET /api/v1/context-chat/conversations`, `POST /api/v1/context-chat/conversations`, `GET /api/v1/context-chat/conversations/{conv_id}`, `DELETE /api/v1/context-chat/conversations/{conv_id}`, `PUT /api/v1/context-chat/conversations/{conv_id}/context`, `POST /api/v1/context-chat/conversations/{conv_id}/messages`, `GET /api/v1/context-chat/conversations/{conv_id}/export` | 動作 (`tests/test_context_chat_ui.py`, `tests/test_context_chat.py`) | 実際に動作 |
-| 検査メモリ（ノート・会話・観測・レビュー）管理・共有・エクスポート | 非対応 | Advisor パネル (`advisor-panel-module.js`) | なし | `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory`, `POST /api/v1/projects/{project_id}/assessments/{assessment_id}/memory`, `PATCH /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/{item_id}`, `DELETE /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/{item_id}`, `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/shared`, `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/feedback`, `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/export` | 動作 (`tests/test_assessment_memory.py`, `tests/test_workspace_advisor_ui.py`) | 実際に動作 |
+| ワークスペース記述子・作業ビュー切替・遷移・ジョブ停止 | 非対応 | ヘッダーバー (`workspace-module.js`) | なし | `GET /api/v1/workspace/descriptor`, `POST /api/v1/workspace/view-state`, `POST /api/v1/workspace/transition`, `POST /api/v1/workspace/stop` | 動作 (`tests/test_common_workspace_e2e.py::test_common_workspace_navigation_restore_migration_rollback_and_responsive`, `tests/test_workspace_transition_matrix_e2e.py::test_full_12_direction_browser_matrix_with_counting_server_e2e`) | 実際に動作 |
+| 探索ジョブ開始・状態確認・停止 | 非対応 | 探索パネル (`exploration-launch-module.js`) | なし | `POST /api/v1/workspace/exploration/start`, `GET /api/v1/workspace/exploration/status`, `POST /api/v1/workspace/exploration/stop` | 動作 (`tests/test_workspace_advisor_ui.py::test_exploration_preflight_manual_start_stop_and_unavailable_reasons`, `tests/test_workspace_exploration_ui_e2e.py::test_exploration_ui_http_and_browser_start_stop_concurrent_and_graph`) | 実際に動作 |
+| 旧モード移行プレビュー・適用・ロールバック | 非対応 | ヘッダーバー (`workspace-module.js`) | なし | `POST /api/v1/workspace/migration-preview`, `POST /api/v1/workspace/migration-apply`, `POST /api/v1/workspace/migration-rollback` | 動作 (`tests/test_common_workspace_e2e.py::test_common_workspace_navigation_restore_migration_rollback_and_responsive`) | 実際に動作 |
+| ワークスペース通知一覧の取得・ページ送り | 非対応 | 通知パネル (`advisor-panel-module.js`) | なし | `GET /api/v1/workspace/notifications` | 動作 (`tests/test_workspace_advisor_ui.py::test_notification_panel_reports_remaining_and_loads_more`) | 実際に動作 |
+| ワークスペース通知の既読化・通知頻度設定 | 非対応 | 通知パネル (`advisor-panel-module.js`) | なし | `POST /api/v1/workspace/notifications/read`, `POST /api/v1/workspace/notifications/preferences` | 未確認（API 単体: `tests/test_workspace_notifications_and_exploration_guards.py`） | 新UI実装 |
+| Advisor カード閲覧・レビュー | 非対応 | Advisor パネル (`advisor-panel-module.js`, `crawl-module.js`) | なし | `GET /api/v1/scan/advisor-cards`, `GET /api/v1/scans/{scan_id}/advisor-cards`, `POST /api/v1/scan/advisor-cards/{card_id}/review`, `POST /api/v1/scans/{scan_id}/advisor-cards/{card_id}/review` | 動作 (`tests/test_workspace_advisor_ui.py::test_advisor_review_buttons_popover_and_browser_workbench_bridge`) | 実際に動作 |
+| コンテキストチャット（Advisor 会話・資料添付・解決・送信・エクスポート） | 非対応 | コパイロットパネル (`context-chat-module.js`) | なし | `GET /api/v1/context-chat/status`, `GET /api/v1/context-chat/catalog`, `POST /api/v1/context-chat/resolve`, `GET /api/v1/context-chat/conversations`, `POST /api/v1/context-chat/conversations`, `GET /api/v1/context-chat/conversations/{conv_id}`, `DELETE /api/v1/context-chat/conversations/{conv_id}`, `PUT /api/v1/context-chat/conversations/{conv_id}/context`, `POST /api/v1/context-chat/conversations/{conv_id}/messages`, `GET /api/v1/context-chat/conversations/{conv_id}/export` | 動作 (`tests/test_context_chat_ui.py::test_context_chat_panel_a11y_attach_detach_and_conversations`, `tests/test_workspace_advisor_ui.py::test_advisor_attach_question_evidence_note_and_return`) | 実際に動作 |
+| 検査メモリ（ノート・証跡）の作成・一覧 | 非対応 | Advisor パネル (`advisor-panel-module.js`) | なし | `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory`, `POST /api/v1/projects/{project_id}/assessments/{assessment_id}/memory` | 動作 (`tests/test_workspace_advisor_ui.py::test_advisor_attach_question_evidence_note_and_return`) | 実際に動作 |
+| 検査メモリの更新・削除・共有・フィードバック・エクスポート | 非対応 | 非対応（API 提供） | なし | `PATCH /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/{item_id}`, `DELETE /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/{item_id}`, `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/shared`, `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/feedback`, `GET /api/v1/projects/{project_id}/assessments/{assessment_id}/memory/export` | 未確認（API 単体: `tests/test_assessment_memory.py`） | Backend対応 |
 | フェーズの操作（フェーズ単位の開始・停止・遷移・スキップ） | 非対応 | 未実装 | 非対応 | 未実装（専用 API なし） | 未確認 | 未実装（Backend に `phase_contract.py` / `phase_runtime.py` のみ存在。UI・API 配線は別作業で進行中） |
 
 ---
@@ -118,16 +124,20 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| Webhook 通知設定の保存・テスト送信 | `/` 対応 | Settings (`settings-module.js`) | `scan --notify-webhook`, `--notify-severity` | `GET /api/v1/settings`, `POST /api/v1/settings`, `POST /api/v1/settings/test` | 動作 (`tests/test_ui_app_screens_e2e.py`, `tests/test_config_accounts_notifications_serve.py`) | 実際に動作 |
-| 保持ポリシー設定の取得・保存 | 非対応 | Settings (`settings-module.js`) | YAML / ENV | `GET /api/v1/settings/retention`, `POST /api/v1/settings/retention` | 動作 (`tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| OOB メール設定の編集・削除・接続テスト | 非対応 | Settings (`settings-module.js`) | ENV (`WSCAN_OOB_*`) | `GET /api/v1/settings/oob`, `POST /api/v1/settings/oob`, `DELETE /api/v1/settings/oob`, `POST /api/v1/settings/oob/test` | 動作 (`tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| MFA メール（IMAP）設定の編集・削除・接続テスト | 非対応 | Settings (`settings-module.js`) | `scan --mfa-email-*` | `GET /api/v1/settings/mfa-email`, `POST /api/v1/settings/mfa-email`, `DELETE /api/v1/settings/mfa-email`, `POST /api/v1/settings/mfa-email/test` | 動作 (`tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
-| サーバー設定管理・削除・外部インテル接続テスト | 非対応 | Settings (`settings-module.js`) | YAML / ENV | `GET /api/v1/settings/server`, `POST /api/v1/settings/server`, `DELETE /api/v1/settings/server/{key}`, `POST /api/v1/settings/server/test/{service}` | 動作 (`tests/test_ui_app_server_settings_e2e.py`, `tests/test_server_settings_api.py`) | 実際に動作 |
-| LLM 接続 CRUD・複製・秘密削除・接続テスト・モデル取得・能力・10 役割・予算管理 | 非対応 | Settings (`llm-settings-module.js`)・Setup (`setup-module.js`) | `scan --llm*`, `agent --llm*` | `GET /api/v1/settings/llm`, `POST /api/v1/settings/llm/connections`, `PUT /api/v1/settings/llm/connections/{conn_id}`, `DELETE /api/v1/settings/llm/connections/{conn_id}`, `POST /api/v1/settings/llm/connections/{conn_id}/duplicate`, `POST /api/v1/settings/llm/connections/{conn_id}/test`, `POST /api/v1/settings/llm/connections/{conn_id}/infer`, `POST /api/v1/settings/llm/connections/{conn_id}/models`, `POST /api/v1/settings/llm/connections/{conn_id}/capabilities`, `DELETE /api/v1/settings/llm/connections/{conn_id}/secret`, `POST /api/v1/settings/llm/roles`, `POST /api/v1/settings/llm/limits`, `DELETE /api/v1/settings/llm/unreadable`, `POST /api/v1/settings/llm/test`, `POST /api/v1/settings/llm/models` | 動作 (`tests/test_ui_llm_settings_live.py`, `tests/test_ui_setup_llm_probe_e2e.py`, `tests/test_llm_serve_live_wiring.py`) | 実際に動作 |
-| テスト値プロファイル・ルール管理と検査適用 | 非対応 | Settings (`test-values-module.js`)・Setup (`setup-module.js`) | `scan --test-value-profile`, `--test-value`, `agent --test-value*` | `GET /api/v1/settings/test-values`, `PUT /api/v1/settings/test-values`, `POST /api/v1/settings/test-values/preview`, `GET /api/v1/settings/test-values/export`, `POST /api/v1/settings/test-values/import`, `POST /api/v1/settings/test-values/reset` | 動作 (`tests/test_ui_test_values_manager.py`, `tests/test_ui_test_values_serve_wire.py`) | 実際に動作 |
-| 検査値カタログ管理（編集・保存・インポート・エクスポート・履歴復元） | 非対応 | Settings (`test-values-module.js`) | なし | `GET /api/v1/settings/payload-catalog`, `PUT /api/v1/settings/payload-catalog`, `GET /api/v1/settings/payload-catalog/export`, `POST /api/v1/settings/payload-catalog/import`, `GET /api/v1/settings/payload-catalog/history`, `POST /api/v1/settings/payload-catalog/restore` | 動作 (`tests/test_ui_payload_manager.py`, `tests/test_payload_catalog_api.py`) | 実際に動作 |
+| Webhook 通知設定の取得・保存 | `/` 対応 | Settings (`settings-module.js`) | `scan --notify-webhook`, `--notify-severity` | `GET /api/v1/settings`, `POST /api/v1/settings` | 動作 (`tests/test_ui_confirm_risk_e2e.py::test_webhook_is_saved_only_after_confirmation`) | 実際に動作 |
+| Webhook テスト通知送信 | `/` 対応 | Settings (`settings-module.js`) | なし | `POST /api/v1/settings/test` | 未確認（API 単体: `tests/test_config_accounts_notifications_serve.py`） | 新UI実装 |
+| 保持ポリシー設定の取得・保存 | 非対応 | Settings (`settings-module.js`) | YAML / ENV | `GET /api/v1/settings/retention`, `POST /api/v1/settings/retention` | 動作（loopback で確認（2026-12-29）: `/app#/settings` から `POST /api/v1/settings/retention -> 200` を確認） | 実際に動作 |
+| OOB メール設定の編集・削除・接続テスト | 非対応 | Settings (`settings-module.js`) | ENV (`WSCAN_OOB_*`) | `GET /api/v1/settings/oob`, `POST /api/v1/settings/oob`, `DELETE /api/v1/settings/oob`, `POST /api/v1/settings/oob/test` | 未確認（画面側モック: `tests/test_ui_ops_history_logout.py::test_app_logout_schedules_prune_and_settings_confirmations`） | 新UI実装 |
+| MFA メール（IMAP）設定の取得・保存 | 非対応 | Settings (`settings-module.js`) | `scan --mfa-email-*` | `GET /api/v1/settings/mfa-email`, `POST /api/v1/settings/mfa-email` | 動作 (`tests/test_ui_confirm_risk_e2e.py::test_mail_settings_card_keeps_the_password_out_of_the_screen`) | 実際に動作 |
+| MFA メール（IMAP）設定の削除・接続テスト | 非対応 | Settings (`settings-module.js`) | なし | `DELETE /api/v1/settings/mfa-email`, `POST /api/v1/settings/mfa-email/test` | 未確認（画面側モック: `tests/test_ui_ops_history_logout.py::test_app_logout_schedules_prune_and_settings_confirmations`） | 新UI実装 |
+| サーバー設定の取得・保存・削除 | 非対応 | Settings (`settings-module.js`) | YAML / ENV | `GET /api/v1/settings/server`, `POST /api/v1/settings/server`, `DELETE /api/v1/settings/server/{key}` | 動作 (`tests/test_ui_app_server_settings_e2e.py::test_card_saves_confirms_and_shows_fixed_values`) | 実際に動作 |
+| サーバー設定の外部インテル接続テスト | 非対応 | Settings (`settings-module.js`) | なし | `POST /api/v1/settings/server/test/{service}` | 未確認（画面側モック: `tests/test_ui_app_server_settings_e2e.py::test_card_saves_confirms_and_shows_fixed_values`、API 単体: `tests/test_server_settings_api.py`） | 新UI実装 |
+| LLM 接続 CRUD・複製・秘密削除・接続テスト・モデル取得・能力・10 役割・予算管理 | 非対応 | Settings (`llm-settings-module.js`)・Setup (`setup-module.js`) | `scan --llm*`, `agent --llm*` | `GET /api/v1/settings/llm`, `POST /api/v1/settings/llm/connections`, `PUT /api/v1/settings/llm/connections/{conn_id}`, `DELETE /api/v1/settings/llm/connections/{conn_id}`, `POST /api/v1/settings/llm/connections/{conn_id}/duplicate`, `POST /api/v1/settings/llm/connections/{conn_id}/test`, `POST /api/v1/settings/llm/connections/{conn_id}/infer`, `POST /api/v1/settings/llm/connections/{conn_id}/models`, `POST /api/v1/settings/llm/connections/{conn_id}/capabilities`, `DELETE /api/v1/settings/llm/connections/{conn_id}/secret`, `POST /api/v1/settings/llm/roles`, `POST /api/v1/settings/llm/limits`, `DELETE /api/v1/settings/llm/unreadable` | 動作 (`tests/test_ui_llm_settings_live.py::test_duplicate_uses_inline_inputs_and_confirmation`, `tests/test_ui_llm_settings_live.py::test_unreadable_cleanup_displays_targets_and_uses_delete`, `tests/test_llm_serve_live_wiring.py::test_added_connection_drives_real_inference_only_to_selected_server`) | 実際に動作 |
+| Setup 画面の非保存 LLM 接続テスト・モデル取得 | 非対応 | Setup (`setup-module.js`) | なし | `POST /api/v1/settings/llm/test`, `POST /api/v1/settings/llm/models` | 動作 (`tests/test_ui_setup_llm_probe_e2e.py::test_setup_llm_double_click_sends_single_request`) | 実際に動作 |
+| テスト値プロファイル・ルール管理と検査適用 | 非対応 | Settings (`test-values-module.js`)・Setup (`setup-module.js`) | `scan --test-value-profile`, `--test-value`, `agent --test-value*` | `GET /api/v1/settings/test-values`, `PUT /api/v1/settings/test-values`, `POST /api/v1/settings/test-values/preview`, `GET /api/v1/settings/test-values/export`, `POST /api/v1/settings/test-values/import`, `POST /api/v1/settings/test-values/reset` | 動作 (`tests/test_ui_test_values_serve_wire.py::test_real_serve_manager_save_setup_select_and_actual_deterministic_send`) | 実際に動作 |
+| 検査値カタログ管理（編集・保存・インポート・エクスポート・履歴復元） | 非対応 | Settings (`test-values-module.js`) | なし | `GET /api/v1/settings/payload-catalog`, `PUT /api/v1/settings/payload-catalog`, `GET /api/v1/settings/payload-catalog/export`, `POST /api/v1/settings/payload-catalog/import`, `GET /api/v1/settings/payload-catalog/history`, `POST /api/v1/settings/payload-catalog/restore` | 動作 (`tests/test_ui_payload_manager.py::test_ui_payload_catalog_manager_flows_409_html_text_keyboard_and_widths`) | 実際に動作 |
 | 検査値カタログの検査への適用 | 非対応 | 未実装 | 未実装 | 未実装 | 未確認 | 未実装（`wscan/payload_catalog.py` は非実行カタログのみで `engine.py`・スキャナ未配線。別作業で進行中） |
-| Agent Skills・機能マニフェスト・ビューアレジストリ閲覧 | 非対応 | Agent Skills (`agent-skills-module.js`, `capability-reader.js`, `feature-viewer-registry.js`) | `capability-matrix` | `GET /api/agent-skills`, `GET /api/v1/agent-skills`, `GET /api/capability-manifest`, `GET /api/v1/capability-manifest`, `GET /api/ui/feature-viewer-registry`, `GET /api/v1/ui/feature-viewer-registry` | 動作 (`tests/test_ui_capability_browser.py`, `tests/test_ui_registry_consumers.py`, `tests/test_ui_app_screens_e2e.py`) | 実際に動作 |
+| Agent Skills・機能マニフェスト・ビューアレジストリ閲覧 | 非対応 | Agent Skills (`agent-skills-module.js`, `capability-reader.js`, `feature-viewer-registry.js`) | `capability-matrix` | `GET /api/agent-skills`, `GET /api/v1/agent-skills`, `GET /api/capability-manifest`, `GET /api/v1/capability-manifest`, `GET /api/ui/feature-viewer-registry`, `GET /api/v1/ui/feature-viewer-registry` | 動作 (`tests/test_ui_app_screens_e2e.py::test_app_settings_and_agent_skills_screens`, `tests/test_ui_registry_consumers.py::test_browser_screens_select_viewers_through_registry`) | 実際に動作 |
 
 ---
 
@@ -135,11 +145,11 @@
 
 | 機能 | 旧画面（/ と /monitor） | /app | CLI | API | 実際に動作するか（根拠のテスト名） | 区分 |
 |---|---|---|---|---|---|---|
-| ダッシュボードサーバー起動 | 対象外 | 対象外 | `serve` | なし | 動作 (`tests/test_normal_smoke.py`) | 意図的非対応（サーバー自体を起動するプロセス入口のため UI 操作対象外） |
+| ダッシュボードサーバー起動 | 対象外 | 対象外 | `serve` | なし | 動作 (`tests/test_normal_smoke.py::test_main_apis_respond_without_a_scan`) | 意図的非対応（サーバー自体を起動するプロセス入口のため UI 操作対象外） |
 | 複数ターゲット一括バッチスキャン | 非対応 | 非対応 | `batch` | なし | 未確認（UI 経路なし） | 意図的非対応（CI・一括自動化向けの CLI 専用サブコマンド） |
 | ペイロード未投入の高速トリアージ | 非対応 | 非対応 | `triage` | なし | 未確認（UI 経路なし） | 意図的非対応（CLI 専用の軽量事前分析コマンド） |
 | 公開ペイロード集（PaTT / SecLists）の取込 | 非対応 | 非対応 | `import-payloads` | なし | 未確認（UI 経路なし） | 意図的非対応（ローカルファイル生成ツール。UI では検査値カタログ管理を使用） |
-| 機能対応マトリクスの CLI 出力 | 非対応 | 代替あり（Agent Skills） | `capability-matrix` | `GET /api/v1/capability-manifest` | 未確認（UI は Agent Skills で `tests/test_ui_capability_browser.py`） | 意図的非対応（CLI/CI レポート出力専用。UI では Agent Skills 画面を提供） |
+| 機能対応マトリクスの CLI 出力 | 非対応 | 代替あり（Agent Skills） | `capability-matrix` | `GET /api/v1/capability-manifest` | 未確認（UI は Agent Skills で `tests/test_ui_app_screens_e2e.py::test_app_settings_and_agent_skills_screens`） | 意図的非対応（CLI/CI レポート出力専用。UI では Agent Skills 画面を提供） |
 
 ---
 

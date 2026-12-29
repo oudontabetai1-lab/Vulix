@@ -61,6 +61,10 @@ All four ports are defined as `@runtime_checkable` `typing.Protocol` interfaces 
 
 ## 7. Measured Load Profile & Large-Scale Estimates
 
+> **Scope note (Live scan/UI wiring status)**:
+> - **Not yet wired into live scan execution or dashboard traffic/history paths**: `FileRunStore` and `FileTrafficStore` (`wscan/storage_ports.py`) are **not** currently called by live scans (`wscan/engine.py`, `wscan/request_logger.py`, `main.py`). Live scans currently write directly to `output/<scan_id>/` (`evidence.json`, `http_requests.jsonl`, `checkpoint.json`). Outside `wscan/storage_ports.py`, `StorageBundle` is only lazily instantiated in `wscan/monitor.py` for optional read-only observation lookups (`wscan/knowledge_task_views.py`), while `FileKnowledgeStore` is used directly by `wscan/assessment_memory_api.py`. Therefore, the `FileRunStore` / `FileTrafficStore` write latencies below (e.g., 77.6 ms/op at 10,000 traffic entries) do **not** apply to current user scans; they represent the profile of `FileBackend` if wired into live scan paths as-is.
+> - **Active live UI/API paths**: `evidence.json` read/write and Knowledge projection (`load_scan_observation_data` + `project_knowledge_view`, Section 7.4) **are** executed on the current dashboard paths (`GET /api/v1/scans/{scan_id}/findings` and `GET /api/v1/scans/{scan_id}/knowledge-view`).
+
 ### 7.1 Measurement Environment & Re-Run Procedure
 
 - **OS**: Darwin 25.6.0 (`arm64`)
@@ -110,7 +114,7 @@ Measured via `evidence.json` JSON read + `finding_dict_confirmed` (exact path of
 
 ### 7.6 Alignment with Current Switch Thresholds & Proposed Adjustments
 
-Comparing Section 6's thresholds against the measurements reveals three concrete gaps (thresholds in `wscan/storage_ports.py` are **not** modified by this document; these are proposals for the next backend-tuning change):
+Comparing Section 6's thresholds against the measurements reveals three concrete gaps (thresholds in `wscan/storage_ports.py` are **not** modified by this document). Items 1 and 2 are **decisions to settle before wiring `FileRunStore` / `FileTrafficStore` into live scan execution paths**; Item 3 applies directly to the active Knowledge projection path:
 
 1. **Missing write-latency trigger (`O(N^2)` index rewrite cliff)**: `measure_file_backend_profile` currently checks `runs_list >= 50 ms`, which is still only 15.9 ms even at 5,000 runs. Meanwhile, per-op write latency degrades much earlier: `FileTrafficStore.append_entry` reaches **77.6 ms/op** at 10,000 entries (~13 writes/sec) and **414.9 ms/op** at 50,000 entries.
    - **Proposal**: Add a write-latency switch criterion (`single_write_p95 >= 20 ms` or `traffic_write_per_op >= 10 ms`) and lower `sqlite_wal_min_traffic_entries` from `10,000` to **`2,500`** (where per-op append crosses ~20 ms and cumulative sequential append crosses ~25 s).
