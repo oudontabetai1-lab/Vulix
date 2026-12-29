@@ -254,15 +254,19 @@ def client_kwargs(engine: Any, kwargs: dict) -> dict:
 # context の route で閉じるが、worker の中のものは閉じられないので worker ごと無効にする。
 # ponytail: worker を使う画面は検査できない。worker target ごとに CDP を張れば外せる。
 # 先読み (Speculation Rules) はブラウザ側で切れず、CDP Fetch にも出ないので、規則の script と
-# header を外して防ぐ。権限付きの検査を使えるようにする前に必ず閉じる: HTML の宣言型 shadow root
-# と、opener のある popup (window を使い回し、この script が走り直さない) の規則は残り、
-# 範囲の判定も使用数も通らず、停止後にも送られ得る。
+# header を外す。これは普通の画面で試した形では外れるというだけで、画面側が妨げれば外れない。
+# 権限付きの検査を使えるようにする前に必ず閉じる: 次の規則は残り、範囲の判定も使用数も通らず、
+# 停止後にも送られ得る。
+#   - HTML の宣言型 shadow root
+#   - opener のある popup (window を使い回し、この script が走り直さない)
+#   - 画面側が DOM の remove / getAttribute / trim / querySelectorAll / localName を上書きするか、
+#     同名の入力欄で隠す (clobbering) 画面 (この script は画面と同じ world で走る)
 _HARDEN_SCRIPT = """(() => {
   for (const name of ['Worker', 'SharedWorker', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
     try { Object.defineProperty(self, name, {value: undefined}); } catch (e) {}
   }
   try { navigator.serviceWorker.register = () => Promise.reject(new Error('disabled')); } catch (e) {}
-  // 先読み (Speculation Rules) は判定に出ないので、規則の script は解釈される前に外す。
+  // 先読み (Speculation Rules) は判定に出ないので、規則の script を外す (限界は上のコメント)。
   const drop = n => {
     if (n.localName === 'script' && String(n.getAttribute('type')).trim().toLowerCase() === 'speculationrules') n.remove();
   };
