@@ -742,10 +742,13 @@ def test_e2e_findings_secret_urls_chat_attach_browser_traffic_count_and_crawl_no
         card.wait_for(state="visible")
         card.click()
 
-        # 2. 「ブラウザで開く」が元の URL であること
+        # 2. 「ブラウザで開く」は userinfo のみ除去し、それ以外の整った URL は元の URL であること
         open_btn = page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']")
         open_btn.wait_for(state="visible")
-        assert open_btn.get_attribute("href") == raw_url
+        expected_open_href = (
+            "http://127.0.0.1:8000/secret-case?q=PAY_404" if case_id == "userinfo" else raw_url
+        )
+        assert open_btn.get_attribute("href") == expected_open_href
 
         # 3. Crawl への深リンクが正しい node を指すこと（decoy ノードではなく一致ノード）
         crawl_cross = page.locator("#findingsDetailContent [data-cross-link='crawl'] a.findings-cross-link")
@@ -1903,3 +1906,109 @@ def test_e2e_report_sitemap_draws_colliding_and_cyclic_graphs(tmp_path: Path):
                 ctx.close()
         finally:
             br.close()
+
+
+def test_finding_display_url_and_external_open_href_rules():
+    """F9: Finding の表示 URL は redactLinkUrl に揃え、外部リンクは整った URL を維持・userinfo 除去・壊れた URL 無効にする。"""
+    import subprocess
+
+    script = r"""
+const F = require('./templates/ui/findings-module.js');
+const C = require('./templates/ui/crawl-module.js');
+const wellFormedNoUserinfo = [
+  'http://example.com/api/items?id=1',
+  'http://127.0.0.1:8000/secret-link?session=SES_VAL&keep=StayCase',
+  'http://127.0.0.1:8000/a;jsessionid=JS_VAL/sub?q=1',
+  'http://example.test/p?email=a@b.test&key=KEY_VAL#frag',
+  'http://[::1]:8000/日本語?q=1',
+];
+const withUserinfo = [
+  ['http://alice:MARKER_U1@example.test:8080/p?session=SES&q=1#top', 'http://example.test:8080/p?session=SES&q=1#top'],
+  ['http://user@example.test/p', 'http://example.test/p'],
+  ['http://user:first@second:MARKER_U2@example.test/p', 'http://example.test/p'],
+  ['http://:@example.test/p', 'http://example.test/p'],
+];
+const broken = [
+  'http:////u:MARKER_B1&x=1@x.test',
+  'http://h.test //u:MARKER_B2&x=1@x.test',
+  'http://h.test\u3000ftp://u:MARKER_B3@x.test',
+  'http://u MARKER_B4@h.test/p',
+  'http://u:MARKER_B5#x@h.test/',
+  'http://h.test/?n=http:///u:MARKER_B6@x',
+  'http://h.test/a?n=ftp://u:MARKER_B7@x.test',
+  'ftp:///u:MARKER_B8 x@h.test',
+  'javascript:alert(1)',
+];
+const openOf = (u) => F.resolveFindingActions({ url: u }, { scanId: 's1' }).find((a) => a.id === 'open_browser');
+console.log(JSON.stringify({
+  wf: wellFormedNoUserinfo.map((u) => ({ u, disp: F.redactDisplayUrl(u), link: C.redactLinkUrl(u), ob: openOf(u) })),
+  ui: withUserinfo.map(([u, exp]) => ({ u, exp, disp: F.redactDisplayUrl(u), link: C.redactLinkUrl(u), ob: openOf(u) })),
+  br: broken.map((u) => ({ u, disp: F.redactDisplayUrl(u), link: C.redactLinkUrl(u), ob: openOf(u) })),
+}));
+"""
+    out = json.loads(subprocess.run(["node", "-e", script], cwd=str(ROOT), capture_output=True, text=True, check=True).stdout)
+    for row in out["wf"]:
+        assert row["disp"] == row["link"]
+        assert row["ob"]["enabled"] is True and row["ob"]["url"] == row["u"]
+    for row in out["ui"]:
+        assert row["disp"] == row["link"]
+        assert "MARKER_" not in row["disp"]
+        assert row["ob"]["enabled"] is True and row["ob"]["url"] == row["exp"]
+        assert "MARKER_" not in row["ob"]["url"] and "<redacted>" not in row["ob"]["url"]
+    for row in out["br"]:
+        assert row["disp"] == row["link"]
+        assert "MARKER_" not in row["disp"]
+        assert row["ob"]["enabled"] is False and row["ob"]["url"] is None
+
+
+def test_e2e_findings_card_detail_and_external_open_link_f9(ui_harness: UIHarness):
+    """F9: Findings 画面のカード・詳細表示と「↗ ブラウザで開く」href を Chromium で検証する。"""
+    require_browser()
+    scan_id = "scan_f9_e2e"
+    url_ok = "http://127.0.0.1:8000/items?session=KEEP_HREF_OK&q=1"
+    url_ui = "http://alice:MARKER_UI_F9@127.0.0.1:8000/priv?session=KEEP_HREF_UI&q=2"
+    url_br = "http:////u:MARKER_BR_F9&x=1@x.test/p"
+    rows = [
+        {"id": "f_ok", "url": url_ok, "field_name": "q", "check_type": "xss", "severity": "high", "verification_state": "reproduced"},
+        {"id": "f_ui", "url": url_ui, "field_name": "q", "check_type": "sqli", "severity": "medium", "verification_state": "reproduced"},
+        {"id": "f_br", "url": url_br, "field_name": "q", "check_type": "xss", "severity": "low", "verification_state": "reproduced"},
+    ]
+    _seed_scan(ui_harness.output_dir, scan_id, findings=rows, visited_urls=[url_ok, url_ui, url_br])
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}", wait_until="domcontentloaded")
+        cards = page.locator("#findingsListContent .findings-list-card")
+        cards.nth(2).wait_for(state="visible")
+
+        # カード一覧に userinfo や壊れた URL の目印が出ない
+        list_text = page.locator("#findingsListContent").inner_text()
+        assert "MARKER_UI_F9" not in list_text and "MARKER_BR_F9" not in list_text
+        assert "KEEP_HREF_OK" not in list_text and "KEEP_HREF_UI" not in list_text
+        assert "[redacted-url]" in list_text
+
+        # 1. 整った URL（userinfo なし）: 表示は伏せ字、外部リンク href は元 URL と完全一致
+        cards.nth(0).click()
+        page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']").wait_for(state="visible")
+        assert page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']").get_attribute("href") == url_ok
+        assert "session=<redacted>" in page.locator("#findingsDetailContent").inner_text()
+
+        # 2. userinfo 付き URL: 表示は <redacted>@、外部リンク href は userinfo のみ除去
+        cards.nth(1).click()
+        page.wait_for_function(
+            "() => (document.querySelector('#findingsDetailContent a.findings-action-btn[target=\"_blank\"]')?.getAttribute('href') || '').includes('/priv')"
+        )
+        href_ui = page.locator("#findingsDetailContent a.findings-action-btn[target='_blank']").get_attribute("href")
+        assert href_ui == "http://127.0.0.1:8000/priv?session=KEEP_HREF_UI&q=2"
+        assert "MARKER_UI_F9" not in page.evaluate("() => document.getElementById('findingsSurface').outerHTML")
+
+        # 3. 壊れた 4 本スラッシュ URL: 表示は [redacted-url]、外部リンクは無効、目印は DOM に出ない
+        cards.nth(2).click()
+        page.wait_for_function(
+            "() => document.querySelectorAll('#findingsDetailContent a.findings-action-btn[target=\"_blank\"]').length === 0"
+        )
+        assert "[redacted-url]" in page.locator("#findingsDetailContent").inner_text()
+        assert "MARKER_BR_F9" not in page.evaluate("() => document.getElementById('findingsSurface').outerHTML")
+
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
