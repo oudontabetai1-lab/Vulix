@@ -1381,8 +1381,905 @@
     };
   }
 
+  // ─── Payload Catalog Manager (separate section in Settings) ──
+  const PC_BASE = '/api/v1/settings/payload-catalog';
+  const PC_STD_CHECKS = ['sqli', 'xss', 'os', 'path_traversal'];
+  const PC_ALL_CHECKS = ['sqli', 'xss', 'os', 'path_traversal', 'ssti', 'header_injection', 'open_redirect', 'ssrf'];
+  const PC_CARRIERS = [['', '（指定なし）'], ...['query', 'form', 'json', 'xml', 'header', 'cookie', 'path', 'graphql_arg', 'websocket'].map((v) => [v, v])];
+  const PC_VALUE_KINDS = [['', '（指定なし）'], ...['string', 'integer', 'number', 'boolean', 'null', 'object', 'array'].map((v) => [v, v])];
+  const PC_TRANSPORTS = [['', '（指定なし）'], ...['browser_form', 'httpx', 'playwright', 'websocket', 'direct_http'].map((v) => [v, v])];
+  const PC_COMPAT = { unknown: '互換性不明', unavailable: '利用不可', unsupported: '未対応', inapplicable: '適用外', applicable: '適用可' };
+  const PC_SRC_REASON = {
+    standard_candidate_source: '共通標準候補列に対応（参照の複製可）',
+    nonstandard_source: '共通標準候補列を通らない YAML キーのため集合に入れられません',
+    scanner_specific_source: 'スキャナ固有の固定集合のため集合に入れられません（参照のみ）',
+    dynamic_or_inline_count_unknown: '動的生成・インライン値を含み件数不明のため集合に入れられません',
+    source_count_unknown: '配列形式でないため件数不明（集合に入れられません）',
+    source_unavailable: 'ファイルが存在しないため利用できません',
+  };
+
+  // ルート遷移で Settings を離れても未保存の下書き・編集中入力をモジュール内メモリで復元する（保存先へは書かない）。
+  let savedPayloadSession = null;
+
+  function createPayloadManager(options) {
+    const doc = options.document || global.document;
+    const win = doc.defaultView || global;
+    const api = options.api.createScope();
+    const container = options.container;
+    let gone = false, generation = 0, loadSerial = 0, activeLoads = 0, busy = false, dirty = false;
+    let corruptState = null, serverRevision = 0, draft = null, sources = [], availSecrets = [];
+    let compatMap = {}, pageData = { items: [], total: 0, offset: 0, limit: 100, has_more: false };
+    let historyItems = [], editingTargetId = null, editorDraft = null, pendingPreview = null;
+    let importDraft = { format: 'json', mode: 'replace', check: 'xss', category: 'draft', rawText: '' };
+    let filters = { q: '', check: '', category: '', tag: '', purpose: '', source: '', compatibility: '', condition: '', offset: 0, limit: 100 };
+    const alive = (g) => !gone && g === generation;
+    const hasUnsavedWork = () => Boolean((dirty && draft) || editingTargetId !== null);
+
+    const mkBtn = (text, id, onClick, attrs = {}) => {
+      const b = el(doc, 'button', text, 'history-btn');
+      b.type = 'button';
+      if (id) b.id = id;
+      Object.entries(attrs).forEach(([k, v]) => { b.dataset[k] = v; });
+      if (onClick) b.addEventListener('click', () => onClick(b));
+      return b;
+    };
+    const mkField = (parent, labelText, id, node) => {
+      const wrap = el(doc, 'label', null, 'ui-form-group llm-setting-field');
+      wrap.appendChild(el(doc, 'span', labelText, 'ui-form-label'));
+      node.id = id;
+      wrap.appendChild(node);
+      parent.appendChild(wrap);
+      return node;
+    };
+    const mkSelect = (parent, labelText, id, choices, val) => {
+      const sel = el(doc, 'select', null, 'ui-input');
+      choices.forEach(([v, lbl]) => { const o = el(doc, 'option', lbl); o.value = v; sel.appendChild(o); });
+      sel.value = val ?? '';
+      return mkField(parent, labelText, id, sel);
+    };
+    const mkInput = (parent, labelText, id, val, opts = {}) => {
+      const inp = el(doc, 'input', null, 'ui-input');
+      inp.type = opts.type || 'text';
+      inp.value = val == null ? '' : String(val);
+      if (opts.placeholder) inp.placeholder = opts.placeholder;
+      if (opts.maxLength) inp.maxLength = opts.maxLength;
+      return mkField(parent, labelText, id, inp);
+    };
+
+    const root = el(doc, 'section', null, 'ui-card llm-settings-card');
+    root.id = 'payloadCatalogCard';
+    root.appendChild(el(doc, 'h3', '検査値カタログの管理', 'ui-card-title'));
+    const notice = el(doc, 'p',
+      'この画面で保存した検査値・集合は、現時点では検査（スキャン）にはまだ使われません。管理・検索・履歴・取り込み・書き出しのみ行えます。'
+      + '既定集合は共通の標準候補列（sqli / xss / os / path_traversal）を指し、append は後ろに追加、replace は標準候補列だけを置き換えます（補助 wave は残ります）。',
+      'ui-note');
+    notice.id = 'pcNotAppliedNotice';
+    const status = el(doc, 'p', '読み込み中…', 'ui-status');
+    status.id = 'pcStatus';
+    status.setAttribute('aria-live', 'polite');
+    const revBadge = el(doc, 'span', 'revision: -', 'ui-note');
+    revBadge.id = 'pcRevisionBadge';
+    const dirtyBadge = el(doc, 'span', '', 'ui-note');
+    dirtyBadge.id = 'pcDirtyBadge';
+    const saveBtn = mkBtn('変更を保存', 'pcSaveBtn', () => save());
+    const reloadBtn = mkBtn('再読み込み', 'pcReloadBtn', async () => {
+      if (busy) return;
+      const g = generation;
+      if (!(await confirmDiscardDraft('未保存の下書きを破棄して再読み込みしますか？', '再読み込みすると未保存の変更が失われます。', reloadBtn))) {
+        if (alive(g)) setStatus('再読み込みを取り消しました。下書きを保持しています。', false);
+        return;
+      }
+      if (!alive(g) || busy) return;
+      load({ forceDiscard: true });
+    });
+    const metaRow = el(doc, 'div', null, 'ui-actions');
+    metaRow.append(revBadge, dirtyBadge, saveBtn, reloadBtn);
+    const corruptBar = el(doc, 'div', null, 'ui-card');
+    corruptBar.id = 'pcCorruptBar'; corruptBar.hidden = true; corruptBar.style.display = 'none'; corruptBar.setAttribute('role', 'alert');
+    const conflictBar = el(doc, 'div', null, 'ui-card');
+    conflictBar.id = 'pcConflictBar'; conflictBar.hidden = true; conflictBar.style.display = 'none'; conflictBar.setAttribute('role', 'alert');
+    const interactiveArea = el(doc, 'div');
+    interactiveArea.id = 'pcInteractiveArea';
+    interactiveArea.append(metaRow, corruptBar, conflictBar);
+    root.append(notice, status, interactiveArea);
+
+    const tabs = el(doc, 'div', null, 'llm-settings-tabs');
+    tabs.id = 'pcTabs'; tabs.setAttribute('role', 'tablist'); tabs.setAttribute('aria-label', '検査値カタログ管理');
+    const tabDefs = [['entries', '項目一覧'], ['sources', '組み込み出どころ'], ['sets', '集合と順番'], ['history', '履歴と復元'], ['transfer', '取り込み・書き出し']];
+    const panels = {}, tabButtons = [];
+    function activateTab(idx, focus) {
+      tabButtons.forEach((btn, i) => {
+        btn.setAttribute('aria-selected', String(i === idx));
+        btn.tabIndex = i === idx ? 0 : -1;
+        panels[btn.dataset.panel].hidden = i !== idx;
+      });
+      if (focus) tabButtons[idx].focus();
+      if (tabDefs[idx][0] === 'history' && !corruptState) loadHistory();
+    }
+    tabDefs.forEach(([id, label], idx) => {
+      const btn = mkBtn(label, `pc-tab-${id}`, () => activateTab(idx, false), { panel: id });
+      btn.setAttribute('role', 'tab'); btn.setAttribute('aria-controls', `pc-panel-${id}`);
+      btn.addEventListener('keydown', (ev) => {
+        const next = { ArrowRight: (idx + 1) % 5, ArrowLeft: (idx + 4) % 5, Home: 0, End: 4 }[ev.key];
+        if (next !== undefined) { ev.preventDefault(); activateTab(next, true); }
+      });
+      const panel = el(doc, 'div', null, 'llm-settings-panel');
+      panel.id = `pc-panel-${id}`; panel.dataset.panel = id;
+      panel.setAttribute('role', 'tabpanel'); panel.setAttribute('aria-labelledby', btn.id);
+      tabButtons.push(btn); tabs.appendChild(btn); panels[id] = panel;
+    });
+    interactiveArea.appendChild(tabs);
+    tabDefs.forEach(([id]) => interactiveArea.appendChild(panels[id]));
+    activateTab(0, false);
+
+    function setStatus(text, isError) {
+      if (gone) return;
+      status.textContent = text;
+      status.className = isError ? 'ui-status error' : 'ui-status';
+      status.setAttribute('role', isError ? 'alert' : 'status');
+    }
+    function updateBadges() {
+      revBadge.textContent = corruptState ? 'revision: 破損状態' : `revision: ${serverRevision}`;
+      dirtyBadge.textContent = corruptState ? '復旧待ち' : (dirty ? '未保存の変更があります' : '保存済み');
+      saveBtn.disabled = Boolean(busy || corruptState || !draft);
+    }
+    function canFocusNode(node) {
+      return Boolean(node && node.isConnected && !node.disabled && typeof node.focus === 'function'
+        && !node.closest('[hidden]') && !node.closest('[inert]'));
+    }
+    function restoreFocusAfterWrite(prevFocus, prevId, fallbackFn) {
+      const active = doc.activeElement;
+      if (active && active !== doc.body && active !== doc.documentElement && !interactiveArea.contains(active)) return;
+      const activeTab = tabButtons.find((b) => b.getAttribute('aria-selected') === 'true');
+      const candidates = [prevFocus, prevId ? doc.getElementById(prevId) : null, fallbackFn ? fallbackFn() : null, activeTab, saveBtn, reloadBtn];
+      for (const cand of candidates) {
+        if (canFocusNode(cand)) { cand.focus(); return; }
+      }
+    }
+    async function withWriteLock(triggerEl, workFn, fallbackFocusFn) {
+      if (busy) return;
+      const g = generation;
+      const prevFocus = (doc.activeElement && interactiveArea.contains(doc.activeElement)) ? doc.activeElement : (triggerEl || null);
+      const prevId = prevFocus && prevFocus.id ? prevFocus.id : null;
+      busy = true;
+      loadSerial += 1;
+      interactiveArea.inert = true;
+      interactiveArea.setAttribute('inert', '');
+      interactiveArea.setAttribute('aria-busy', 'true');
+      updateBadges();
+      try {
+        await workFn(g);
+      } finally {
+        busy = false;
+        interactiveArea.inert = false;
+        interactiveArea.removeAttribute('inert');
+        interactiveArea.removeAttribute('aria-busy');
+        if (alive(g)) {
+          updateBadges();
+          restoreFocusAfterWrite(prevFocus, prevId, fallbackFocusFn);
+        }
+      }
+    }
+    const markDirty = () => {
+      dirty = true;
+      loadSerial += 1;
+      updateBadges();
+      if (status.textContent === '読み込み中…') setStatus('未保存の変更があります。', false);
+    };
+    async function confirmDiscardDraft(title, body, triggerEl) {
+      if (!dirty || !draft) return true;
+      if (global.VulixConfirmDialog && typeof global.VulixConfirmDialog.confirm === 'function') {
+        return Boolean(await global.VulixConfirmDialog.confirm({
+          title, body, confirmLabel: '破棄して続ける', cancelLabel: 'やめる',
+          danger: true, triggerEl,
+        }));
+      }
+      if (typeof global.confirm === 'function') return Boolean(global.confirm(`${title}\n${body}`));
+      return false;
+    }
+    function apiError(res, fallback) {
+      const code = res?.data?.code;
+      if (code === 'preview_stale' || code === 'preview_mismatch') {
+        return '下見の後に内容・出どころ・版が変わりました。再度「下見を実行」してから確定してください。';
+      }
+      if (code === 'revision_conflict') {
+        return '別の操作で更新されました（409 競合）。入力中の下書きは保持しています。';
+      }
+      if (res?.kind === 'unauthorized' || res?.status === 401) return '操作用の認証が切れました（401）。再認証してください。';
+      if (res?.kind === 'network_error') return 'サーバーに接続できません。serve の状態を確認してください。';
+      return String(res?.data?.error || res?.errorMessage || fallback);
+    }
+    function entryValueSummary(e) {
+      if ('literal' in e) return `文字列 (literal): ${e.literal}`;
+      if ('secret_ref' in e) return `秘密参照 (secret_ref): ${e.secret_ref}（実値非公開）`;
+      if ('source_ref' in e) return `組み込み参照 (${e.source_ref.source}): ${e.source_ref.path}#${e.source_ref.key}[${e.source_ref.ordinal}]`;
+      return '—';
+    }
+
+    function renderCorruptBar() {
+      corruptBar.replaceChildren();
+      if (!corruptState) { corruptBar.hidden = true; corruptBar.style.display = 'none'; return; }
+      const msg = corruptState.backup_name
+        ? `保存設定が破損しています（退避ファイル: ${corruptState.backup_name}）。自動初期化はしません。取り込みタブから復旧してください。`
+        : '検査値カタログの保存節が破損しています。自動初期化はしません。他の設定を保ったまま取り込みタブから復旧してください。';
+      corruptBar.append(el(doc, 'p', msg), mkBtn('取り込みタブで復旧する', 'pcCorruptRecoverBtn', () => activateTab(4, true)));
+      corruptBar.hidden = false; corruptBar.style.display = '';
+    }
+
+    function showConflictBar() {
+      conflictBar.replaceChildren();
+      if (!draft) { conflictBar.hidden = true; conflictBar.style.display = 'none'; return; }
+      conflictBar.appendChild(el(doc, 'p', '別の操作で更新されました（409 競合）。入力中の下書きは消さずに保持しています。最新を読み込んで選んでください。'));
+      const holder = el(doc, 'div'); holder.id = 'pcConflictDiff';
+      const checkBtn = mkBtn('最新を読み込んで差分を確認', 'pcConflictCheckBtn', async () => {
+        const g = generation;
+        const res = await api.get(PC_BASE);
+        if (!alive(g)) return;
+        if (!res.ok || !res.data?.current) {
+          holder.replaceChildren(el(doc, 'p', apiError(res, '最新を取得できませんでした。'), 'ui-status error'));
+          return;
+        }
+        const latest = res.data;
+        const draftSummary = draft
+          ? `下書き: 項目 ${draft.entries.length} 件 / 集合 ${draft.sets.length} 件`
+          : '下書きなし';
+        const sum = el(doc, 'p',
+          `サーバー最新 revision ${latest.revision}: 項目 ${latest.current.entries.length} 件 / 集合 ${latest.current.sets.length} 件`
+          + ` ｜ ${draftSummary}`);
+        const act = el(doc, 'div', null, 'ui-actions');
+        act.append(
+          mkBtn(`最新 revision (${latest.revision}) へ合わせて下書きを保持`, 'pcConflictAdoptBtn', () => {
+            serverRevision = latest.revision; sources = latest.sources || sources;
+            availSecrets = latest.available_secret_refs || availSecrets;
+            conflictBar.hidden = true; conflictBar.style.display = 'none'; updateBadges();
+            setStatus(`最新 revision (${latest.revision}) に合わせました。「変更を保存」で確定してください。`, false);
+          }),
+          mkBtn('下書きを破棄して最新を読み込む', 'pcConflictDiscardBtn', () => {
+            applyServerData(latest); setStatus('最新の設定を読み込みました。', false);
+          }),
+        );
+        holder.replaceChildren(sum, act);
+      });
+      const row = el(doc, 'div', null, 'ui-actions'); row.appendChild(checkBtn);
+      conflictBar.append(row, holder);
+      conflictBar.hidden = false; conflictBar.style.display = '';
+    }
+
+    function filterLocal() {
+      const q = (filters.q || '').trim().toLocaleLowerCase();
+      return (draft.entries || []).filter((e) => {
+        const c = compatMap[`${e.id}@${e.version}`] || { status: 'unknown', reason_code: 'input_context_missing' };
+        const src = 'literal' in e ? 'literal' : 'secret_ref' in e ? 'secret_ref' : (e.source_ref?.source || '');
+        if (filters.check && e.check !== filters.check) return false;
+        if (filters.category && e.category.toLocaleLowerCase() !== filters.category.trim().toLocaleLowerCase()) return false;
+        if (filters.tag && !(e.tags || []).some((t) => t.toLocaleLowerCase() === filters.tag.trim().toLocaleLowerCase())) return false;
+        if (filters.purpose && !e.purpose.toLocaleLowerCase().includes(filters.purpose.trim().toLocaleLowerCase())) return false;
+        if (filters.source && src !== filters.source) return false;
+        if (filters.compatibility && c.status !== filters.compatibility) return false;
+        if (filters.condition && !Object.entries(e.conditions || {}).some(([k, v]) => `${k}=${v}`.toLocaleLowerCase().includes(filters.condition.trim().toLocaleLowerCase()))) return false;
+        if (q) {
+          const hay = [e.id, e.name, e.check, e.category, e.purpose, ...(e.tags || []), e.literal || '', e.secret_ref || '',
+            e.source_ref?.source || '', e.source_ref?.path || '', e.source_ref?.key || ''];
+          if (!hay.some((s) => String(s).toLocaleLowerCase().includes(q))) return false;
+        }
+        return true;
+      }).map((e) => ({ entry: e, compatibility: compatMap[`${e.id}@${e.version}`] || { status: 'unknown', reason_code: 'input_context_missing' } }));
+    }
+
+    function renderEntries() {
+      const panel = panels.entries; panel.replaceChildren();
+      if (!draft) { panel.appendChild(el(doc, 'p', corruptState ? '破損中のため表示できません。取り込みタブから復旧してください。' : '読み込み中…', 'ui-note')); return; }
+
+      const fbar = el(doc, 'div', null, 'llm-connection-editor');
+      fbar.appendChild(el(doc, 'h4', '検索と絞り込み'));
+      const qIn = mkInput(fbar, 'キーワード（ID・名前・値・用途）', 'pcFilterQuery', filters.q, { type: 'search', maxLength: 256 });
+      const chkSel = mkSelect(fbar, '検査 (check)', 'pcFilterCheck', [['', '（すべて）'], ...PC_ALL_CHECKS.map((c) => [c, c])], filters.check);
+      const catIn = mkInput(fbar, 'カテゴリ (category)', 'pcFilterCategory', filters.category, { maxLength: 128 });
+      const tagIn = mkInput(fbar, 'タグ (tag)', 'pcFilterTag', filters.tag, { maxLength: 64 });
+      const purpIn = mkInput(fbar, '用途 (purpose)', 'pcFilterPurpose', filters.purpose, { maxLength: 256 });
+      const srcSel = mkSelect(fbar, '出どころ (source)', 'pcFilterSource', [
+        ['', '（すべて）'], ['literal', '利用者文字列'], ['secret_ref', '秘密参照'],
+        ['default', '既定 YAML'], ['community', 'コミュニティ YAML'], ['scanner', 'スキャナ固定'],
+      ], filters.source);
+      const compSel = mkSelect(fbar, '互換性状態', 'pcFilterCompat', [['', '（すべて）'], ...Object.entries(PC_COMPAT)], filters.compatibility);
+      const condIn = mkInput(fbar, '適用条件 (carrier/value_kind/transport 等)', 'pcFilterCondition', filters.condition, { maxLength: 256 });
+      const fActs = el(doc, 'div', null, 'ui-actions');
+      fActs.append(
+        mkBtn('検索', 'pcSearchBtn', () => {
+          filters = { q: qIn.value, check: chkSel.value, category: catIn.value, tag: tagIn.value,
+            purpose: purpIn.value, source: srcSel.value, compatibility: compSel.value, condition: condIn.value, offset: 0, limit: filters.limit };
+          if (dirty) renderEntries(); else load();
+        }),
+        mkBtn('項目を追加', 'pcAddEntryBtn', () => { editingTargetId = ''; editorDraft = initEditorDraft(null); renderEntries(); }),
+      );
+      fbar.appendChild(fActs); panel.appendChild(fbar);
+
+      if (editingTargetId !== null) {
+        const vers = editingTargetId ? draft.entries.filter((e) => e.id === editingTargetId) : [];
+        panel.appendChild(buildEntryEditor(vers.length ? vers.reduce((a, b) => (a.version >= b.version ? a : b)) : null));
+      }
+
+      const items = dirty ? filterLocal() : (pageData.items || []);
+      const total = dirty ? items.length : (pageData.total || 0);
+      const pager = el(doc, 'div', null, 'ui-actions');
+      const info = el(doc, 'span', `表示: ${items.length} / 全 ${total} 件（下書き総数 ${draft.entries.length} 件）`, 'ui-note');
+      info.id = 'pcPageInfo';
+      const prevBtn = mkBtn('前へ', 'pcPrevPageBtn', () => { filters.offset = Math.max(0, filters.offset - filters.limit); load(); });
+      prevBtn.disabled = dirty || filters.offset <= 0;
+      const nextBtn = mkBtn('次へ', 'pcNextPageBtn', () => { filters.offset += filters.limit; load(); });
+      nextBtn.disabled = dirty || !pageData.has_more;
+      pager.append(info, prevBtn, nextBtn); panel.appendChild(pager);
+
+      const list = el(doc, 'div'); list.id = 'pcEntriesList';
+      if (!items.length) list.appendChild(el(doc, 'p', '条件に合う項目はありません。', 'ui-note'));
+      items.forEach(({ entry, compatibility }) => {
+        const row = el(doc, 'article', null, 'llm-connection-row');
+        row.dataset.entryId = entry.id; row.dataset.entryVersion = String(entry.version);
+        const cSt = compatibility?.status || 'unknown';
+        row.appendChild(el(doc, 'h4', `${entry.id}@v${entry.version} · ${entry.name || '（無題）'} [${entry.enabled ? '有効' : '無効'}]`));
+        row.appendChild(el(doc, 'p', entryValueSummary(entry), 'ui-code-wrap'));
+        const condTxt = Object.entries(entry.conditions || {}).map(([k, v]) => `${k}=${v}`).join(', ') || 'なし';
+        row.appendChild(el(doc, 'p',
+          `check: ${entry.check} ｜ category: ${entry.category} ｜ tags: ${(entry.tags || []).join(', ') || '—'}`
+          + ` ｜ 用途: ${entry.purpose || '—'} ｜ 条件: ${condTxt}`
+          + ` ｜ ${PC_COMPAT[cSt] || cSt} (${compatibility?.reason_code || 'input_context_missing'})`, 'ui-note'));
+        const acts = el(doc, 'div', null, 'ui-actions');
+        acts.appendChild(mkBtn('新版を作成して編集', '', () => {
+          const latest = draft.entries.filter((e) => e.id === entry.id).reduce((a, b) => (a.version >= b.version ? a : b));
+          editingTargetId = entry.id; editorDraft = initEditorDraft(latest); renderEntries();
+        }, { entryAction: 'edit' }));
+        if (entry.enabled) {
+          acts.appendChild(mkBtn('無効化（新版）', '', () => {
+            const latest = draft.entries.filter((e) => e.id === entry.id).reduce((a, b) => (a.version >= b.version ? a : b));
+            draft.entries.push(Object.assign(deepClone(latest), { version: latest.version + 1, enabled: false }));
+            markDirty(); renderAll();
+          }, { entryAction: 'disable' }));
+        }
+        row.appendChild(acts); list.appendChild(row);
+      });
+      panel.appendChild(list);
+    }
+
+    function initEditorDraft(existing) {
+      const supp = sources.filter((s) => s.supported && s.count > 0);
+      const srcIdx = existing?.source_ref
+        ? Math.max(0, supp.findIndex((s) => s.source_ref.source === existing.source_ref.source && s.source_ref.key === existing.source_ref.key))
+        : 0;
+      const cond = existing?.conditions || {};
+      return {
+        id: existing?.id || '',
+        name: existing?.name || '',
+        check: existing?.check || 'xss',
+        category: existing?.category || 'custom',
+        tagsText: (existing?.tags || []).join(', '),
+        purpose: existing?.purpose || '',
+        enabled: existing ? Boolean(existing.enabled) : true,
+        valueKind: existing?.secret_ref ? 'secret_ref' : existing?.source_ref ? 'source_ref' : 'literal',
+        literal: existing?.literal || '',
+        secretRef: existing?.secret_ref || '',
+        sourceIdx: String(srcIdx),
+        sourceOrd: String(existing?.source_ref?.ordinal ?? 0),
+        carrier: cond.carrier || '',
+        value_kind: cond.value_kind || '',
+        transport: cond.transport || '',
+        operation_id: cond.operation_id || '',
+        pointer: cond.pointer || '',
+        contract_ref: existing?.contract_ref ? deepClone(existing.contract_ref) : null,
+      };
+    }
+
+    function buildEntryEditor(existing) {
+      if (!editorDraft) editorDraft = initEditorDraft(existing);
+      const ed = editorDraft;
+      const form = el(doc, 'div', null, 'llm-connection-editor'); form.id = 'pcEntryEditor';
+      form.appendChild(el(doc, 'h4', existing ? `新版 (v${existing.version + 1}) を作成: ${existing.id}` : '新しい検査値項目'));
+      const idIn = mkInput(form, '項目 ID（英数字・記号 _ . : -）', 'pcEntryId', existing ? existing.id : ed.id, { maxLength: 128, placeholder: 'custom-probe-1' });
+      if (existing) idIn.disabled = true;
+      const nameIn = mkInput(form, '表示名', 'pcEntryName', ed.name, { maxLength: 256 });
+      const chkSel = mkSelect(form, '対象検査 (check)', 'pcEntryCheck', PC_ALL_CHECKS.map((c) => [c, c]), ed.check);
+      const catIn = mkInput(form, 'カテゴリ (category)', 'pcEntryCategory', ed.category, { maxLength: 128 });
+      const tagsIn = mkInput(form, 'タグ（カンマ区切り・最大 20 個）', 'pcEntryTags', ed.tagsText, { maxLength: 512 });
+      const purpIn = mkInput(form, '用途の説明', 'pcEntryPurpose', ed.purpose, { maxLength: 256 });
+      const enLabel = el(doc, 'label', null, 'ui-checkbox-label llm-setting-check');
+      const enCb = el(doc, 'input'); enCb.type = 'checkbox'; enCb.id = 'pcEntryEnabled'; enCb.checked = Boolean(ed.enabled);
+      enLabel.append(enCb, doc.createTextNode(' 有効 (enabled)')); form.appendChild(enLabel);
+
+      idIn.addEventListener('input', () => { ed.id = idIn.value; });
+      nameIn.addEventListener('input', () => { ed.name = nameIn.value; });
+      chkSel.addEventListener('change', () => { ed.check = chkSel.value; });
+      catIn.addEventListener('input', () => { ed.category = catIn.value; });
+      tagsIn.addEventListener('input', () => { ed.tagsText = tagsIn.value; });
+      purpIn.addEventListener('input', () => { ed.purpose = purpIn.value; });
+      enCb.addEventListener('change', () => { ed.enabled = enCb.checked; });
+
+      const valKindSel = mkSelect(form, '値の種類', 'pcEntryValueKind', [
+        ['literal', '利用者文字列 (literal)'], ['secret_ref', '既存の秘密参照 (secret_ref)'], ['source_ref', '組み込み出どころ参照 (source_ref)'],
+      ], ed.valueKind);
+      const valBox = el(doc, 'div'); valBox.id = 'pcEntryValueBox'; form.appendChild(valBox);
+      let vc = {};
+      function renderValChoice() {
+        valBox.replaceChildren(); vc = {};
+        if (valKindSel.value === 'literal') {
+          vc.literal = mkInput(valBox, '値（UTF-8 最大 4096 bytes・文字として描画）', 'pcEntryLiteral', ed.literal, { maxLength: 4096 });
+          vc.literal.addEventListener('input', () => { ed.literal = vc.literal.value; });
+        } else if (valKindSel.value === 'secret_ref') {
+          const ch = [['', '（参照名を選択）'], ...availSecrets.map((n) => [n, `${n}（設定済み）`])];
+          if (ed.secretRef && !availSecrets.includes(ed.secretRef)) ch.push([ed.secretRef, `${ed.secretRef}（未設定）`]);
+          vc.secSel = mkSelect(valBox, '既存の環境変数参照（実値は入力しません）', 'pcEntrySecretSelect', ch, ed.secretRef);
+          vc.secIn = mkInput(valBox, 'または参照名（WSCAN_TV_* 等）', 'pcEntrySecretRef', ed.secretRef, { maxLength: 128, placeholder: 'WSCAN_TV_SAMPLE' });
+          vc.secSel.addEventListener('change', () => { if (vc.secSel.value) { vc.secIn.value = vc.secSel.value; ed.secretRef = vc.secSel.value; } });
+          vc.secIn.addEventListener('input', () => { ed.secretRef = vc.secIn.value; });
+          valBox.appendChild(el(doc, 'p', '秘密の実値は貼り付けないでください。環境変数名の参照だけを保存します。', 'ui-note'));
+        } else {
+          vc.supp = sources.filter((s) => s.supported && s.count > 0);
+          const ch = vc.supp.map((s, i) => [String(i), `${s.source_ref.source}:${s.source_ref.key} (${s.count} 件)`]);
+          vc.srcSel = mkSelect(valBox, '対応する組み込み出どころ', 'pcEntrySourceSelect', ch.length ? ch : [['', '（なし）']], ed.sourceIdx);
+          vc.srcOrd = mkInput(valBox, '位置 (ordinal, 0 始まり)', 'pcEntrySourceOrdinal', ed.sourceOrd, { type: 'number' });
+          vc.srcSel.addEventListener('change', () => { ed.sourceIdx = vc.srcSel.value; });
+          vc.srcOrd.addEventListener('input', () => { ed.sourceOrd = vc.srcOrd.value; });
+          valBox.appendChild(el(doc, 'p', '組み込みの本文は複製せず、参照（digest・ordinal）だけを保存します。', 'ui-note'));
+        }
+      }
+      valKindSel.addEventListener('change', () => { ed.valueKind = valKindSel.value; renderValChoice(); });
+      renderValChoice();
+
+      const cCarrier = mkSelect(form, '条件: carrier', 'pcCondCarrier', PC_CARRIERS, ed.carrier);
+      const cValKind = mkSelect(form, '条件: value_kind', 'pcCondValueKind', PC_VALUE_KINDS, ed.value_kind);
+      const cTrans = mkSelect(form, '条件: transport', 'pcCondTransport', PC_TRANSPORTS, ed.transport);
+      const cOp = mkInput(form, '条件: operation_id', 'pcCondOp', ed.operation_id, { maxLength: 2048 });
+      const cPtr = mkInput(form, '条件: pointer (JSON Pointer)', 'pcCondPointer', ed.pointer, { maxLength: 2048, placeholder: '/field' });
+      cCarrier.addEventListener('change', () => { ed.carrier = cCarrier.value; });
+      cValKind.addEventListener('change', () => { ed.value_kind = cValKind.value; });
+      cTrans.addEventListener('change', () => { ed.transport = cTrans.value; });
+      cOp.addEventListener('input', () => { ed.operation_id = cOp.value; });
+      cPtr.addEventListener('input', () => { ed.pointer = cPtr.value; });
+      const errBox = el(doc, 'p', '', 'ui-status error'); errBox.id = 'pcEntryEditorError'; errBox.hidden = true; form.appendChild(errBox);
+
+      const acts = el(doc, 'div', null, 'ui-actions');
+      acts.append(
+        mkBtn('下書きへ反映', 'pcEntryApplyBtn', () => {
+          const eid = existing ? existing.id : idIn.value.trim();
+          const fail = (m) => { errBox.textContent = m; errBox.hidden = false; };
+          if (!eid) return fail('項目 ID は必須です。');
+          if (!existing && draft.entries.some((e) => e.id === eid)) return fail(`項目 ID「${eid}」は既に存在します。`);
+          const conditions = {};
+          [['carrier', cCarrier.value], ['value_kind', cValKind.value], ['transport', cTrans.value],
+            ['operation_id', cOp.value.trim()], ['pointer', cPtr.value.trim()]].forEach(([k, v]) => { if (v) conditions[k] = v; });
+          const next = {
+            id: eid, version: existing ? existing.version + 1 : 1, enabled: enCb.checked, name: nameIn.value,
+            check: chkSel.value, category: catIn.value.trim() || 'custom',
+            tags: tagsIn.value.split(',').map((t) => t.trim()).filter(Boolean), purpose: purpIn.value, conditions,
+          };
+          if (ed.contract_ref) next.contract_ref = deepClone(ed.contract_ref);
+          if (valKindSel.value === 'literal') next.literal = vc.literal.value;
+          else if (valKindSel.value === 'secret_ref') {
+            const ref = (vc.secIn.value || vc.secSel.value || '').trim();
+            if (!ref) return fail('秘密参照名を指定してください。');
+            next.secret_ref = ref;
+          } else {
+            const s = (vc.supp || [])[Number(vc.srcSel.value)], ord = parseInt(vc.srcOrd.value, 10);
+            if (!s || !Number.isInteger(ord) || ord < 0 || ord >= s.count) return fail('有効な組み込み出どころと ordinal を指定してください。');
+            next.check = s.source_ref.key; next.source_ref = Object.assign({}, s.source_ref, { ordinal: ord });
+          }
+          draft.entries.push(next); editingTargetId = null; editorDraft = null; markDirty(); renderAll();
+        }),
+        mkBtn('キャンセル', 'pcEntryCancelBtn', () => { editingTargetId = null; editorDraft = null; renderEntries(); }),
+      );
+      form.appendChild(acts);
+      return form;
+    }
+
+    function renderSources() {
+      const panel = panels.sources; panel.replaceChildren();
+      const supCnt = sources.filter((s) => s.supported).length;
+      panel.appendChild(el(doc, 'p',
+        `組み込み出どころ一覧（本文は複製せず件数と参照のみ表示）: 標準候補列対応 ${supCnt} 件 / 集合未対応（参照のみ） ${sources.length - supCnt} 件。`, 'ui-note'));
+      const wrap = el(doc, 'div', null, 'ui-table-wrap'); wrap.tabIndex = 0; wrap.setAttribute('aria-label', '組み込み出どころ一覧テーブル');
+      const table = el(doc, 'table', null, 'ui-table'); table.id = 'pcSourcesTable';
+      const hr = el(doc, 'tr');
+      ['出どころ', 'パス', 'キー', '件数', '集合への追加可否・理由', '操作'].forEach((h) => hr.appendChild(el(doc, 'th', h)));
+      const thead = el(doc, 'thead'); thead.appendChild(hr); table.appendChild(thead);
+      const tbody = el(doc, 'tbody');
+      sources.forEach((rec) => {
+        const s = rec.source_ref, tr = el(doc, 'tr');
+        tr.dataset.sourceKey = `${s.source}:${s.path}:${s.key}`;
+        tr.append(el(doc, 'td', s.source), el(doc, 'td', s.path, 'ui-code-wrap'), el(doc, 'td', s.key, 'ui-code-wrap'),
+          el(doc, 'td', rec.count == null ? '件数不明' : `${rec.count} 件`),
+          el(doc, 'td', PC_SRC_REASON[rec.reason_code] || rec.reason_code, 'ui-data-cell'));
+        const tdAct = el(doc, 'td');
+        if (rec.supported && rec.count > 0 && draft && !corruptState) {
+          tdAct.appendChild(mkBtn('参照を複製', '', () => {
+            let n = 1, id = `${s.source}-${s.key}-ref-1`;
+            while (draft.entries.some((e) => e.id === id)) id = `${s.source}-${s.key}-ref-${++n}`;
+            draft.entries.push({ id, version: 1, enabled: true, name: `${s.source} ${s.key} [0]`, check: s.key,
+              category: 'builtin-ref', tags: [], purpose: '組み込み参照コピー', conditions: {},
+              source_ref: Object.assign({}, s, { ordinal: 0 }) });
+            markDirty(); renderAll();
+            setStatus(`組み込み参照「${id}」を下書きへ追加しました（本文は複製していません）。`, false);
+          }, { copySource: `${s.source}:${s.key}` }));
+        } else tdAct.appendChild(el(doc, 'span', '参照のみ', 'ui-note'));
+        tr.appendChild(tdAct); tbody.appendChild(tr);
+      });
+      table.appendChild(tbody); wrap.appendChild(table); panel.appendChild(wrap);
+    }
+
+    function renderSets() {
+      const panel = panels.sets; panel.replaceChildren();
+      if (!draft) { panel.appendChild(el(doc, 'p', corruptState ? '破損中のため集合を編集できません。' : '読み込み中…', 'ui-note')); return; }
+      const unsupCnt = sources.filter((s) => !s.supported).length;
+      panel.appendChild(el(doc, 'p',
+        `集合は共通標準候補列を通る 4 検査（${PC_STD_CHECKS.join(', ')}）のみ作成できます。append は後ろへ追加、replace は標準候補列だけを置き換えます（未対応・補助出どころ ${unsupCnt} 件や補助 wave は残ります）。`, 'ui-note'));
+
+      const selBox = el(doc, 'div', null, 'llm-connection-editor');
+      selBox.appendChild(el(doc, 'h4', '検査ごとの選択集合 (active_selection)'));
+      PC_STD_CHECKS.forEach((chk) => {
+        const ms = (draft.sets || []).filter((s) => s.check === chk);
+        const sel = mkSelect(selBox, `${chk} の選択集合`, `pcActiveSet-${chk}`,
+          [['', '（未選択・既定）'], ...ms.map((s) => [s.id, `${s.id} (${s.mode}, ${s.refs.length} 件)`])], draft.active_selection[chk] || '');
+        sel.addEventListener('change', () => {
+          if (sel.value) draft.active_selection[chk] = sel.value; else delete draft.active_selection[chk];
+          markDirty();
+        });
+      });
+      panel.appendChild(selBox);
+
+      const cBox = el(doc, 'div', null, 'llm-connection-editor');
+      cBox.appendChild(el(doc, 'h4', '集合を作成'));
+      const sidIn = mkInput(cBox, '集合 ID', 'pcNewSetId', '', { maxLength: 128, placeholder: 'xss-custom' });
+      const schkSel = mkSelect(cBox, '対象検査（標準 4 検査のみ）', 'pcNewSetCheck', PC_STD_CHECKS.map((c) => [c, c]), 'xss');
+      const smodeSel = mkSelect(cBox, '適用方式', 'pcNewSetMode', [['append', 'append（後ろへ追加）'], ['replace', 'replace（標準列のみ置換）']], 'append');
+      const sErr = el(doc, 'p', '', 'ui-status error'); sErr.hidden = true;
+      cBox.append(sErr, mkBtn('集合を追加', 'pcCreateSetBtn', () => {
+        const sid = sidIn.value.trim();
+        if (!sid || draft.sets.some((s) => s.id === sid)) {
+          sErr.textContent = !sid ? '集合 ID は必須です。' : `集合 ID「${sid}」は既に存在します。`;
+          sErr.hidden = false; return;
+        }
+        sErr.hidden = true;
+        draft.sets.push({ id: sid, check: schkSel.value, mode: smodeSel.value, refs: [] });
+        markDirty(); renderSets();
+      }));
+      panel.appendChild(cBox);
+
+      const list = el(doc, 'div'); list.id = 'pcSetsList';
+      if (!draft.sets.length) list.appendChild(el(doc, 'p', '集合はまだありません。', 'ui-note'));
+      draft.sets.forEach((group, gIdx) => {
+        const card = el(doc, 'article', null, 'llm-connection-row'); card.dataset.setId = group.id;
+        card.appendChild(el(doc, 'h4', `${group.id} · ${group.check} (${group.mode}) · ${group.refs.length} 件`));
+        const mSel = mkSelect(card, '適用方式', `pcSetMode-${group.id}`, [['append', 'append'], ['replace', 'replace']], group.mode);
+        mSel.addEventListener('change', () => { group.mode = mSel.value; markDirty(); renderSets(); });
+        const elig = draft.entries.filter((e) => e.check === group.check && e.source_ref?.source !== 'scanner');
+        const addRow = el(doc, 'div', null, 'ui-actions');
+        const refSel = mkSelect(addRow, '追加する項目（版固定）', `pcSetAddRef-${group.id}`,
+          [['', '（項目を選択）'], ...elig.map((e) => [`${e.id}@${e.version}`, `${e.id}@v${e.version} (${e.name || e.id})`])], '');
+        addRow.append(
+          mkBtn('集合へ追加', '', () => {
+            if (!refSel.value) return;
+            const [eid, vs] = refSel.value.split('@'), ver = Number(vs);
+            if (!group.refs.some((r) => r.entry_id === eid && r.version === ver)) {
+              group.refs.push({ entry_id: eid, version: ver }); markDirty(); renderSets();
+            }
+          }, { setAction: 'add-ref' }),
+          mkBtn('集合を削除', '', () => {
+            draft.sets.splice(gIdx, 1);
+            if (draft.active_selection[group.check] === group.id) delete draft.active_selection[group.check];
+            markDirty(); renderSets();
+          }, { setAction: 'delete-set' }),
+        );
+        card.appendChild(addRow);
+        const ol = el(doc, 'ol');
+        group.refs.forEach((ref, rIdx) => {
+          const li = el(doc, 'li'); li.dataset.refKey = `${ref.entry_id}@${ref.version}`;
+          const up = mkBtn('上へ', '', () => { [group.refs[rIdx - 1], group.refs[rIdx]] = [group.refs[rIdx], group.refs[rIdx - 1]]; markDirty(); renderSets(); }, { refAction: 'up' });
+          up.disabled = rIdx === 0;
+          const dn = mkBtn('下へ', '', () => { [group.refs[rIdx + 1], group.refs[rIdx]] = [group.refs[rIdx], group.refs[rIdx + 1]]; markDirty(); renderSets(); }, { refAction: 'down' });
+          dn.disabled = rIdx === group.refs.length - 1;
+          const rm = mkBtn('外す', '', () => { group.refs.splice(rIdx, 1); markDirty(); renderSets(); }, { refAction: 'remove' });
+          li.append(el(doc, 'span', `#${rIdx + 1} ${ref.entry_id}@v${ref.version} `), up, dn, rm);
+          ol.appendChild(li);
+        });
+        card.appendChild(ol); list.appendChild(card);
+      });
+      panel.appendChild(list);
+    }
+
+    async function loadHistory() {
+      const g = generation, res = await api.get(`${PC_BASE}/history`);
+      if (alive(g) && res.ok && res.data) {
+        const hadFocus = Boolean(doc.activeElement && panels.history.contains(doc.activeElement));
+        const focusedRev = hadFocus ? (doc.activeElement.dataset?.restoreRevision || '') : '';
+        historyItems = res.data.history || [];
+        renderHistory();
+        if (hadFocus) {
+          const nextBtn = focusedRev ? panels.history.querySelector(`button[data-restore-revision="${focusedRev}"]`) : null;
+          if (canFocusNode(nextBtn)) nextBtn.focus();
+          else if (canFocusNode(tabButtons[3])) tabButtons[3].focus();
+        }
+      }
+    }
+
+    function renderHistory() {
+      const panel = panels.history; panel.replaceChildren();
+      panel.appendChild(el(doc, 'p', '直近 20 件の過去版を保持します。復元は過去版を再検証し、新しい revision として保存します。', 'ui-note'));
+      const list = el(doc, 'div'); list.id = 'pcHistoryList';
+      if (!historyItems.length) list.appendChild(el(doc, 'p', '履歴はまだありません。', 'ui-note'));
+      historyItems.forEach((it) => {
+        const row = el(doc, 'article', null, 'llm-connection-row'); row.dataset.historyRevision = String(it.revision);
+        row.appendChild(el(doc, 'h4', `revision ${it.revision} · ${it.operation}${it.restored_from != null ? ` (restored from rev ${it.restored_from})` : ''}`));
+        row.appendChild(el(doc, 'p', `日時: ${it.saved_at} ｜ 操作者: ${it.actor} ｜ 項目 ${it.summary?.entries ?? 0} 件 / 集合 ${it.summary?.sets ?? 0} 件`, 'ui-note'));
+        row.appendChild(mkBtn(`revision ${it.revision} を復元`, '', (btn) => restoreRevision(it.revision, btn), { restoreRevision: String(it.revision) }));
+        list.appendChild(row);
+      });
+      panel.appendChild(list);
+    }
+
+    async function restoreRevision(targetRev, btn) {
+      if (busy || corruptState) return;
+      const g = generation;
+      if (!(await confirmDiscardDraft('未保存の下書きを破棄して復元しますか？', `revision ${targetRev} を復元すると未保存の変更が失われます。`, btn))) {
+        if (alive(g)) setStatus('復元を取り消しました。下書きを保持しています。', false);
+        return;
+      }
+      if (!alive(g) || busy) return;
+      await withWriteLock(btn, async (wg) => {
+        setStatus(`revision ${targetRev} を復元しています…`, false);
+        try {
+          const res = await api.post(`${PC_BASE}/restore`, { revision: serverRevision, target_revision: targetRev });
+          if (!alive(wg)) return;
+          if (!res.ok) {
+            if (res.status === 409 && res.data?.code === 'revision_conflict') showConflictBar();
+            setStatus(apiError(res, '復元に失敗しました。'), true); return;
+          }
+          applyServerData(res.data);
+          setStatus(`revision ${targetRev} を新しい revision ${res.data.revision} として復元しました。`, false);
+          loadHistory();
+        } catch (_) { if (alive(wg)) setStatus('サーバーに接続できません。', true); }
+      }, () => panels.history.querySelector(`button[data-restore-revision="${targetRev}"]`));
+    }
+
+    function renderTransfer() {
+      const panel = panels.transfer; panel.replaceChildren();
+      const expBox = el(doc, 'div', null, 'llm-connection-editor'); expBox.appendChild(el(doc, 'h4', '書き出し (Export)'));
+      const txtOmit = draft ? draft.entries.filter((e) => !('literal' in e) || e.literal === '' || /[\r\n]/.test(e.literal)).length : 0;
+      const csvOmit = draft ? draft.sets.length + Object.keys(draft.active_selection || {}).length : 0;
+      expBox.appendChild(el(doc, 'p',
+        `JSON は完全往復（履歴・秘密実値・組み込み本文は非出力）。CSV は項目のみ（集合・選択 ${csvOmit} 件省略、数式対策あり、完全往復非保証）。Text は 1 行 1 値（非対象 ${txtOmit} 件・メタデータ・集合を省略）。`, 'ui-note'));
+      const expRow = el(doc, 'div', null, 'ui-actions');
+      [['json', 'JSON を書き出す', 'pcExportJsonBtn', 'application/json', 'payload-catalog.json'],
+        ['csv', 'CSV を書き出す', 'pcExportCsvBtn', 'text/csv;charset=utf-8', 'payload-catalog.csv'],
+        ['text', 'Text を書き出す', 'pcExportTextBtn', 'text/plain;charset=utf-8', 'payload-catalog.txt'],
+      ].forEach(([fmt, lbl, id, mime, fname]) => {
+        const b = mkBtn(lbl, id, async (btn) => {
+          if (busy) return; const g = generation; btn.disabled = true;
+          try {
+            const res = await api.get(`${PC_BASE}/export?format=${fmt}`, { decode: 'text' });
+            if (!alive(g)) return;
+            if (!res.ok) { setStatus(apiError(res, '書き出しに失敗しました。'), true); return; }
+            const view = doc.defaultView || global;
+            const link = el(doc, 'a');
+            link.href = view.URL.createObjectURL(new view.Blob([res.data || ''], { type: mime }));
+            link.download = fname; doc.body.appendChild(link); link.click(); link.remove();
+            view.setTimeout(() => view.URL.revokeObjectURL(link.href), 0);
+            setStatus(`${fmt.toUpperCase()} を書き出しました（省略件数: ${res.headers?.get?.('X-Catalog-Missing') || '0'}）。`, false);
+          } catch (_) { if (alive(g)) setStatus('書き出しに失敗しました。', true); }
+          finally { if (alive(g)) btn.disabled = Boolean(corruptState); }
+        });
+        b.disabled = Boolean(corruptState); expRow.appendChild(b);
+      });
+      expBox.appendChild(expRow); panel.appendChild(expBox);
+
+      const impBox = el(doc, 'div', null, 'llm-connection-editor'); impBox.appendChild(el(doc, 'h4', '取り込み (Import・下見と確認)'));
+      const fmtSel = mkSelect(impBox, '形式 (format)', 'pcImportFormat', [['json', 'JSON'], ['csv', 'CSV（項目のみ）'], ['text', 'Text（1 行 1 値）']], importDraft.format);
+      const modeSel = mkSelect(impBox, '取り込み方式 (mode)', 'pcImportMode', [['replace', 'replace（全体を置き換え）'], ['append', 'append（既存へ追加）']], importDraft.mode);
+      const txtChkSel = mkSelect(impBox, 'Text 用 check', 'pcImportTextCheck', PC_ALL_CHECKS.map((c) => [c, c]), importDraft.check);
+      const txtCatIn = mkInput(impBox, 'Text 用 category', 'pcImportTextCategory', importDraft.category, { maxLength: 128 });
+      const textArea = el(doc, 'textarea', null, 'ui-input'); textArea.rows = 4; textArea.value = importDraft.rawText;
+      mkField(impBox, '取り込み内容（貼り付けまたはファイル選択）', 'pcImportText', textArea);
+      const syncImportDraft = () => {
+        importDraft = { format: fmtSel.value, mode: modeSel.value, check: txtChkSel.value, category: txtCatIn.value, rawText: textArea.value };
+      };
+      [fmtSel, modeSel, txtChkSel].forEach((n) => n.addEventListener('change', syncImportDraft));
+      [txtCatIn, textArea].forEach((n) => n.addEventListener('input', syncImportDraft));
+
+      const fileLabel = el(doc, 'label', 'ファイルを選択', 'history-btn');
+      const fileIn = el(doc, 'input'); fileIn.type = 'file'; fileIn.id = 'pcImportFile';
+      fileIn.accept = '.json,.csv,.txt,application/json,text/csv,text/plain'; fileLabel.htmlFor = fileIn.id;
+      fileIn.addEventListener('change', async () => {
+        const f = fileIn.files?.[0]; fileIn.value = ''; if (!f) return;
+        if (f.size > 1_000_000) { setStatus('取り込めるファイルは 1,000,000 bytes までです。', true); return; }
+        textArea.value = await f.text(); syncImportDraft();
+      });
+      const prevBtn = mkBtn('下見を実行 (Preview)', 'pcImportPreviewBtn', async (btn) => {
+        if (busy) return; const g = generation; btn.disabled = true; syncImportDraft();
+        const payload = { format: fmtSel.value, mode: modeSel.value, data: textArea.value, confirm: false };
+        if (payload.format === 'text') { payload.check = txtChkSel.value; payload.category = txtCatIn.value.trim() || 'draft'; }
+        try {
+          const res = await api.post(`${PC_BASE}/import`, payload);
+          if (!alive(g)) return;
+          if (!res.ok || !res.data) { pendingPreview = null; setStatus(apiError(res, '下見に失敗しました。'), true); renderTransfer(); return; }
+          pendingPreview = Object.assign({}, res.data, { rawText: payload.data, check: payload.check, category: payload.category });
+          setStatus(res.data.valid ? '下見に成功しました。確認して確定してください。' : '下見で検証エラーが見つかりました。', !res.data.valid);
+          renderTransfer();
+        } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
+        finally { if (alive(g)) btn.disabled = false; }
+      });
+      const impRow = el(doc, 'div', null, 'ui-actions'); impRow.append(fileLabel, fileIn, prevBtn); impBox.appendChild(impRow);
+
+      if (pendingPreview) {
+        const pbox = el(doc, 'div', null, 'llm-connection-row'); pbox.id = 'pcImportPreviewBox';
+        pbox.appendChild(el(doc, 'h4', pendingPreview.valid ? '下見結果: 取り込み可能' : '下見結果: エラーあり'));
+        pbox.appendChild(el(doc, 'p',
+          `件数: ${pendingPreview.count} ｜ 重複: ${pendingPreview.duplicates} ｜ 欠落: ${pendingPreview.missing} ｜ 空行: ${pendingPreview.blank} ｜ 基準 revision: ${pendingPreview.base_revision}`));
+        if (pendingPreview.corrupt_recovery) {
+          pbox.appendChild(el(doc, 'p', '復旧モード: 壊れた payload_catalog 節を上書きします。他の設定と退避ファイルは保持されます。', 'ui-status error'));
+        }
+        if ((pendingPreview.next_dropped_revisions || []).length) {
+          pbox.appendChild(el(doc, 'p', `履歴上限（20 件）のため古い revision ${pendingPreview.next_dropped_revisions.join(', ')} が落ちます。`, 'ui-note'));
+        }
+        if ((pendingPreview.errors || []).length) {
+          const ul = el(doc, 'ul');
+          pendingPreview.errors.forEach((e) => ul.appendChild(el(doc, 'li', `行 ${e.line}: ${e.code}`)));
+          pbox.appendChild(ul);
+        }
+        const cRow = el(doc, 'div', null, 'ui-actions');
+        if (pendingPreview.valid) {
+          cRow.appendChild(mkBtn('確定して取り込む', 'pcImportConfirmBtn', async (btn) => {
+            if (busy || !pendingPreview) return;
+            const g = generation;
+            if (!(await confirmDiscardDraft('未保存の下書きを破棄して取り込みますか？', '取り込みを確定すると未保存の変更が失われます。', btn))) {
+              if (alive(g)) setStatus('取り込みを取り消しました。下書きを保持しています。', false);
+              return;
+            }
+            if (!alive(g) || busy || !pendingPreview) return;
+            const body = { format: pendingPreview.format, mode: pendingPreview.mode, data: pendingPreview.rawText,
+              confirm: true, revision: pendingPreview.base_revision, digest: pendingPreview.digest,
+              source_digest: pendingPreview.source_digest, schema_version: pendingPreview.schema_version,
+              recover: Boolean(pendingPreview.corrupt_recovery) };
+            if (pendingPreview.format === 'text') { body.check = pendingPreview.check; body.category = pendingPreview.category; }
+            await withWriteLock(btn, async (wg) => {
+              setStatus('取り込みを確定しています…', false);
+              try {
+                const res = await api.post(`${PC_BASE}/import`, body);
+                if (!alive(wg)) return;
+                if (!res.ok) {
+                  const code = res.data?.code;
+                  if (code === 'preview_stale' || code === 'preview_mismatch') {
+                    pendingPreview = null; renderTransfer();
+                    setStatus(apiError(res, '下見のやり直しが必要です。'), true); return;
+                  }
+                  if (res.status === 409 && code === 'revision_conflict') {
+                    if (draft) showConflictBar();
+                    else { pendingPreview = null; renderTransfer(); }
+                  }
+                  setStatus(apiError(res, '取り込み確定に失敗しました。'), true); return;
+                }
+                pendingPreview = null; applyServerData(res.data); setStatus('取り込みを確定しました。', false);
+              } catch (_) { if (alive(wg)) setStatus('サーバーに接続できません。', true); }
+            }, () => doc.getElementById('pcImportPreviewBtn'));
+          }));
+        }
+        cRow.appendChild(mkBtn('キャンセル', 'pcImportCancelBtn', () => {
+          pendingPreview = null; setStatus('取り込みを取り消しました。何も保存していません。', false); renderTransfer();
+        }));
+        pbox.appendChild(cRow); impBox.appendChild(pbox);
+      }
+      panel.appendChild(impBox);
+    }
+
+    function applyServerData(data) {
+      corruptState = null; serverRevision = data.revision ?? 0; draft = deepClone(data.current);
+      sources = Array.isArray(data.sources) ? data.sources : [];
+      availSecrets = Array.isArray(data.available_secret_refs) ? data.available_secret_refs : [];
+      compatMap = data.entry_compatibility || {};
+      pageData = data.entries_page || { items: [], total: 0, offset: 0, limit: 100, has_more: false };
+      dirty = false; savedPayloadSession = null; conflictBar.hidden = true; conflictBar.style.display = 'none'; renderAll();
+    }
+    function renderAll() { updateBadges(); renderCorruptBar(); renderEntries(); renderSources(); renderSets(); renderTransfer(); }
+
+    async function load(opts) {
+      const myLoad = ++loadSerial, g = generation;
+      activeLoads += 1;
+      setStatus('読み込み中…', false);
+      const qs = new URLSearchParams();
+      ['q', 'check', 'category', 'tag', 'purpose', 'source', 'compatibility', 'condition'].forEach((k) => { if (filters[k]) qs.set(k, filters[k]); });
+      if (filters.offset) qs.set('offset', String(filters.offset));
+      if (filters.limit !== 100) qs.set('limit', String(filters.limit));
+      try {
+        const res = await api.get(`${PC_BASE}${qs.toString() ? `?${qs}` : ''}`);
+        if (!alive(g) || myLoad !== loadSerial || (dirty && !(opts && opts.forceDiscard))) return;
+        if (res.status === 409 && res.data?.code === 'catalog_corrupt') {
+          corruptState = res.data; draft = null; dirty = false; savedPayloadSession = null;
+          conflictBar.hidden = true; conflictBar.style.display = 'none';
+          sources = Array.isArray(res.data.sources) ? res.data.sources : [];
+          availSecrets = Array.isArray(res.data.available_secret_refs) ? res.data.available_secret_refs : [];
+          renderAll(); setStatus(res.data.error || '保存設定が破損しています。', true); return;
+        }
+        if (!res.ok || !res.data?.current) { setStatus(apiError(res, '検査値カタログを取得できませんでした。'), true); return; }
+        applyServerData(res.data); setStatus('読み込み完了（現時点では検査には使われません）', false);
+      } catch (_) { if (alive(g) && myLoad === loadSerial) setStatus('サーバーに接続できません。', true); }
+      finally {
+        activeLoads = Math.max(0, activeLoads - 1);
+        if (alive(g) && activeLoads === 0 && status.textContent === '読み込み中…') {
+          setStatus(dirty ? '未保存の変更を保持しているため、読み込み結果を適用しませんでした。' : '読み込み完了（現時点では検査には使われません）', false);
+        }
+      }
+    }
+
+    async function save() {
+      if (busy || !draft || corruptState) return;
+      await withWriteLock(saveBtn, async (g) => {
+        setStatus('保存中…', false);
+        try {
+          const res = await api.request(PC_BASE, { method: 'PUT', body: { revision: serverRevision, current: draft } });
+          if (!alive(g)) return;
+          if (!res.ok) {
+            if (res.status === 409 && res.data?.code === 'revision_conflict') showConflictBar();
+            setStatus(apiError(res, '保存に失敗しました。'), true); return;
+          }
+          applyServerData(res.data); setStatus(`保存しました（revision ${res.data.revision}）。`, false);
+        } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。', true); }
+      });
+    }
+
+    async function reload(opts) {
+      if (busy || (opts && opts.skipIfDirty && dirty)) return;
+      return load();
+    }
+
+    function onBeforeUnload(ev) {
+      if (!hasUnsavedWork()) return;
+      ev.preventDefault();
+      ev.returnValue = '';
+    }
+    if (win && typeof win.addEventListener === 'function') {
+      win.addEventListener('beforeunload', onBeforeUnload);
+    }
+
+    if (container) container.appendChild(root);
+    if (savedPayloadSession) {
+      const restored = savedPayloadSession;
+      savedPayloadSession = null;
+      dirty = Boolean(restored.dirty);
+      serverRevision = restored.serverRevision ?? 0;
+      draft = deepClone(restored.draft);
+      sources = Array.isArray(restored.sources) ? deepClone(restored.sources) : [];
+      availSecrets = Array.isArray(restored.availSecrets) ? deepClone(restored.availSecrets) : [];
+      compatMap = restored.compatMap ? deepClone(restored.compatMap) : {};
+      pageData = restored.pageData ? deepClone(restored.pageData) : pageData;
+      editingTargetId = restored.editingTargetId ?? null;
+      editorDraft = restored.editorDraft ? deepClone(restored.editorDraft) : null;
+      if (restored.importDraft) importDraft = deepClone(restored.importDraft);
+      if (restored.filters) filters = deepClone(restored.filters);
+      renderAll();
+      setStatus('未保存の下書きと編集中の入力を復元しました（保存前の内容は保持されています）。', false);
+    } else {
+      load();
+    }
+    return {
+      root, reload, getDraft: () => deepClone(draft), isDirty: () => dirty,
+      destroy: () => {
+        if (win && typeof win.removeEventListener === 'function') {
+          win.removeEventListener('beforeunload', onBeforeUnload);
+        }
+        if (hasUnsavedWork() && draft) {
+          savedPayloadSession = {
+            dirty, serverRevision, draft: deepClone(draft),
+            sources: deepClone(sources), availSecrets: deepClone(availSecrets),
+            compatMap: deepClone(compatMap), pageData: deepClone(pageData),
+            editingTargetId, editorDraft: deepClone(editorDraft),
+            importDraft: deepClone(importDraft), filters: deepClone(filters),
+          };
+        } else {
+          savedPayloadSession = null;
+        }
+        gone = true; generation += 1; api.cancelAll('Payload catalog view destroyed'); root.remove();
+      },
+    };
+  }
+
   const exported = {
     create,
+    createPayloadManager,
     computeSymbolicDiffLines,
     parseTypedDefault,
     formatDisplayValue,
@@ -1393,5 +2290,6 @@
   }
   if (global) {
     global.VulixTestValuesModule = exported;
+    global.VulixPayloadCatalogModule = { create: createPayloadManager };
   }
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));

@@ -1034,6 +1034,8 @@
       ? global.VulixLLMSettingsModule.create({ api: api, container: container }) : null;
     const testValuesSettings = global.VulixTestValuesModule && typeof global.VulixTestValuesModule.create === 'function'
       ? global.VulixTestValuesModule.create({ api: api, container: container }) : null;
+    const payloadCatalogSettings = global.VulixPayloadCatalogModule && typeof global.VulixPayloadCatalogModule.create === 'function'
+      ? global.VulixPayloadCatalogModule.create({ api: api, container: container }) : null;
     if (global.VulixContextHelp && typeof global.VulixContextHelp.attachContextHelp === 'function') {
       global.VulixContextHelp.attachContextHelp(container, {
         locale: (typeof document !== 'undefined' && document.documentElement && document.documentElement.lang) || 'ja',
@@ -1928,6 +1930,7 @@
         scope.cancelAll('Settings view destroyed');
         if (llmSettings) llmSettings.destroy();
         if (testValuesSettings) testValuesSettings.destroy();
+        if (payloadCatalogSettings) payloadCatalogSettings.destroy();
         container.replaceChildren();
       },
       reload: function () {
@@ -1939,6 +1942,7 @@
         loadConfigData();
         if (llmSettings) llmSettings.reload();
         if (testValuesSettings) testValuesSettings.reload();
+        if (payloadCatalogSettings) payloadCatalogSettings.reload({ skipIfDirty: true });
       },
     };
   }

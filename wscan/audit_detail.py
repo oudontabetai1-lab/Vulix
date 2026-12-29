@@ -76,6 +76,10 @@ AUDIT_DETAIL_ACTIONS: frozenset[str] = frozenset({
     "test_values_save",
     "test_values_reset",
     "test_values_import",
+    "payload_catalog_save",
+    "payload_catalog_import",
+    "payload_catalog_restore",
+    "payload_catalog_reject",
 })
 
 
@@ -248,6 +252,37 @@ _KV_VALIDATORS = {
     "test_values_save": {
         k: (lambda v, _m: v if _RE_INT.fullmatch(v) else None)
         for k in ("revision", "rules", "profiles")
+    },
+    "payload_catalog_save": {
+        "old_rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "new_rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "entries": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "sets": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "result": lambda v, _m: v if v in ("ok", "rejected") else None,
+    },
+    "payload_catalog_import": {
+        "old_rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "new_rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "entries": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "sets": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "format": lambda v, _m: v if v in ("json", "csv", "text") else None,
+        "mode": lambda v, _m: v if v in ("replace", "append") else None,
+        "recovered": lambda v, _m: v if _RE_BOOL.fullmatch(v) else None,
+        "result": lambda v, _m: v if v in ("ok", "rejected") else None,
+    },
+    "payload_catalog_restore": {
+        "old_rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "new_rev": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "restored_from": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "entries": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "sets": lambda v, _m: v if _RE_INT.fullmatch(v) else None,
+        "result": lambda v, _m: v if v in ("ok", "rejected") else None,
+    },
+    "payload_catalog_reject": {
+        "op": lambda v, _m: v if v in ("get", "save", "import", "restore", "export", "history") else None,
+        "rev": lambda v, _m: v if (_RE_INT.fullmatch(v) or v == "none") else None,
+        "reason": lambda v, _m: v if _RE_REASON.fullmatch(v) else None,
+        "result": lambda v, _m: v if v == "rejected" else None,
     },
 }
 _KV_VALIDATORS["llm_models_fetch"] = _KV_VALIDATORS["llm_infer_test"] = _KV_VALIDATORS["llm_connection_test"]

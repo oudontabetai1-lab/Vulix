@@ -21,11 +21,20 @@ import time
 import threading
 import uuid
 import zipfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from dataclasses import asdict
 from pathlib import Path
 from typing import Set, Any, Iterable, Mapping, Optional
 from urllib.parse import unquote, urlparse
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX
+    msvcrt = None  # type: ignore[assignment]
 
 import idna
 from fastapi import FastAPI, File, Request, UploadFile, WebSocket, WebSocketDisconnect
@@ -645,6 +654,8 @@ class MonitorServer:
         # 設定ファイルが指定したサーバー設定（server_settings.file_values。serve が設定する）。
         self.server_configured: Optional[dict] = None  # serve だけが設定ファイルの指定を入れる
         self._settings_lock = threading.RLock()
+        self._settings_lock_local = threading.local()
+        self._settings_lock_timeout: float = 2.0
         # サーバーの秘密のうち要求に使わないものを返す関数（serve が差し込む）と、直近の検査の分。
         self.secret_binder = None
         self.withheld: list[dict] = []
@@ -1133,8 +1144,9 @@ class MonitorServer:
         app.include_router(assessment_memory_router(self))
         from wscan.server_settings_api import server_settings_router
         app.include_router(server_settings_router(self))
-        from wscan.test_values_api import test_values_router
+        from wscan.test_values_api import payload_catalog_router, test_values_router
         app.include_router(test_values_router(self))
+        app.include_router(payload_catalog_router(self))
         from wscan.llm_settings_api import llm_settings_router
         app.include_router(llm_settings_router(self))
         app.mount("/ui", StaticFiles(directory=str(TEMPLATES_DIR / "ui")), name="ui")
@@ -1525,34 +1537,38 @@ class MonitorServer:
                 return JSONResponse({"error": "Invalid JSON"}, status_code=400)
             n = body.get("notifications") or {}
             cur = self._notify_settings()
-            # config 由来の値を保存ファイルへ複製しないよう、維持するのは保存値だけ。
-            settings = self._load_settings()
-            saved = settings.get("notifications") or {}
             from wscan.settings_schema import missing_confirmations
             entered = str(n.get("webhook_url") or "").strip()
             warnings = missing_confirmations(
                 {"webhook_url": entered}, {"webhook_url": cur["webhook_url"]}, body.get("confirm"))
             if body.get("check") is True:
                 return JSONResponse({"warnings": warnings})
-            new_url = n.get("webhook_url", None)
-            if new_url is None:
-                new_url = saved.get("webhook_url", "") or ""  # 未指定 → 既存維持
-            new_url = str(new_url).strip()
-            min_sev = n.get("min_severity") or saved.get("min_severity")
-            if min_sev and min_sev not in ("critical", "high", "medium", "low"):
-                min_sev = "high"
-            settings["notifications"] = {
-                "webhook_url": new_url,
-                **({"min_severity": min_sev} if min_sev else {}),
-                "notify_complete": bool(n.get("notify_complete", cur["notify_complete"])),
-                "enabled": bool(n.get("enabled", cur["enabled"])),
-            }
+            # config 由来の値を保存ファイルへ複製しないよう、維持するのは保存値だけ。
+            saved_out: dict = {}
+
+            def change(settings):
+                saved = settings.get("notifications") or {}
+                new_url = n.get("webhook_url", None)
+                if new_url is None:
+                    new_url = saved.get("webhook_url", "") or ""  # 未指定 → 既存維持
+                new_url = str(new_url).strip()
+                min_sev = n.get("min_severity") or saved.get("min_severity")
+                if min_sev and min_sev not in ("critical", "high", "medium", "low"):
+                    min_sev = "high"
+                settings["notifications"] = {
+                    "webhook_url": new_url,
+                    **({"min_severity": min_sev} if min_sev else {}),
+                    "notify_complete": bool(n.get("notify_complete", cur["notify_complete"])),
+                    "enabled": bool(n.get("enabled", cur["enabled"])),
+                }
+                saved_out.update(settings["notifications"])
+
             try:
-                self._save_settings(settings)
+                self._update_settings(change)
             except Exception as exc:
                 return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
             self._audit("settings_update", self._client_ip(request),
-                        f"webhook_set={bool(new_url)} enabled={settings['notifications']['enabled']}")
+                        f"webhook_set={bool(saved_out.get('webhook_url'))} enabled={saved_out.get('enabled')}")
             return JSONResponse({"status": "ok", **({"warnings": warnings} if warnings else {})})
 
         @app.post("/api/v1/settings/test")
@@ -1855,10 +1871,8 @@ class MonitorServer:
             if body.get("check") is True:
                 return JSONResponse({"warnings": warnings})
             applied = self.configure_retention(merged)
-            settings = self._load_settings()
-            settings["retention"] = applied
             try:
-                self._save_settings(settings)
+                self._update_settings(lambda settings: settings.__setitem__("retention", applied))
             except Exception as exc:
                 return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
             self._audit(
@@ -1927,49 +1941,51 @@ class MonitorServer:
 
             from wscan.oob_email import OOBEmailConfig, OOBEmailValidationError, _validate_connection_fields
 
-            # 空・未指定のパスワードは、送り先が変わらないときだけ既存値を維持する
-            existing = self._saved_oob_dict()
+            # 空・未指定のパスワードは、送り先が変わらないときだけ既存値を維持する（読み〜書きを同一ロックで行う）。
             new_pw = data.get("password")
-            if new_pw is not None and str(new_pw) != "":
-                password = str(new_pw)
-            else:
-                password = existing.get("password", "")
-                requested = OOBEmailConfig(protocol=protocol, host=host, port=port,
-                                           username=username, use_ssl=use_ssl)
-                if password and requested.destination != OOBEmailConfig.from_dict(existing).destination:
-                    return JSONResponse(
-                        {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
-                        status_code=400,
-                    )
+            pw_holder = [""]
             try:
-                _validate_connection_fields(OOBEmailConfig(
-                    host=host_raw, username=username_raw,
-                    password=str(new_pw) if new_pw is not None and str(new_pw) != "" else password,
-                    mailbox=mailbox_raw,
-                ))
-            except OOBEmailValidationError as exc:
-                return JSONResponse({"error": str(exc)}, status_code=400)
-
-            settings = self._load_settings()
-            settings["oob"] = {
-                "protocol": protocol,
-                "host": host,
-                "port": port,
-                "username": username,
-                "password": password,
-                "use_ssl": use_ssl,
-                "mailbox": mailbox,
-                "domain": domain,
-            }
-            try:
-                self._save_settings(settings)
+                with self._settings_guard():
+                    settings = self._load_settings()
+                    existing = settings.get("oob") or {}
+                    if new_pw is not None and str(new_pw) != "":
+                        password = str(new_pw)
+                    else:
+                        password = existing.get("password", "")
+                        requested = OOBEmailConfig(protocol=protocol, host=host, port=port,
+                                                   username=username, use_ssl=use_ssl)
+                        if password and requested.destination != OOBEmailConfig.from_dict(existing).destination:
+                            return JSONResponse(
+                                {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
+                                status_code=400,
+                            )
+                    try:
+                        _validate_connection_fields(OOBEmailConfig(
+                            host=host_raw, username=username_raw,
+                            password=str(new_pw) if new_pw is not None and str(new_pw) != "" else password,
+                            mailbox=mailbox_raw,
+                        ))
+                    except OOBEmailValidationError as exc:
+                        return JSONResponse({"error": str(exc)}, status_code=400)
+                    settings["oob"] = {
+                        "protocol": protocol,
+                        "host": host,
+                        "port": port,
+                        "username": username,
+                        "password": password,
+                        "use_ssl": use_ssl,
+                        "mailbox": mailbox,
+                        "domain": domain,
+                    }
+                    self._save_settings(settings)
+                    pw_holder[0] = password
             except Exception as exc:
                 return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
 
             self._audit(
                 "oob_settings_update",
                 self._client_ip(request),
-                f"host={host} password_set={bool(password)}",
+                f"host={host} password_set={bool(pw_holder[0])}",
             )
             return JSONResponse({"status": "ok"})
 
@@ -1981,11 +1997,13 @@ class MonitorServer:
                     {"error": "環境変数 (WSCAN_OOB_*) で OOB 設定が定義されているため、ダッシュボードからは削除できません。"},
                     status_code=409,
                 )
-            settings = self._load_settings()
-            if "oob" in settings:
-                del settings["oob"]
+            if "oob" in self._load_settings():
                 try:
-                    self._save_settings(settings)
+                    with self._settings_guard():
+                        settings = self._load_settings()
+                        if "oob" in settings:
+                            del settings["oob"]
+                            self._save_settings(settings)
                 except Exception as exc:
                     return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
 
@@ -2050,18 +2068,20 @@ class MonitorServer:
                 return JSONResponse(
                     {"error": "host と address（name@example.com の形）は必須です。user は空ならアドレスを使います。"},
                     status_code=400)
-            saved = self.saved_mail()
-            if not values["password"] and saved.get("password"):
-                if imap_destination(values) != imap_destination(saved):
-                    return JSONResponse(
-                        {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
-                        status_code=400,
-                    )
-                values["password"] = saved["password"]
-            settings = self._load_settings()
-            settings["mfa_email"] = {name: values[name] for name in (*MAIL_KEYS, "password")}
             try:
-                self._save_settings(settings)
+                with self._settings_guard():
+                    settings = self._load_settings()
+                    saved = settings.get("mfa_email")
+                    saved = saved if isinstance(saved, dict) else {}
+                    if not values["password"] and saved.get("password"):
+                        if imap_destination(values) != imap_destination(saved):
+                            return JSONResponse(
+                                {"error": "接続先（ホスト・ポート・TLS・ユーザー）が変わるため、パスワードを入力し直してください。"},
+                                status_code=400,
+                            )
+                        values["password"] = saved["password"]
+                    settings["mfa_email"] = {name: values[name] for name in (*MAIL_KEYS, "password")}
+                    self._save_settings(settings)
             except Exception as exc:
                 return JSONResponse({"error": f"保存に失敗しました: {exc}"}, status_code=500)
             self._audit("mfa_email_settings_update", self._client_ip(request),
@@ -2070,10 +2090,12 @@ class MonitorServer:
 
         @app.delete("/api/v1/settings/mfa-email")
         async def api_delete_mail_settings(request: Request):
-            settings = self._load_settings()
-            if settings.pop("mfa_email", None) is not None:
+            if "mfa_email" in self._load_settings():
                 try:
-                    self._save_settings(settings)
+                    with self._settings_guard():
+                        settings = self._load_settings()
+                        if settings.pop("mfa_email", None) is not None:
+                            self._save_settings(settings)
                 except Exception as exc:
                     return JSONResponse({"error": f"削除に失敗しました: {exc}"}, status_code=500)
             self._audit("mfa_email_settings_delete", self._client_ip(request), "cleared=true")
@@ -4751,22 +4773,92 @@ class MonitorServer:
         out.reverse()
         return out
 
+    def _acquire_os_lock(self, fd: int) -> None:
+        """OS ファイルロックを短い上限時間内で取得する。時間切れは秘密を含まない TimeoutError。"""
+        deadline = time.monotonic() + max(0.0, float(self._settings_lock_timeout))
+        while True:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return
+                if msvcrt is not None:  # pragma: no cover - Windows
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    return
+                return
+            except (BlockingIOError, OSError) as exc:
+                # 権限・I/O 等の非競合エラーはそのまま送出する。
+                if fcntl is not None and not isinstance(exc, BlockingIOError) and exc.errno not in (11, 35):
+                    raise
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("設定ファイルのロック取得が時間切れになりました。少し待ってからやり直してください。") from None
+                time.sleep(0.02)
+
+    @contextmanager
+    def _settings_guard(self, *, create: bool = True):
+        """設定ファイル書き込み時のプロセス内・プロセス間ロック（起動側の単一 serve 保証が無いため保存部で排他する）。"""
+        with self._settings_lock:
+            fd = None
+            depth = getattr(self._settings_lock_local, "depth", 0)
+            target = self._settings_path()
+            lock_path = target.with_name(".wscan_settings.lock")
+            if depth == 0:
+                if create:
+                    OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
+                flags = os.O_RDWR | os.O_CREAT
+                fd = os.open(lock_path, flags, 0o600) if os.name == "posix" else os.open(lock_path, flags)
+                try:
+                    if os.name == "posix":
+                        try:
+                            os.chmod(lock_path, 0o600)
+                        except OSError:
+                            pass
+                    self._acquire_os_lock(fd)
+                except BaseException:
+                    os.close(fd)
+                    raise
+            self._settings_lock_local.depth = depth + 1
+            try:
+                yield
+            finally:
+                self._settings_lock_local.depth = depth
+                if fd is not None:
+                    try:
+                        if fcntl is not None:
+                            fcntl.flock(fd, fcntl.LOCK_UN)
+                        elif msvcrt is not None:  # pragma: no cover - Windows
+                            os.lseek(fd, 0, os.SEEK_SET)
+                            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                    finally:
+                        os.close(fd)
+
+    @staticmethod
+    def _parse_settings_file(p: Path) -> dict:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("settings must be a JSON object")
+        return data
+
     def _load_settings(self) -> dict:
+        # 読むだけのときは lock ファイルを作らない（os.replace 置換のため完全な旧/新を読める）。
         with self._settings_lock:
             p = self._settings_path()
             if not p.is_file():
                 return {}
             try:
-                data = json.loads(p.read_text(encoding="utf-8"))
-                if not isinstance(data, dict):
-                    raise ValueError("settings must be a JSON object")
-                return data
+                return self._parse_settings_file(p)
             except Exception:
-                # 破損していたら握り潰さず .corrupt へ退避してログする（次回は空で再生成）。
+                # 破損ファイルの退避は書き込みなので lock 取得後に再読込し、依然壊れているときだけ退避する。
                 try:
-                    backup = p.with_suffix(".json.corrupt")
-                    p.replace(backup)
-                    print(f"[wscan] 設定ファイルが壊れていたため {backup.name} へ退避しました。")
+                    with self._settings_guard(create=False):
+                        if not p.is_file():
+                            return {}
+                        try:
+                            return self._parse_settings_file(p)
+                        except Exception:
+                            backup = p.with_suffix(".json.corrupt")
+                            p.replace(backup)
+                            print(f"[wscan] 設定ファイルが壊れていたため {backup.name} へ退避しました。")
                 except Exception:
                     pass
                 return {}
@@ -4779,7 +4871,7 @@ class MonitorServer:
         fsync 後に置換することで、常に「旧 or 新」のどちらか完全な状態を保つ。
         POSIX 環境では所有者のみ読み書き可能 (0600) なパーミッションを保証する。
         """
-        with self._settings_lock:
+        with self._settings_guard(create=True):
             OUTPUT_BASE.mkdir(parents=True, exist_ok=True)
             target = self._settings_path()
             tmp = target.with_suffix(".json.tmp")
@@ -4818,7 +4910,7 @@ class MonitorServer:
 
     def _update_settings(self, mutator):
         """``wscan_settings.json`` をロック内で「読む→変える→書く」まで原子的に実行する。"""
-        with self._settings_lock:
+        with self._settings_guard(create=True):
             settings = self._load_settings()
             result = mutator(settings)
             self._save_settings(settings)
@@ -5042,9 +5134,7 @@ class MonitorServer:
         return list(self._load_settings().get("schedules") or [])
 
     def _write_schedules(self, schedules: list) -> None:
-        settings = self._load_settings()
-        settings["schedules"] = schedules
-        self._save_settings(settings)
+        self._update_settings(lambda settings: settings.__setitem__("schedules", schedules))
 
     def add_schedule(self, url: str, checks: list, depth: int, interval_hours: float) -> dict:
         now = time.time()
@@ -5059,31 +5149,38 @@ class MonitorServer:
             "last_run": 0,
             "next_run": now,  # 次のスケジューラ tick で実行
         }
-        schedules = self.list_schedules()
-        schedules.append(sched)
-        self._write_schedules(schedules)
+        with self._settings_guard():
+            schedules = self.list_schedules()
+            schedules.append(sched)
+            self._write_schedules(schedules)
         return sched
 
     def delete_schedule(self, sched_id: str) -> bool:
-        schedules = self.list_schedules()
-        kept = [s for s in schedules if str(s.get("id")) != str(sched_id)]
-        if len(kept) == len(schedules):
+        if not any(str(s.get("id")) == str(sched_id) for s in self.list_schedules()):
             return False
-        self._write_schedules(kept)
-        return True
+        with self._settings_guard():
+            schedules = self.list_schedules()
+            kept = [s for s in schedules if str(s.get("id")) != str(sched_id)]
+            if len(kept) == len(schedules):
+                return False
+            self._write_schedules(kept)
+            return True
 
     def toggle_schedule(self, sched_id: str) -> Optional[dict]:
-        schedules = self.list_schedules()
-        found = None
-        for s in schedules:
-            if str(s.get("id")) == str(sched_id):
-                s["enabled"] = not s.get("enabled", True)
-                found = s
-                break
-        if found is None:
+        if not any(str(s.get("id")) == str(sched_id) for s in self.list_schedules()):
             return None
-        self._write_schedules(schedules)
-        return found
+        with self._settings_guard():
+            schedules = self.list_schedules()
+            found = None
+            for s in schedules:
+                if str(s.get("id")) == str(sched_id):
+                    s["enabled"] = not s.get("enabled", True)
+                    found = s
+                    break
+            if found is None:
+                return None
+            self._write_schedules(schedules)
+            return found
 
     def trigger_due_schedules(self) -> Optional[str]:
         """期限到来のスケジュールが1件あればスキャンを起動し、その id を返す。
@@ -5094,37 +5191,41 @@ class MonitorServer:
         # 保存した制限を読めない間は、読める要素だけのスコープ判定で next_run を進めない。
         if self.scan_in_progress or self.scan_request_event.is_set() or self.saved_settings_error():
             return None
-        schedules = self.list_schedules()
-        now = time.time()
-        due = due_schedule_ids(schedules, now)
-        if not due:
+        # 期限到来の予約が無いときは lock を取らずに終える（読取専用ディレクトリや空状態でもファイルを作らない）。
+        if not due_schedule_ids(self.list_schedules(), time.time()):
             return None
-        target_id = due[0]
-        for s in schedules:
-            if str(s.get("id")) == target_id:
-                cfg = {
-                    "url": s.get("url", ""),
-                    "depth": int(s.get("depth", 2)),
-                }
-                # checks 未保存/空は「既定」（portal 表示と一致）。キーごと省き、
-                # serve の「明示 0 件」拒否ゲートに掛けない。
-                if s.get("checks"):
-                    cfg["checks"] = s["checks"]
-                # スコープ外になった対象は起動せず、次回まで送る（無限ループ防止に
-                # next_run は前進させる）。
-                if self._config_scope_error(cfg):
+        with self._settings_guard():
+            schedules = self.list_schedules()
+            now = time.time()
+            due = due_schedule_ids(schedules, now)
+            if not due:
+                return None
+            target_id = due[0]
+            for s in schedules:
+                if str(s.get("id")) == target_id:
+                    cfg = {
+                        "url": s.get("url", ""),
+                        "depth": int(s.get("depth", 2)),
+                    }
+                    # checks 未保存/空は「既定」（portal 表示と一致）。キーごと省き、
+                    # serve の「明示 0 件」拒否ゲートに掛けない。
+                    if s.get("checks"):
+                        cfg["checks"] = s["checks"]
+                    # スコープ外になった対象は起動せず、次回まで送る（無限ループ防止に
+                    # next_run は前進させる）。
+                    if self._config_scope_error(cfg):
+                        s["last_run"] = now
+                        s["next_run"] = now + float(s.get("interval_hours", 24) or 24) * 3600
+                        self._write_schedules(schedules)
+                        return None
+                    if not self.request_scan(cfg):
+                        return None
+                    self.unattended_scan = True
                     s["last_run"] = now
                     s["next_run"] = now + float(s.get("interval_hours", 24) or 24) * 3600
                     self._write_schedules(schedules)
-                    return None
-                if not self.request_scan(cfg):
-                    return None
-                self.unattended_scan = True
-                s["last_run"] = now
-                s["next_run"] = now + float(s.get("interval_hours", 24) or 24) * 3600
-                self._write_schedules(schedules)
-                return target_id
-        return None
+                    return target_id
+            return None
 
     # ------------------------------------------------------------------
     # Login page
