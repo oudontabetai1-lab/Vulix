@@ -1362,91 +1362,200 @@ def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIH
 
 
 def test_knowledge_ui_link_and_finding_key_redact_session_token_and_relative_urls():
-    """Knowledge の ui_link・Findings の id なしキー・相対/プロトコル相対リンクが秘密値を漏らさない。"""
+    """単一入力表（JSON）で Python と画面 3 実装（Findings/Crawl/Traffic）の URL 伏せ字一致、および finding_ref / 互換別名 / 衝突拒否を検証。"""
     import subprocess
     from wscan.knowledge_task_views import _make_evidence_ref
-    from wscan.context_chat import ContextScope, resolve_context
+    from wscan.context_chat import ContextScope, _index_scan_catalog, list_attachable_catalog, resolve_context, _finding_dedup_key
+    from wscan.traffic_reader import _redact_link_url_params, assign_finding_refs, attach_traffic_match_urls
 
-    markers = ("MARKER_SESS_123", "MARKER_TOK_456", "MARKER_PASS_789", "MARKER_SID_999")
-    samples = [
-        "http://example.test/page?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok",
-        "/submit?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok",
-        "http://user:MARKER_PASS_789@example.test/login?sid=MARKER_SID_999&q=ok",
-        "//user:MARKER_PASS_789@example.test/redir?session=MARKER_SESS_123&q=ok",
-    ]
-    for raw in samples:
+    cases_path = Path(__file__).parent / "fixtures" / "link_redaction_cases.json"
+    cases = json.loads(cases_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 12
+
+    # 1. Python 側（_redact_link_url_params と _make_evidence_ref）が全ケースで期待値に一致。
+    for case in cases:
+        raw = case["input"]
+        expected = case["expected"]
+        assert _redact_link_url_params(raw) == expected, case
         ev = _make_evidence_ref("traffic", "ev1", "scan1", url=raw, method="GET")
-        for m in markers:
-            assert m not in ev["url"], ev
-            assert m not in ev["ui_link"], ev
-        assert "q=ok" in ev["url"]
+        assert ev["url"] == expected, (case, ev)
+        if "MARKER" not in expected:
+            assert "MARKER" not in ev["ui_link"], (case, ev)
 
-    # Node で findings-module.js と crawl-module.js の実関数を直接検証（修正を外すと失敗）。
+    # 2. JS 3 実装（Findings / Crawl / Traffic）が同じ JSON 入力表で Python と完全一致。
     node_script = r"""
 const fs = require('fs');
 const vm = require('vm');
-const fCtx = { window: {}, document: {}, URL, URLSearchParams, console };
-fCtx.window = fCtx;
-vm.runInNewContext(fs.readFileSync('templates/ui/findings-module.js', 'utf8'), fCtx);
-const F = fCtx.VulixFindingsModule;
-
-const rawFinding = {
-  url: 'http://example.test/page?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok',
-  field_name: 'q',
-  check_type: 'xss',
-  evidence_type: 'dom',
-  payload: '<svg>',
-};
-const fid = F.getFindingId(rawFinding, 0);
-const hash = F.buildFindingHash('scan1', fid, {});
-const matched = F.findFindingById([rawFinding], fid);
-
-const cCtx = { window: {}, document: {}, URL, URLSearchParams, console };
-cCtx.window = cCtx;
-vm.runInNewContext(fs.readFileSync('templates/ui/crawl-module.js', 'utf8'), cCtx);
-const C = cCtx.VulixCrawlModule;
-
+const cases = JSON.parse(fs.readFileSync('tests/fixtures/link_redaction_cases.json', 'utf8'));
+function load(file, symbol) {
+  const c = { window: {}, document: {}, URL, URLSearchParams, console };
+  c.window = c;
+  vm.runInNewContext(fs.readFileSync('templates/ui/' + file, 'utf8'), c);
+  return c[symbol];
+}
+const F = load('findings-module.js', 'VulixFindingsModule');
+const C = load('crawl-module.js', 'VulixCrawlModule');
+const T = load('traffic-module.js', 'VulixTrafficModule');
+const results = cases.map((tc) => ({
+  id: tc.id,
+  findings: F.redactLinkUrl(tc.input),
+  crawl: C.redactLinkUrl(tc.input),
+  traffic: decodeURIComponent(T.buildCrawlLink('s', tc.input).split('&url=')[1]),
+}));
+const fA = { url: 'http://example.test/page?token=MARKER_A', field_name: 'q', check_type: 'xss', evidence_type: 'dom', payload: 'P' };
+const fB = { url: 'http://example.test/page?token=MARKER_B', field_name: 'q', check_type: 'xss', evidence_type: 'dom', payload: 'P' };
+const list = [fA, fB];
+const idA = F.getFindingId(fA, 0, list);
+const idB = F.getFindingId(fB, 1, list);
 console.log(JSON.stringify({
-  fid,
-  hash,
-  matched: matched === rawFinding,
-  fRel: F.buildFindingHash('scan1', 'f1', { url: '/submit?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok' }),
-  fProtoRel: F.buildFindingHash('scan1', 'f1', { url: '//user:MARKER_PASS_789@example.test/redir?session=MARKER_SESS_123&q=ok' }),
-  cRel: C.redactLinkUrl('/submit?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok'),
-  cProtoRel: C.redactLinkUrl('//user:MARKER_PASS_789@example.test/redir?session=MARKER_SESS_123&q=ok'),
+  results,
+  fallbackDistinct: idA !== idB,
+  fallbackNoSecret: !idA.includes('MARKER_A') && !idB.includes('MARKER_B'),
+  fallbackSecondResolves: F.findFindingById(list, idB) === fB,
 }));
 """
     proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
-    res = json.loads(proc.stdout)
-    assert res["matched"] is True
-    for key in ("fid", "hash", "fRel", "fProtoRel", "cRel", "cProtoRel"):
-        for m in markers:
-            assert m not in res[key], (key, res[key])
-    assert "%2Fsubmit%3Fsession%3D%3Credacted%3E%26token%3D%3Credacted%3E%26q%3Dok" in res["fRel"]
-    assert res["cRel"] == "/submit?session=<redacted>&token=<redacted>&q=ok"
-    assert "%2F%2F%3Credacted%3E%40example.test%2Fredir%3Fsession%3D%3Credacted%3E%26q%3Dok" in res["fProtoRel"]
-    assert res["cProtoRel"] == "//<redacted>@example.test/redir?session=<redacted>&q=ok"
+    js_out = json.loads(proc.stdout)
+    assert js_out["fallbackDistinct"] is True
+    assert js_out["fallbackNoSecret"] is True
+    assert js_out["fallbackSecondResolves"] is True
+    for case, got in zip(cases, js_out["results"]):
+        assert got["findings"] == case["expected"], (case, got)
+        assert got["crawl"] == case["expected"], (case, got)
+        assert got["traffic"] == case["expected"], (case, got)
 
-    # 伏せた findingKey でも context_chat の添付が解決する（行き先を壊さない）。
+    # 3. 秘密値だけ異なる 2 件の finding_ref 割り当て・明示 ID 重複・catalog/resolve の秘密非漏洩・曖昧別名拒否。
+    rows = [
+        {"url": "http://example.test/page?token=MARKER_A", "field_name": "q", "check_type": "xss", "evidence_type": "dom", "payload": "P", "severity": "high"},
+        {"url": "http://example.test/page?token=MARKER_B", "field_name": "q", "check_type": "xss", "evidence_type": "dom", "payload": "P", "severity": "low"},
+    ]
+    attached = attach_traffic_match_urls(rows)
+    ref_a, ref_b = attached[0]["finding_ref"], attached[1]["finding_ref"]
+    assert ref_a != ref_b and ref_b == f"{ref_a}-2"
+    assert "MARKER_A" not in ref_a and "MARKER_B" not in ref_b
+    # 明示 id 重複と -2 衝突でも一意
+    dup_refs = assign_finding_refs([{"id": "dup"}, {"id": "dup"}, {"id": "dup-2"}, {"id": "dup"}])
+    assert len(set(dup_refs)) == 4
+
+    scope = ContextScope(assessment_id="a1", scan_id="scan1")
     scan_data = {
         "scan_id": "scan1",
         "context": {"assessment_id": "a1", "scan_id": "scan1", "project_id": "default"},
-        "findings": [
-            {
-                "url": "http://example.test/page?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok",
-                "field_name": "q",
-                "check_type": "xss",
-                "evidence_type": "dom",
-                "payload": "<svg>",
-                "severity": "high",
-            }
-        ],
+        "findings": rows,
     }
-    resolved = resolve_context(
-        scope=ContextScope(assessment_id="a1", scan_id="scan1"),
-        selected_items=[{"kind": "finding", "item_id": res["fid"], "scan_id": "scan1", "assessment_id": "a1"}],
-        scan_data=scan_data,
-    )
-    assert len(resolved.items) == 1
-    assert resolved.items[0].missing is False
-    assert resolved.items[0].evidence_id.startswith("ev:finding:")
+    catalog = list_attachable_catalog(scope=scope, scan_data=scan_data)
+    assert [f["item_id"] for f in catalog["findings"]] == [ref_a, ref_b]
+    for item in catalog["findings"]:
+        assert "MARKER_A" not in item["ui_link"] and "MARKER_B" not in item["ui_link"]
+
+    res_a = resolve_context(scope=scope, selected_items=[{"kind": "finding", "item_id": ref_a, "scan_id": "scan1", "assessment_id": "a1"}], scan_data=scan_data)
+    res_b = resolve_context(scope=scope, selected_items=[{"kind": "finding", "item_id": ref_b, "scan_id": "scan1", "assessment_id": "a1"}], scan_data=scan_data)
+    assert res_a.items[0].evidence_id == f"ev:finding:{ref_a}"
+    assert res_b.items[0].evidence_id == f"ev:finding:{ref_b}"
+    assert "MARKER_A" not in res_a.items[0].ui_link and "MARKER_B" not in res_b.items[0].ui_link
+
+    # 曖昧な別名（2 件に当たる伏字 dedup キー）は黙って片方を選ばず ambiguous になる。
+    ambig_alias = _finding_dedup_key({**rows[0], "url": "http://example.test/page?token=<redacted>"})
+    res_ambig = resolve_context(scope=scope, selected_items=[{"kind": "finding", "item_id": ambig_alias, "scan_id": "scan1", "assessment_id": "a1"}], scan_data=scan_data)
+    assert res_ambig.items[0].missing is True
+    assert "ambiguous_finding_id" in res_ambig.items[0].missing_fields
+    assert "MARKER_A" not in res_ambig.items[0].label and "MARKER_B" not in res_ambig.items[0].label
+
+
+def test_e2e_secret_collision_findings_selection_attach_filter_reload_and_legacy_links(ui_harness: UIHarness):
+    """秘密値だけが異なる 2 件の Finding で選択・詳細・Advisor 添付・絞り込み・再読込・旧リンク・曖昧参照を Chromium で検証。"""
+    require_browser()
+    import urllib.parse
+    from wscan.traffic_reader import assign_finding_refs
+
+    scan_id = "scan_secret_collision_e2e"
+    rows = [
+        {
+            "url": "http://127.0.0.1:8000/page?token=MARKER_A",
+            "field_name": "q",
+            "check_type": "xss",
+            "evidence_type": "dom",
+            "payload": "MARKER_PAYLOAD",
+            "evidence": "EVIDENCE_ONLY_A",
+            "severity": "high",
+            "verification_state": "reproduced",
+        },
+        {
+            "url": "http://127.0.0.1:8000/page?token=MARKER_B",
+            "field_name": "q",
+            "check_type": "xss",
+            "evidence_type": "dom",
+            "payload": "MARKER_PAYLOAD",
+            "evidence": "EVIDENCE_ONLY_B",
+            "severity": "low",
+            "verification_state": "reproduced",
+        },
+    ]
+    ref_a, ref_b = assign_finding_refs(rows)
+    _seed_scan(ui_harness.output_dir, scan_id, findings=rows)
+    old_raw_b = "||".join(str(rows[1].get(k, "")) for k in ("url", "field_name", "check_type", "evidence_type", "payload"))
+    ambig_redacted = "||".join(["http://127.0.0.1:8000/page?token=<redacted>", "q", "xss", "dom", "MARKER_PAYLOAD"])
+
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    try:
+        # 1. 一覧表示: 2 件が別 ID、初期 active は 1 件のみ
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}", wait_until="domcontentloaded")
+        cards = page.locator("#findingsListContent .findings-list-card")
+        cards.nth(1).wait_for(state="visible")
+        assert cards.count() == 2
+        ids = cards.evaluate_all("(els) => els.map((e) => e.dataset.findingId)")
+        assert ids == [ref_a, ref_b]
+        assert page.locator("#findingsListContent .findings-list-card.active").count() == 1
+
+        # 2. 2 件目を選択: 詳細が B、hash が ref_b で秘密を含まない
+        cards.nth(1).click()
+        assert "EVIDENCE_ONLY_B" in page.locator("#findingsDetailContent").inner_text()
+        current_hash = urllib.parse.unquote(page.evaluate("location.hash"))
+        assert f"finding={ref_b}" in current_hash
+        assert "MARKER_B" not in current_hash and "MARKER_A" not in current_hash
+
+        # 3. Advisor 添付: 2 件目の ref_b が解決し、応答に秘密なし
+        attach_btn = page.locator("#findingsDetailContent .ctx-attach-btn")
+        attach_btn.wait_for(state="visible")
+        with page.expect_response(
+            lambda r: "/api/v1/context-chat/conversations/" in r.url and r.url.endswith("/context") and r.request.method == "PUT"
+        ) as resp_info:
+            attach_btn.click()
+        assert resp_info.value.status == 200
+        resolved_items = [it for it in resp_info.value.json()["resolved_context"]["items"] if it["kind"] == "finding"]
+        assert len(resolved_items) == 1
+        assert resolved_items[0]["missing"] is False
+        assert resolved_items[0]["evidence_id"] == f"ev:finding:{ref_b}"
+        assert "MARKER_B" not in (resolved_items[0].get("ui_link") or "")
+        page.locator("#ctxChatCloseBtn").click()
+
+        # 4. 絞り込み（high）: low の 2 件目選択中に対象外バナーが出る
+        page.locator("#filterSeverity").select_option("high")
+        page.locator(".findings-filtered-out-banner").wait_for(state="visible")
+        assert "EVIDENCE_ONLY_B" in page.locator("#findingsDetailContent").inner_text()
+
+        # 5. 再読み込み: ref_b のまま 2 件目が復元される
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding={urllib.parse.quote(ref_b, safe='')}", wait_until="domcontentloaded")
+        page.locator("#findingsDetailContent").wait_for(state="visible")
+        assert "EVIDENCE_ONLY_B" in page.locator("#findingsDetailContent").inner_text()
+
+        # 6. 旧 raw リンク: 2 件目を開き、hash を新 ref_b へ置き換える（秘密が hash から消える）
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding={urllib.parse.quote(old_raw_b, safe='')}", wait_until="domcontentloaded")
+        page.wait_for_function("(ref) => location.hash.includes('finding=' + ref)", arg=ref_b)
+        assert "EVIDENCE_ONLY_B" in page.locator("#findingsDetailContent").inner_text()
+        assert "MARKER_B" not in urllib.parse.unquote(page.evaluate("location.hash"))
+
+        # 7. 曖昧な別名（2 件に一致）: 黙って選ばず「特定できない」表示
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding={urllib.parse.quote(ambig_redacted, safe='')}", wait_until="domcontentloaded")
+        page.locator(".finding-not-found").wait_for(state="visible")
+        assert "特定できません" in page.locator(".finding-not-found").inner_text()
+
+        # 8. 存在しない raw 秘密 ID: 見つからない表示に秘密を出さない
+        missing_raw = "http://127.0.0.1:8000/nope?token=SECRET_NEVER_ECHO||q||xss||dom||P"
+        page.goto(f"{ui_harness.server_url}/app#/findings?scan={scan_id}&finding={urllib.parse.quote(missing_raw, safe='')}", wait_until="domcontentloaded")
+        page.locator(".finding-not-found").wait_for(state="visible")
+        assert "SECRET_NEVER_ECHO" not in page.locator(".finding-not-found").inner_text()
+
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()

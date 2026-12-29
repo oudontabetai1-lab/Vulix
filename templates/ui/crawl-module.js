@@ -19,26 +19,53 @@
   const SVG_NS = 'http://www.w3.org/2000/svg';
   const SENSITIVE_KEY_REGEX = /(?:^key$|(?:api|access|auth)[_-]?key|password|passwd|pwd|secret|token|cookie|session[_-]?id|csrf|xsrf|credentials?|signature|samlresponse|(?:^|[._-])(?:sid|sessid|jwt|sig|jsessionid|phpsessid|bearer)(?:$|[._-])|(?:^|[._-])(?:auth|authentication|authorization|session|otp|ticket)$)/i;
 
+  function safeDecodePercent(raw) {
+    try { return decodeURIComponent(raw); } catch (_) {}
+    return String(raw).replace(/%[0-9a-f]{2}/gi, function (hex) {
+      const code = parseInt(hex.slice(1), 16);
+      return code < 0x80 ? String.fromCharCode(code) : '\uFFFD';
+    });
+  }
+
+  function redactAuthorityUserinfo(url) {
+    const m = /^(https?:\/\/|\/\/)/i.exec(url);
+    if (!m) return url;
+    const prefixEnd = m[1].length;
+    const rest = url.slice(prefixEnd);
+    let authEnd = rest.length;
+    for (const sep of ['/', '?', '#']) {
+      const idx = rest.indexOf(sep);
+      if (idx !== -1 && idx < authEnd) authEnd = idx;
+    }
+    const authority = rest.slice(0, authEnd);
+    const at = authority.lastIndexOf('@');
+    if (at === -1) return url;
+    return url.slice(0, prefixEnd) + '<redacted>@' + authority.slice(at + 1) + rest.slice(authEnd);
+  }
+
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
-    if (!str || (!/^https?:\/\//i.test(str) && !str.startsWith('/'))) return str;
-    const url = str.replace(/(^|[^\w+.\-])((?:https?:)?\/\/)[^\s/?#@]+@/gi, '$1$2<redacted>@');
+    if (!str) return '';
+    const url = redactAuthorityUserinfo(str);
     const cut = url.search(/[?#]/);
     let before = cut === -1 ? url : url.slice(0, cut);
     let tail = cut === -1 ? '' : url.slice(cut);
-    const maskParam = function (match, sep, k) {
-      let decoded = k;
-      try { decoded = decodeURIComponent(k); } catch (_) {}
-      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
-        return sep + k + '=<redacted>';
-      }
-      return match;
+    const isSensitiveKey = function (k) {
+      if (SENSITIVE_KEY_REGEX.test(k)) return true;
+      const decoded = safeDecodePercent(k);
+      return decoded !== k && SENSITIVE_KEY_REGEX.test(decoded);
     };
     if (before.includes(';') || before.includes('&')) {
-      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
+      });
     }
     if (tail) {
-      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
+        if (isSensitiveKey(k)) return sep + k + '=<redacted>';
+        if (/^(?:https?:\/\/|\/\/)/i.test(v)) return sep + k + '=' + redactAuthorityUserinfo(v);
+        return match;
+      });
     }
     return before + tail;
   }

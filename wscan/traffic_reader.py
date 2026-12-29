@@ -17,12 +17,13 @@ from __future__ import annotations
 import collections
 from . import output_masks
 import datetime
+import hashlib
 import json
 import logging
 import os
 from pathlib import Path
 import re
-from typing import Any, Iterable, Mapping, Optional
+from typing import Any, Iterable, Mapping, Optional, Sequence
 import urllib.parse
 
 from wscan import url_scope
@@ -60,7 +61,7 @@ _RE_LINK_SENSITIVE_KEY = re.compile(
 )
 _RE_LINK_TAIL_SPLIT = re.compile(r"[?#]")
 _RE_LINK_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+@", re.IGNORECASE)
-_RE_PROTO_REL_USERINFO = re.compile(r"^(//)[^\s/?#@]+@")
+_RE_AUTHORITY_PREFIX = re.compile(r"^(https?://|//)", re.IGNORECASE)
 _RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
@@ -368,16 +369,31 @@ def _is_link_sensitive_key(raw_key: str) -> bool:
         return False
     if _RE_LINK_SENSITIVE_KEY.search(raw_key):
         return True
-    decoded = urllib.parse.unquote(raw_key)
+    decoded = urllib.parse.unquote(raw_key, errors="replace")
     return decoded != raw_key and bool(_RE_LINK_SENSITIVE_KEY.search(decoded))
 
 
+def _redact_authority_userinfo(url: str) -> str:
+    """http(s):// または // で始まる URL の authority 内の最後の @ まで全体を伏せる（path/query/fragment の @ は不変）。"""
+    m = _RE_AUTHORITY_PREFIX.match(url)
+    if not m:
+        return url
+    prefix_end = m.end()
+    rest = url[prefix_end:]
+    cut = [i for i in (rest.find("/"), rest.find("?"), rest.find("#")) if i != -1]
+    auth_end = min(cut) if cut else len(rest)
+    authority = rest[:auth_end]
+    at = authority.rfind("@")
+    if at == -1:
+        return url
+    return url[:prefix_end] + f"{url_scope.REDACTED}@" + authority[at + 1:] + rest[auth_end:]
+
+
 def _redact_link_url_params(url: str) -> str:
-    """URL を最初の ? または # で分割し、入れ子を含む userinfo・path の ;/& パラメータ・query/fragment の機微値を画面と同一規則で伏せる。"""
+    """URL を最初の ? または # で分割し、authority 全体の userinfo・入れ子 URL・path の ;/& パラメータ・query/fragment の機微値を画面と同一規則で伏せる。"""
     if not url:
         return url
-    url = _RE_LINK_USERINFO.sub(r"\1<redacted>@", url)
-    url = _RE_PROTO_REL_USERINFO.sub(r"\1<redacted>@", url)
+    url = _redact_authority_userinfo(url)
     split_m = _RE_LINK_TAIL_SPLIT.search(url)
     before = url[:split_m.start()] if split_m else url
     tail = url[split_m.start():] if split_m else ""
@@ -387,10 +403,15 @@ def _redact_link_url_params(url: str) -> str:
             before,
         )
     if tail:
-        tail = _RE_LINK_TAIL_PARAM.sub(
-            lambda m: f"{m.group(1)}{m.group(2)}={url_scope.REDACTED}" if _is_link_sensitive_key(m.group(2)) else m.group(0),
-            tail,
-        )
+        def _mask_tail(m: re.Match) -> str:
+            sep, key, val = m.group(1), m.group(2), m.group(3)
+            if _is_link_sensitive_key(key):
+                return f"{sep}{key}={url_scope.REDACTED}"
+            if _RE_AUTHORITY_PREFIX.match(val):
+                return f"{sep}{key}={_redact_authority_userinfo(val)}"
+            return m.group(0)
+
+        tail = _RE_LINK_TAIL_PARAM.sub(_mask_tail, tail)
     return before + tail
 
 
@@ -426,13 +447,67 @@ def traffic_match_url(raw_url: Any) -> str:
     return _redact_link_url_params(output_masks.mask(url_scope.redact_url(text)))
 
 
+def redacted_finding_dedup_key(finding: Mapping[str, Any]) -> str:
+    """秘密値を除いた URL で Finding の dedup キーを作る（純粋。ハッシュ入力に秘密を入れない）。"""
+    base = [
+        traffic_match_url(finding.get("url")),
+        str(finding.get("field_name") or ""),
+        str(finding.get("check_type") or ""),
+        str(finding.get("evidence_type") or ""),
+        str(finding.get("payload") or ""),
+    ]
+    if finding.get("injection_location") == "json_body":
+        base.append(json.dumps(finding.get("injection_method"), ensure_ascii=False))
+        base.append(json.dumps(finding.get("injection_pointer"), ensure_ascii=False))
+    return "||".join(base)
+
+
+def finding_base_ref(finding: Mapping[str, Any], index: int = 0) -> str:
+    """単一 Finding の基準識別子を返す（純粋）。明示 id が無ければ伏字後 dedup の sha256 先頭 16 桁。"""
+    for key in ("id", "finding_id"):
+        val = finding.get(key)
+        if val is not None and str(val).strip():
+            return str(val).strip()
+    dedup = redacted_finding_dedup_key(finding)
+    if dedup.replace("|", ""):
+        digest = hashlib.sha256(dedup.encode("utf-8", errors="replace")).hexdigest()[:16]
+        return f"finding_{digest}"
+    return f"finding_{index}"
+
+
+def assign_finding_refs(findings: Sequence[Any]) -> list[str]:
+    """Finding 一覧の各要素へ一意・安定・秘密非含有の finding_ref を割り当てる（純粋）。
+
+    同じ基準識別子が 2 件以上現れた場合は一覧の順で ``-2``, ``-3`` ... を付け、
+    既出の明示 id や別名とも衝突しないようにする。
+    """
+    used: set[str] = set()
+    refs: list[str] = []
+    for idx, item in enumerate(findings):
+        if not isinstance(item, Mapping):
+            base = f"finding_{idx}"
+        else:
+            base = finding_base_ref(item, idx)
+        candidate = base
+        suffix = 2
+        while candidate in used:
+            candidate = f"{base}-{suffix}"
+            suffix += 1
+        used.add(candidate)
+        refs.append(candidate)
+    return refs
+
+
 def attach_traffic_match_urls(findings: Iterable[Any]) -> list[Any]:
-    """findings 応答の各項目へ照合用 URL（traffic_match_url）を非破壊で付与する。"""
+    """findings 応答の各項目へ照合用 URL（traffic_match_url）と共通識別子（finding_ref）を非破壊で付与する。"""
+    items = list(findings)
+    refs = assign_finding_refs(items)
     out: list[Any] = []
-    for item in findings:
+    for item, ref in zip(items, refs):
         if isinstance(item, Mapping):
             copied = dict(item)
             copied["traffic_match_url"] = traffic_match_url(item.get("url"))
+            copied["finding_ref"] = ref
             out.append(copied)
         else:
             out.append(item)

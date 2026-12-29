@@ -180,11 +180,13 @@ def _finding_dedup_key(finding: Mapping[str, Any]) -> str:
 
 
 def canonical_finding_id(finding: Mapping[str, Any], index: int = 0) -> str:
-    """Findings 画面と同じ優先順で Finding ID を解決する（純粋）。"""
-    for key in ("id", "finding_id"):
-        val = finding.get(key)
-        if val is not None and str(val).strip():
-            return str(val).strip()
+    """Finding の共通基準識別子を返す（純粋・秘密非含有。traffic_reader.finding_base_ref に委譲）。"""
+    from wscan.traffic_reader import finding_base_ref
+    return finding_base_ref(finding, index)
+
+
+def _legacy_raw_finding_digest_id(finding: Mapping[str, Any], index: int = 0) -> str:
+    """旧版（raw dedup 由来 sha256）の読み取り専用互換別名。応答やリンクへは出さない。"""
     dedup = _finding_dedup_key(finding)
     if dedup.replace("|", ""):
         digest = hashlib.sha256(dedup.encode("utf-8", errors="replace")).hexdigest()[:16]
@@ -639,33 +641,42 @@ def _index_scan_catalog(
 
     # 3. Findings
     findings_map: dict[str, dict[str, Any]] = {}
+    ambiguous_finding_ids: set[str] = set()
     findings_list: list[dict[str, Any]] = []
     raw_findings = scan_data.get("findings") or []
     if isinstance(raw_findings, Sequence):
-        for idx, raw_f in enumerate(raw_findings):
-            if not isinstance(raw_f, Mapping):
-                continue
-            fid = canonical_finding_id(raw_f, idx)
+        from wscan.traffic_reader import assign_finding_refs, redacted_finding_dedup_key
+        valid_findings = [(idx, raw_f) for idx, raw_f in enumerate(raw_findings) if isinstance(raw_f, Mapping)]
+        assigned_refs = assign_finding_refs([rf for _, rf in valid_findings])
+        alias_hits: dict[str, list[dict[str, Any]]] = {}
+        for (idx, raw_f), fid in zip(valid_findings, assigned_refs):
             dedup = _finding_dedup_key(raw_f)
-            raw_u = str(raw_f.get("url") or "")
-            redacted_dedup = ""
-            if raw_u:
-                from wscan.traffic_reader import _redact_link_url_params
-                redacted_u = _redact_link_url_params(url_scope.redact_url(raw_u))
-                if redacted_u != raw_u:
-                    redacted_dedup = _finding_dedup_key({**raw_f, "url": redacted_u})
+            redacted_dedup = redacted_finding_dedup_key(raw_f)
+            legacy_digest = _legacy_raw_finding_digest_id(raw_f, idx)
             rec = {"id": fid, "finding": raw_f, "index": idx, "dedup": dedup}
             findings_list.append(rec)
+            # 正規の finding_ref は最優先かつ一意。
+            findings_map[fid] = rec
             for alias in (
-                fid,
-                str(raw_f.get("id") or ""),
-                str(raw_f.get("finding_id") or ""),
+                str(raw_f.get("id") or "").strip(),
+                str(raw_f.get("finding_id") or "").strip(),
                 dedup,
                 redacted_dedup,
+                legacy_digest,
                 f"finding_{idx}",
             ):
-                if alias:
-                    findings_map[alias] = rec
+                if alias and alias != fid:
+                    bucket = alias_hits.setdefault(alias, [])
+                    if rec not in bucket:
+                        bucket.append(rec)
+        # 読み取り専用の互換別名は、1 件に一意に定まる場合だけ採用し、複数衝突は ambiguous として記録する。
+        for alias, recs in alias_hits.items():
+            if alias in findings_map:
+                continue
+            if len(recs) == 1:
+                findings_map[alias] = recs[0]
+            elif len(recs) > 1:
+                ambiguous_finding_ids.add(alias)
 
     # 4. Passive Alerts
     alerts_map: dict[str, dict[str, Any]] = {}
@@ -688,6 +699,7 @@ def _index_scan_catalog(
         "pages_map": pages_map,
         "pages_list": pages_list,
         "findings_map": findings_map,
+        "ambiguous_finding_ids": ambiguous_finding_ids,
         "findings_list": findings_list,
         "alerts_map": alerts_map,
         "alerts_list": alerts_list,
@@ -786,10 +798,7 @@ def list_attachable_catalog(
             "freshness": fresh,
             "freshness_reason": reason,
             "missing_fields": [] if f.get("evidence") else ["evidence_summary_missing"],
-            "ui_link": _build_detail_ui_link(
-                "finding", scope.scan_id, rec["id"], url=url,
-                raw_finding_id=str(f.get("id") or f.get("finding_id") or rec["dedup"] or rec["id"]),
-            ),
+            "ui_link": _build_detail_ui_link("finding", scope.scan_id, rec["id"], url=url),
         })
 
     alert_items = []
@@ -1239,21 +1248,38 @@ def _resolve_single_item(
         )
 
     if kind == "finding":
+        if item_id in idx.get("ambiguous_finding_ids", ()):
+            fresh, reason = _derive_item_freshness(kind="finding", scan_status=scan_status, missing=True)
+            safe_ref = _safe_redact_str(item_id, max_len=120)
+            return ResolvedContextItem(
+                evidence_id=f"{ev_id_prefix}ambiguous",
+                kind="finding",
+                item_id=safe_ref,
+                label="Finding (特定できない参照)",
+                assessment_id=scope.assessment_id,
+                scan_id=scope.scan_id,
+                freshness=fresh,
+                freshness_reason=reason,
+                missing=True,
+                missing_fields=("ambiguous_finding_id",),
+                ui_link="",
+            )
         rec = idx["findings_map"].get(item_id)
         if rec is None:
             fresh, reason = _derive_item_freshness(kind="finding", scan_status=scan_status, missing=True)
+            safe_ref = _safe_redact_str(item_id, max_len=120)
             return ResolvedContextItem(
-                evidence_id=f"{ev_id_prefix}{item_id}",
+                evidence_id=f"{ev_id_prefix}{safe_ref}",
                 kind="finding",
-                item_id=item_id,
-                label=f"Finding {item_id} (欠損)",
+                item_id=safe_ref,
+                label=f"Finding {safe_ref} (欠損)",
                 assessment_id=scope.assessment_id,
                 scan_id=scope.scan_id,
                 freshness=fresh,
                 freshness_reason=reason,
                 missing=True,
                 missing_fields=("item_not_found",),
-                ui_link=_build_detail_ui_link("finding", scope.scan_id, item_id),
+                ui_link="",
             )
         rid = rec["id"]
         raw_f = rec["finding"]
@@ -1290,7 +1316,6 @@ def _resolve_single_item(
             "cwe": _safe_redact_str(redacted_f.get("cwe") or "", max_len=40),
         }
         summary, trunc, char_len = _truncate_summary_to_budget(summary_raw, max_item_chars)
-        raw_fid = str(raw_f.get("id") or raw_f.get("finding_id") or rec["dedup"] or rid)
         return ResolvedContextItem(
             evidence_id=f"ev:finding:{rid}",
             kind="finding",
@@ -1305,7 +1330,7 @@ def _resolve_single_item(
             missing=False,
             missing_fields=tuple(missing_fields),
             truncated=trunc,
-            ui_link=_build_detail_ui_link("finding", scope.scan_id, rid, url=safe_url, raw_finding_id=raw_fid),
+            ui_link=_build_detail_ui_link("finding", scope.scan_id, rid, url=safe_url),
             summary=summary,
             injection_signals=tuple(raw_signals),
             char_count=char_len,

@@ -1,0 +1,67 @@
+[
+  {
+    "id": "root_relative_session",
+    "input": "/path?session=MARKER&q=ok",
+    "expected": "/path?session=<redacted>&q=ok"
+  },
+  {
+    "id": "proto_relative_userinfo_and_token",
+    "input": "//user:MARKER@host.test/path?token=MARKER&q=ok",
+    "expected": "//<redacted>@host.test/path?token=<redacted>&q=ok"
+  },
+  {
+    "id": "relative_child_token",
+    "input": "child?token=MARKER&q=ok",
+    "expected": "child?token=<redacted>&q=ok"
+  },
+  {
+    "id": "query_only_token",
+    "input": "?token=MARKER&q=ok",
+    "expected": "?token=<redacted>&q=ok"
+  },
+  {
+    "id": "path_matrix_params",
+    "input": "/path;session=MARKER/x&token=MARKER?q=ok",
+    "expected": "/path;session=<redacted>/x&token=<redacted>?q=ok"
+  },
+  {
+    "id": "percent_encoded_key",
+    "input": "/path?%74oken=MARKER&q=ok",
+    "expected": "/path?%74oken=<redacted>&q=ok"
+  },
+  {
+    "id": "percent_encoded_key_with_invalid_utf8",
+    "input": "/path?%74oken%FF=MARKER&q=ok",
+    "expected": "/path?%74oken%FF=<redacted>&q=ok"
+  },
+  {
+    "id": "proto_relative_multi_at_userinfo",
+    "input": "//user:first@second:MARKER@host.test/path?q=ok",
+    "expected": "//<redacted>@host.test/path?q=ok"
+  },
+  {
+    "id": "absolute_multi_at_userinfo",
+    "input": "http://user:first@second:MARKER@host.test/path?q=ok",
+    "expected": "http://<redacted>@host.test/path?q=ok"
+  },
+  {
+    "id": "absolute_at_in_path_and_query_preserved",
+    "input": "http://host.test/@user/profile?email=a@b.test&q=ok",
+    "expected": "http://host.test/@user/profile?email=a@b.test&q=ok"
+  },
+  {
+    "id": "relative_nested_proto_relative_userinfo",
+    "input": "/path?next=//user:MARKER@host.test/child&q=ok",
+    "expected": "/path?next=//<redacted>@host.test/child&q=ok"
+  },
+  {
+    "id": "absolute_nested_proto_relative_userinfo",
+    "input": "http://host.test/path?next=//user:MARKER@host.test/child&q=ok",
+    "expected": "http://host.test/path?next=//<redacted>@host.test/child&q=ok"
+  },
+  {
+    "id": "non_sensitive_params_preserved",
+    "input": "/keep/path;sort=MARKER/x&category=MARKER?q=ok",
+    "expected": "/keep/path;sort=MARKER/x&category=MARKER?q=ok"
+  }
+]

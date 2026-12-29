@@ -71,10 +71,55 @@
     return before + tail;
   }
 
+  function safeDecodePercent(raw) {
+    try { return decodeURIComponent(raw); } catch (_) {}
+    return String(raw).replace(/%[0-9a-f]{2}/gi, function (hex) {
+      const code = parseInt(hex.slice(1), 16);
+      return code < 0x80 ? String.fromCharCode(code) : '\uFFFD';
+    });
+  }
+
+  function redactAuthorityUserinfo(url) {
+    const m = /^(https?:\/\/|\/\/)/i.exec(url);
+    if (!m) return url;
+    const prefixEnd = m[1].length;
+    const rest = url.slice(prefixEnd);
+    let authEnd = rest.length;
+    for (const sep of ['/', '?', '#']) {
+      const idx = rest.indexOf(sep);
+      if (idx !== -1 && idx < authEnd) authEnd = idx;
+    }
+    const authority = rest.slice(0, authEnd);
+    const at = authority.lastIndexOf('@');
+    if (at === -1) return url;
+    return url.slice(0, prefixEnd) + '<redacted>@' + authority.slice(at + 1) + rest.slice(authEnd);
+  }
+
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
     if (!str) return '';
-    return /^https?:\/\//i.test(str) ? redactDisplayUrl(str) : str;
+    const url = redactAuthorityUserinfo(str);
+    const cut = url.search(/[?#]/);
+    let before = cut === -1 ? url : url.slice(0, cut);
+    let tail = cut === -1 ? '' : url.slice(cut);
+    const isSensitiveKey = function (k) {
+      if (SENSITIVE_KEY_REGEX.test(k)) return true;
+      const decoded = safeDecodePercent(k);
+      return decoded !== k && SENSITIVE_KEY_REGEX.test(decoded);
+    };
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, function (match, sep, k) {
+        return isSensitiveKey(k) ? sep + k + '=<redacted>' : match;
+      });
+    }
+    if (tail) {
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, function (match, sep, k, v) {
+        if (isSensitiveKey(k)) return sep + k + '=<redacted>';
+        if (/^(?:https?:\/\/|\/\/)/i.test(v)) return sep + k + '=' + redactAuthorityUserinfo(v);
+        return match;
+      });
+    }
+    return before + tail;
   }
 
   function redactDisplayText(raw) {

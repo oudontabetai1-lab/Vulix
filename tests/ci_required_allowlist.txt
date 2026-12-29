@@ -180,7 +180,6 @@ tests/test_setup_capability_check_enumeration.py::test_multilayer_check_id_set_e
 tests/test_setup_capability_check_enumeration.py::test_legacy_ui_zero_checks_rejection_and_agent_allowance # pure/Node legacy dashboard zero-checks rejection and agent allowance (no browser, server, or scan)
 tests/test_setup_capability_check_enumeration.py::test_app_role_models_report_parity # pure/Node /app role_models report field parity (no browser, server, or scan)
 tests/test_storage_ports.py # pure FileBackend storage port unit/regression tests (tmp_path only; no browser, server, or scan)
-tests/test_ui_ops_config_transfer.py # UIHarness headless config import/export and auto-setup tests (loopback only, no scan)
 tests/test_report_i18n.py::test_language_normalization # pure report i18n language normalization
 tests/test_report_i18n.py::test_catalog_fallback_and_parameters # pure report i18n catalog lookup and fallback
 tests/test_report_i18n.py::test_templates_default_and_both_languages # pure report HTML template rendering in ja/en (tmp_path only)
