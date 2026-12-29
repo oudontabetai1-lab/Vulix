@@ -31,7 +31,13 @@
 
   function redactDisplayUrl(raw) {
     if (!raw || typeof raw !== 'string') return raw || '';
-    return redactLinkUrl(raw);
+    const str = raw.trim();
+    if (!str) return '';
+    // http(s):// でも / 始まりの相対 URL でもなく @ を含む値は、資格情報を含む形を残さないよう [redacted-url] にする。
+    if (str.includes('@') && !/^https?:\/\//i.test(str) && !str.startsWith('/')) {
+      return '[redacted-url]';
+    }
+    return redactLinkUrl(str);
   }
 
   /**

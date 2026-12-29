@@ -1834,17 +1834,24 @@ const C = require('./templates/ui/crawl-module.js');
 const okNode = { id: 'p1', kind: 'page', url: 'http://127.0.0.1:9/a?session=abc' };
 const brNode = { id: 'p2', kind: 'page', url: '[redacted-url]' };
 const rawBrNode = { id: 'p3', kind: 'page', url: 'http:////u:M@h.test/x' };
+const proseLabels = ['//TODO: ask bob@x', '//redacted @ comment', 'Login?session=1', 'tab?sid=abc'];
+const brokenLabels = ['http:////u:M1@h.test/x', 'ftp:///u:M2 x@h.test', 'ws:M3@h.test/p', '\\\\M4@h.test/p', '////u:M5@x.test', 'ｈttp://u:M6@x.test', '/p?next=//u:M7@x.test'];
 console.log(JSON.stringify({
   okDetail: C.formatNodeDetail(okNode),
   okActions: C.resolveCrawlNodeActions(okNode, { scanId: 's1' }),
   brDetail: C.formatNodeDetail(brNode),
   brActions: C.resolveCrawlNodeActions(brNode, { scanId: 's1' }),
   rawBrActions: C.resolveCrawlNodeActions(rawBrNode, { scanId: 's1' }),
+  prose: proseLabels.map((l) => C.formatNodeDetail({ id: 'p', kind: 'page', url: 'http://h.test/', label: l }).label),
+  brokenLbl: brokenLabels.map((l) => C.formatNodeDetail({ id: 'p', kind: 'page', url: 'http://h.test/', label: l }).label),
 }));
 """
     out = json.loads(subprocess.run(["node", "-e", script], cwd=str(ROOT), capture_output=True, text=True, check=True).stdout)
     assert out["okDetail"]["url"] == "http://127.0.0.1:9/a?session=<redacted>"
     assert out["okDetail"]["openHref"] == "http://127.0.0.1:9/a?session=abc"
+    assert out["prose"] == ["//TODO: ask bob@x", "//redacted @ comment", "Login?session=1", "tab?sid=abc"]
+    for idx, val in enumerate(out["brokenLbl"], start=1):
+        assert f"M{idx}" not in val, (idx, val)
     ok_open = next(a for a in out["okActions"] if a["id"] == "open_browser")
     assert ok_open["enabled"] is True and ok_open["url"] == "http://127.0.0.1:9/a?session=abc"
     for key in ("brActions", "rawBrActions"):
@@ -1903,6 +1910,19 @@ def test_e2e_report_sitemap_draws_colliding_and_cyclic_graphs(tmp_path: Path):
                     timeout=5000,
                 )
                 assert errs == [], (name, errs)
+                if name == "token_parent_child":
+                    page.locator("#rpt-sm-vp > g").nth(1).click()
+                    href = page.locator("#rpt-sm-pop a").get_attribute("href")
+                    assert href == f"{base}/a?token=<redacted>", href
+                    page.locator("#rpt-sm-vp > g").nth(2).click()
+                    href2 = page.locator("#rpt-sm-pop a").get_attribute("href")
+                    assert href2 == f"{base}/a?token=<redacted>", href2
+                elif name == "broken_parent_child":
+                    page.locator("#rpt-sm-vp > g").nth(1).click()
+                    assert page.locator("#rpt-sm-pop").is_visible()
+                    assert page.locator("#rpt-sm-pop a").count() == 0
+                    page.locator("#rpt-sm-vp > g").nth(2).click()
+                    assert page.locator("#rpt-sm-pop a").count() == 0
                 ctx.close()
         finally:
             br.close()
@@ -1939,11 +1959,15 @@ const broken = [
   'ftp:///u:MARKER_B8 x@h.test',
   'javascript:alert(1)',
 ];
+const nonHttpAt = ['u:MARKER_NH1@host', 'MARKER_NH2@host', 'ssh:MARKER_NH3@h', 'file:MARKER_NH4@h', 'http:u:MARKER_NH5@h'];
+const relAt = ['/users/a@b.test', '/p?email=a@b.test'];
 const openOf = (u) => F.resolveFindingActions({ url: u }, { scanId: 's1' }).find((a) => a.id === 'open_browser');
 console.log(JSON.stringify({
   wf: wellFormedNoUserinfo.map((u) => ({ u, disp: F.redactDisplayUrl(u), link: C.redactLinkUrl(u), ob: openOf(u) })),
   ui: withUserinfo.map(([u, exp]) => ({ u, exp, disp: F.redactDisplayUrl(u), link: C.redactLinkUrl(u), ob: openOf(u) })),
   br: broken.map((u) => ({ u, disp: F.redactDisplayUrl(u), link: C.redactLinkUrl(u), ob: openOf(u) })),
+  nh: nonHttpAt.map((u) => ({ u, disp: F.redactDisplayUrl(u), ob: openOf(u) })),
+  rel: relAt.map((u) => ({ u, disp: F.redactDisplayUrl(u) })),
 }));
 """
     out = json.loads(subprocess.run(["node", "-e", script], cwd=str(ROOT), capture_output=True, text=True, check=True).stdout)
@@ -1959,6 +1983,11 @@ console.log(JSON.stringify({
         assert row["disp"] == row["link"]
         assert "MARKER_" not in row["disp"]
         assert row["ob"]["enabled"] is False and row["ob"]["url"] is None
+    for row in out["nh"]:
+        assert row["disp"] == "[redacted-url]", row
+        assert row["ob"]["enabled"] is False and row["ob"]["url"] is None
+    for row in out["rel"]:
+        assert row["disp"] == row["u"], row
 
 
 def test_e2e_findings_card_detail_and_external_open_link_f9(ui_harness: UIHarness):

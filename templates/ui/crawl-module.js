@@ -115,6 +115,21 @@
     return mayKeepUserinfo(str, result) ? '[redacted-url]' : result;
   }
 
+  // サーバー側 _redact_graph_text_or_url と同じ規則で、URL の形をしたラベルだけ redactLinkUrl を通す。
+  // //TODO: ask bob@x や Login?session=1 などの通常ラベルは過剰に伏せない。
+  const NODE_LABEL_URL_RE = /^(?:(?:https?|ftp|wss?):[/\\]+|(?:https?|ftp|wss?):[^\s/\\?#]+@|[/\\]{2,}[^\s/\\?#]+@)/i;
+
+  function redactNodeLabel(raw) {
+    const str = String(raw == null ? '' : raw);
+    const trimmed = str.trim();
+    if (!trimmed) return '';
+    if (NODE_LABEL_URL_RE.test(trimmed)) return redactLinkUrl(str);
+    if (str.includes('@') && (str.includes('://') || /[?&#;=,\s]\/\//.test(str))) {
+      return redactLinkUrl(str);
+    }
+    return str;
+  }
+
   const SOURCE_LABELS = { http_crawler: 'HTTP Crawler', browser_crawler: '決定論的 Browser Crawler',
     llm_browser_agent: 'LLM Browser Agent', manual_observation: '手動観測', unknown: '発見元不明' };
 
@@ -482,7 +497,7 @@
     const url = redactLinkUrl(rawUrl);
     const isBrokenUrl = !rawUrl || url === '[redacted-url]';
     const openHref = (!isBrokenUrl && /^https?:\/\//i.test(rawUrl)) ? rawUrl : null;
-    const label = redactLinkUrl(node.label || rawUrl || id) || id;
+    const label = node.label ? redactNodeLabel(node.label) : (url || id);
     const parentId = node.parent_id ? String(node.parent_id) : null;
 
     const actions = Array.isArray(node.actions) ? node.actions.filter((a) => a && typeof a === 'object') : [];
@@ -1750,12 +1765,15 @@
 
       // Render nodes
       layout.nodes.forEach((n) => {
-        const displayLabel = redactLinkUrl(String(n.original?.metadata?.state_key || n.label || n.url || n.id)) || String(n.id);
+        const displayLabel = (n.original?.metadata?.state_key || n.label)
+          ? redactNodeLabel(n.original?.metadata?.state_key || n.label)
+          : (redactLinkUrl(n.url || '') || String(n.id));
+        const ariaLabel = n.label ? redactNodeLabel(n.label) : String(n.id);
         const g = createSvgElement('g', {
           transform: `translate(${n.x},${n.y})`,
           class: `crawl-svg-node ${selectedNodeId === n.id ? 'selected' : ''}`,
           'data-id': n.id,
-          'tabindex': '0', 'role': 'button', 'aria-label': redactLinkUrl(String(n.label || n.id)) || String(n.id),
+          'tabindex': '0', 'role': 'button', 'aria-label': ariaLabel || String(n.id),
         }, doc);
 
         const kindClass = KIND_CLASSES[n.kind] || KIND_CLASSES.unknown;
@@ -1876,7 +1894,7 @@
         row.setAttribute('tabindex', '-1');
         row.setAttribute('role', 'treeitem');
         row.setAttribute('aria-selected', selectedNodeId === n.id ? 'true' : 'false');
-        const safeTreeLabel = redactLinkUrl(String(n.label || n.url || n.id)) || String(n.id);
+        const safeTreeLabel = (n.label ? redactNodeLabel(n.label) : redactLinkUrl(String(n.url || ''))) || String(n.id);
         row.setAttribute('aria-label', safeTreeLabel);
 
         const dot = doc.createElement('span');
@@ -2031,8 +2049,8 @@
         tr.setAttribute('data-node-id', String(n.id));
         tr.setAttribute('tabindex', '-1');
         tr.setAttribute('role', 'button');
-        const safeListLabel = redactLinkUrl(String(n.label || n.url || n.id)) || String(n.id);
         const safeListUrl = redactLinkUrl(String(n.url || ''));
+        const safeListLabel = (n.label ? redactNodeLabel(n.label) : safeListUrl) || String(n.id);
         tr.setAttribute('aria-label', `${safeListLabel} の詳細`);
 
         // Kind

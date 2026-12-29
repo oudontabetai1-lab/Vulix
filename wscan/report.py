@@ -316,13 +316,28 @@ def _js_str(s: str) -> str:
     return "'" + _js_str_body(s) + "'"
 
 
-def _render_sitemap_js(t) -> str:
+def _render_sitemap_js(t, *, use_node_href: bool = False) -> str:
     """サイトマップ JS の ``@@key@@`` を言語別文言で置換する。"""
-    return re.sub(
+    js = re.sub(
         r"@@(\w+)@@",
         lambda m: _js_str_body(t(f"report.sitemap.js.{m.group(1)}")),
         _RPT_SITEMAP_JS,
     )
+    if use_node_href:
+        # 番号付き表示名や壊れた URL を含む図だけ、リンク先を番号無しの伏せ字 URL（壊れた URL はリンク無し）にする。
+        open_this = _js_str_body(t("report.sitemap.js.open_this_page"))
+        open_page = _js_str_body(t("report.sitemap.js.open_page"))
+        js = js.replace(
+            f"""h += '<br><a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">{open_this}</a></div>';""",
+            f"""var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<br><a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">{open_this}</a>' : '') + '</div>';""",
+            1,
+        )
+        js = js.replace(
+            f"""h += '<a href="' + esc(n.url) + '" target="_blank" style="color:#58a6ff">{open_page}</a></div>';""",
+            f"""var _u = ('href' in n) ? n.href : n.url; h += (_u ? '<a href="' + esc(_u) + '" target="_blank" style="color:#58a6ff">{open_page}</a>' : '') + '</div>';""",
+            1,
+        )
+    return js
 
 
 SEVERITY_ORDER ={"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -1292,12 +1307,15 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         }
 
         nodes = []
+        use_node_href = False
         for url, info in page_graph.items():
             findings = int(url_finding_counts.get(url, 0))
             raw_parent = info.get("parent") or ""
             parent_name = names[raw_parent] if raw_parent in names else _safe_graph_url(raw_parent)
-            nodes.append({
-                "url": names[url],
+            safe_url = _safe_graph_url(url)
+            shown = names[url]
+            node = {
+                "url": shown,
                 "parent": parent_name,
                 "depth": int(info.get("depth", 0) or 0),
                 "forms": int(info.get("forms", 0) or 0),
@@ -1307,20 +1325,33 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
                 "status": "vuln" if findings > 0 else "done",
                 "via": info.get("via") or None,
                 "shot": info.get("screenshot_b64") or "",
-            })
-        # 自参照・循環する親があると図の JS が再帰・while で止まるため、閉路を作る parent だけ切る。
-        parent_by_url = {n["url"]: n["parent"] for n in nodes}
+            }
+            # 壊れた URL はリンクなし、番号付きで区別した URL は番号無しの伏せ字 URL をリンク先にする。
+            if safe_url == "[redacted-url]":
+                node["href"] = ""
+                use_node_href = True
+            elif shown != safe_url:
+                node["href"] = safe_url
+                use_node_href = True
+            nodes.append(node)
+        # 自参照・循環する親があると図の JS が再帰・while で止まるため、閉路を作る parent だけ O(n) で切る。
+        # state: 0=未確認, 1=探索中, 2=確認済み。閉路へ入る尾のノードの親は維持する。
+        by_url = {n["url"]: n for n in nodes}
+        state: dict[str, int] = {}
         for n in nodes:
             u = n["url"]
-            seen = {u}
-            cur = n["parent"]
-            while cur and cur in parent_by_url:
-                if cur in seen:
-                    n["parent"] = ""
-                    parent_by_url[u] = ""
-                    break
-                seen.add(cur)
-                cur = parent_by_url[cur]
+            if state.get(u, 0) == 2:
+                continue
+            path: list[str] = []
+            cur = u
+            while cur and cur in by_url and state.get(cur, 0) == 0:
+                state[cur] = 1
+                path.append(cur)
+                cur = by_url[cur]["parent"]
+            if cur and state.get(cur, 0) == 1:
+                by_url[path[-1]]["parent"] = ""
+            for v in path:
+                state[v] = 2
         vuln_count = sum(1 for n in nodes if n["status"] == "vuln")
         done_count = len(nodes) - vuln_count
         # Serialize for an HTML <script> context: escape characters that could break out
@@ -1344,7 +1375,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
                 label_html = self._escape(shown)
             else:
                 label_html = (
-                    f'<a href="{self._escape(shown)}" target="_blank" style="color:inherit">'
+                    f'<a href="{self._escape(safe_url)}" target="_blank" style="color:inherit">'
                     f'{self._escape(shown)}</a>'
                 )
             return (
@@ -1406,7 +1437,7 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         </style>
         <script>"""
         data_js = f"\nvar RPT_SM_NODES = {nodes_json};\n"
-        return header + data_js + _render_sitemap_js(t) + "\n        </script>\n    </div>"
+        return header + data_js + _render_sitemap_js(t, use_node_href=use_node_href) + "\n        </script>\n    </div>"
 
     def _format_request(self, req: dict) -> str:
         if not req:

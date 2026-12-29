@@ -522,14 +522,16 @@ class CrawlGraphApiTests(unittest.TestCase):
                 self.assertEqual(nodes[1]["parent"], nodes[0]["url"], label)
                 self.assertEqual(nodes[2]["parent"], nodes[1]["url"], label)
 
-        # 自参照・2 ノード循環でも閉路が残らない
+        # 自参照・2 ノード循環・循環へ入る尾のノード（どの順でも閉路が切れ、尾の親は保たれる）
         cyc_nodes, _ = parse_nodes({
             f"{base}/self": {"parent": f"{base}/self", "depth": 0},
+            f"{base}/tail": {"parent": f"{base}/a", "depth": 2},
             f"{base}/a": {"parent": f"{base}/b", "depth": 0},
             f"{base}/b": {"parent": f"{base}/a", "depth": 1},
         })
-        self.assertEqual(len(cyc_nodes), 3)
+        self.assertEqual(len(cyc_nodes), 4)
         by_u = {n["url"]: n["parent"] for n in cyc_nodes}
+        self.assertEqual(by_u[f"{base}/tail"], f"{base}/a")
         for start in by_u:
             seen = set()
             cur = start
@@ -537,6 +539,66 @@ class CrawlGraphApiTests(unittest.TestCase):
                 self.assertNotIn(cur, seen)
                 seen.add(cur)
                 cur = by_u[cur]
+
+        # followup 4: 番号付きノードの href は番号無し伏せ字 URL、壊れた URL は href=""（リンク無し）
+        tok_nodes, tok_html = parse_nodes({
+            f"{base}/a?token=TOK1": {"parent": "", "depth": 0},
+            f"{base}/a?token=TOK2": {"parent": "", "depth": 0},
+            "http:////u:BR1@h.test/x": {"parent": "", "depth": 0},
+        })
+        self.assertEqual(tok_nodes[0]["href"], f"{base}/a?token=<redacted>")
+        self.assertEqual(tok_nodes[1]["href"], f"{base}/a?token=<redacted>")
+        self.assertEqual(tok_nodes[2]["href"], "")
+        self.assertIn(f'href="{base}/a?token=&lt;redacted&gt;"', tok_html)
+        self.assertNotIn(f'href="{base}/a?token=&lt;redacted&gt;#__redacted1__"', tok_html)
+        self.assertNotIn('href="[redacted-url]', tok_html)
+        self.assertIn("('href' in n) ? n.href : n.url", tok_html)
+
+    def test_numbered_shown_urls_all_orders_and_table_carryover_for_k1(self):
+        """K1: 番号付き別名が同名の実 URL を上書きせず、全順序と table 引き継ぎで欠落・付け替えが起きない。"""
+        import itertools
+        import json
+        import re
+        from wscan import url_scope
+        from wscan.report import ReportGenerator
+
+        rg = ReportGenerator(self.tmp)
+        u_lit = "http://h.test/a?token=x#__redacted1__"
+        u1 = "http://h.test/a?token=1"
+        u2 = "http://h.test/a?token=2"
+        u3 = "http://h.test/a?token=3"
+
+        for order in itertools.permutations((u_lit, u1, u2)):
+            names = url_scope.numbered_shown_urls(order, url_scope.redact_url)
+            self.assertEqual(set(names.values()), {u_lit, u1, u2}, order)
+            self.assertEqual(len(names), 3, order)
+            html = rg._build_page_flow_html({u: {"parent": "", "depth": 0} for u in order}, {})
+            m = re.search(r"var RPT_SM_NODES = (\[.*?\]);", html, re.DOTALL)
+            self.assertIsNotNone(m)
+            nodes = json.loads(m.group(1))
+            self.assertEqual(len(nodes), 3, order)
+            self.assertEqual(len({n["url"] for n in nodes}), 3, order)
+
+        # crawl review 相当: table を引き継いだ 2 回目の呼び出しで一度割り当てた表示名を付け替えない
+        table: dict[str, str] = {}
+        first = url_scope.numbered_shown_urls([u1, u2], url_scope.redact_url, table)
+        rev1 = {v: k for k, v in first.items()}
+        second = url_scope.numbered_shown_urls([u1, u2, u_lit], url_scope.redact_url, table)
+        rev2 = {v: k for k, v in second.items()}
+        self.assertEqual(rev2[u1], rev1[u1])
+        self.assertEqual(rev2[u2], rev1[u2])
+        self.assertEqual(set(second.values()), {u1, u2, u_lit})
+        self.assertEqual(len(second), 3)
+        self.assertEqual(table[rev1[u1]], u1)
+
+        table2: dict[str, str] = {}
+        first2 = url_scope.numbered_shown_urls([u_lit, u1, u2], url_scope.redact_url, table2)
+        rev_a = {v: k for k, v in first2.items()}
+        second2 = url_scope.numbered_shown_urls([u_lit, u1, u2, u3], url_scope.redact_url, table2)
+        rev_b = {v: k for k, v in second2.items()}
+        for u in (u_lit, u1, u2):
+            self.assertEqual(rev_b[u], rev_a[u])
+        self.assertEqual(len(second2), 4)
 
     def test_redact_graph_text_or_url_preserves_prose_and_redacts_bearer(self):
         """F-3: http: 始まりの通常文で Bearer 伏せ字が外れず、//TODO や Login?session=1 を過剰に伏せない。"""
