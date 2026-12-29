@@ -554,6 +554,27 @@ def _local_http_wire_fixture():
         assert not thread.is_alive()
 
 
+class _WireExtractionBrowser:
+    """Return stable form metadata while the scanner exercises its real HTTPX submit path."""
+
+    def __init__(self, action: str):
+        self.action = action
+
+    async def navigate(self, _url):
+        return True
+
+    async def _evaluate_value_form(self, *_args, **_kwargs):
+        return {
+            "action": self.action,
+            "method": "POST",
+            "enctype": "application/x-www-form-urlencoded",
+            "fields": {"email": ""},
+        }
+
+    async def screenshot_b64(self, label=""):
+        return ""
+
+
 @pytest.mark.asyncio
 async def test_wire_state_vulnerable_confirmed_and_correlated(tmp_path, monkeypatch):
     """State 1: Vulnerable with real wire HTTP submission and successful ledger correlation."""
@@ -569,14 +590,7 @@ async def test_wire_state_vulnerable_confirmed_and_correlated(tmp_path, monkeypa
             subject="Contact form delivery",
             body="Message body",
         )
-        page = SimpleNamespace(
-            evaluate=AsyncMock(return_value={"action": f"{base_url}/contact", "method": "POST", "fields": {"email": ""}})
-        )
-        browser = SimpleNamespace(
-            navigate=AsyncMock(return_value=True),
-            page=page,
-            screenshot_b64=AsyncMock(return_value=""),
-        )
+        browser = _WireExtractionBrowser(f"{base_url}/contact")
         engine = _StubEngine(tmp_path, browser, received=received, winning_index=winning_index)
         scanner = MailHeaderInjectionScanner(engine)
         ip = InjectionPoint.for_form(f"{base_url}/contact", "email", 0)
@@ -625,14 +639,7 @@ async def test_wire_state_safe_twin_timeout(tmp_path, monkeypatch):
     monkeypatch.setattr(mail_header_mod, "OOB_POLL_INTERVAL", 0.0)
 
     with _local_http_wire_fixture() as (base_url, recorded):
-        page = SimpleNamespace(
-            evaluate=AsyncMock(return_value={"action": f"{base_url}/contact", "method": "POST", "fields": {"email": ""}})
-        )
-        browser = SimpleNamespace(
-            navigate=AsyncMock(return_value=True),
-            page=page,
-            screenshot_b64=AsyncMock(return_value=""),
-        )
+        browser = _WireExtractionBrowser(f"{base_url}/contact")
         engine = _StubEngine(tmp_path, browser, received=None)
         scanner = MailHeaderInjectionScanner(engine)
         ip = InjectionPoint.for_form(f"{base_url}/contact", "email", 0)
@@ -669,14 +676,7 @@ async def test_wire_state_transport_error(tmp_path, monkeypatch):
     monkeypatch.setattr(mail_header_mod, "OOB_POLL_INTERVAL", 0.0)
 
     with _local_http_wire_fixture() as (base_url, recorded):
-        page = SimpleNamespace(
-            evaluate=AsyncMock(return_value={"action": f"{base_url}/contact", "method": "POST", "fields": {"email": ""}})
-        )
-        browser = SimpleNamespace(
-            navigate=AsyncMock(return_value=True),
-            page=page,
-            screenshot_b64=AsyncMock(return_value=""),
-        )
+        browser = _WireExtractionBrowser(f"{base_url}/contact")
         engine = _StubEngine(tmp_path, browser, sink_error=ConnectionResetError("IMAP connection reset"))
         scanner = MailHeaderInjectionScanner(engine)
         ip = InjectionPoint.for_form(f"{base_url}/contact", "email", 0)
@@ -717,14 +717,7 @@ async def test_wire_state_logger_failure_unconfirmed_finding(tmp_path, monkeypat
             subject="Contact form delivery",
             body="Message body",
         )
-        page = SimpleNamespace(
-            evaluate=AsyncMock(return_value={"action": f"{base_url}/contact", "method": "POST", "fields": {"email": ""}})
-        )
-        browser = SimpleNamespace(
-            navigate=AsyncMock(return_value=True),
-            page=page,
-            screenshot_b64=AsyncMock(return_value=""),
-        )
+        browser = _WireExtractionBrowser(f"{base_url}/contact")
         engine = _StubEngine(tmp_path, browser, received=received, winning_index=0)
         # Force quarantine to simulate logger failure / quarantined ledger
         engine.request_logger.probe_ledger._quarantined = True

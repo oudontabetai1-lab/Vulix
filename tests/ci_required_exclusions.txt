@@ -23,7 +23,6 @@ tests/test_account_session_signature.py # excluded from required CI selection
 tests/test_action_plan.py # excluded from required CI selection
 tests/test_action_plan_verification_state.py # excluded from required CI selection
 tests/test_adaptive_checkpoint_retry.py # excluded from required CI selection
-tests/test_adaptive_mutation.py # excluded from required CI selection
 tests/test_adaptive_observations.py # excluded from required CI selection
 tests/test_adaptive_role_model_executor.py # excluded from required CI selection
 tests/test_adopted_payload_credential_redaction.py # excluded from required CI selection
@@ -146,7 +145,6 @@ tests/test_evidence_completion.py # excluded from required CI selection
 tests/test_evidence_completion_e2e.py # excluded from required CI selection
 tests/test_evolution_observation_flow.py # excluded from required CI selection
 tests/test_evolution_probe_navigate_guard.py # excluded from required CI selection
-tests/test_feature_manifest.py # excluded from required CI selection
 tests/test_field_budget_timebox.py # excluded from required CI selection
 tests/test_file_upload_evidence_wiring.py # excluded from required CI selection
 tests/test_finding_dict_confirmed.py # excluded from required CI selection
@@ -249,7 +247,6 @@ tests/test_passive_page_evidence_e2e.py # excluded from required CI selection
 tests/test_page_check_and_ledger_gaps_e2e.py # excluded from required CI selection (real Chromium and loopback proxy E2E scan)
 tests/test_path_traversal_dispatch.py # excluded from required CI selection
 tests/test_path_traversal_probe_outcome_recording.py # excluded from required CI selection
-tests/test_payload_encoder.py # excluded from required CI selection
 tests/test_payload_gen_retry.py # excluded from required CI selection
 tests/test_payload_gen_role_contextvar.py # excluded from required CI selection
 tests/test_payload_importer.py # excluded from required CI selection
@@ -447,3 +444,4 @@ tests/test_phase_runtime_loopback.py::test_h1_corrupt_durable_head_blocks_real_a
 tests/test_phase_runtime_loopback.py::test_h1_corrupt_durable_head_blocks_cdp_and_source_without_repair # deterministic CDP and source-ingress integrity regression; focused phase runtime integration checks
 tests/test_phase_runtime_loopback.py::test_stale_in_memory_owner_cannot_bypass_or_rollback_durable_control_over_loopback_cdp_and_persist # local loopback target validates durable pause/cancel parity across post-commit faults, CDP admission, and adapter persistence; focused phase runtime integration checks
 tests/test_agent_real_page_e2e.py # starts a loopback HTTP server and a real browser-use BrowserSession; skipped without browser-use; run in the related Agent suite
+tests/test_feature_manifest.py::test_requirement_names_handle_extras_and_spelling # requirement fixture contains uvicorn[standard] text and is conservatively classified server/app
