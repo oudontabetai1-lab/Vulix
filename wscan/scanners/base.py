@@ -4100,7 +4100,7 @@ class BaseScanner(ABC):
                 rationale="API GET submission; delivery and outcome unknown",
             )
             try:
-                with phase_gate.send_guard(phase_gate.engine_owner(self.engine), hop_url):
+                async with phase_gate.async_send_guard(phase_gate.engine_owner(self.engine), hop_url):
                     result = await request_ctx.get(hop_url, headers=headers, **get_kwargs)
             except BaseException as exc:
                 self._record_probe_evidence(

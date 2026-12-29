@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import contextlib
+import inspect
 import ipaddress
 import urllib.request
 from typing import Any
@@ -43,6 +45,13 @@ def _reserve(owner: Any, url: str, method: str, resource_type: str = ""):
         _blocked(owner, exc)
 
 
+async def _reserve_async(owner: Any, url: str, method: str, resource_type: str = ""):
+    try:
+        return await owner.reserve_send_async(url, method, resource_type)
+    except PhaseFenceBlocked as exc:
+        _blocked(owner, exc)
+
+
 def _dispatch(owner: Any, ticket: Any) -> None:
     try:
         owner.dispatch_send(ticket)
@@ -50,13 +59,34 @@ def _dispatch(owner: Any, ticket: Any) -> None:
         _blocked(owner, exc)
 
 
+def _recheck(owner: Any, ticket: Any) -> None:
+    try:
+        owner.recheck_send(ticket)
+    except PhaseFenceBlocked as exc:
+        _blocked(owner, exc)
+
+
 @contextlib.contextmanager
 def send_guard(owner: Any, url: str, method: str = "GET"):
-    """1 回の呼び出しが 1 回の送信になる口（APIRequestContext・route.fetch）。"""
+    """同期の 1 送信口。並行上限は待たずに断る。"""
     if not authority(owner):
         yield
         return
     ticket = _reserve(owner, url, method)
+    try:
+        _dispatch(owner, ticket)
+        yield
+    finally:
+        owner.settle_send(ticket)
+
+
+@contextlib.asynccontextmanager
+async def async_send_guard(owner: Any, url: str, method: str = "GET"):
+    """非同期の 1 送信口（APIRequestContext・route.fetch・observe_tls）。並行上限は空きを待つ。"""
+    if not authority(owner):
+        yield
+        return
+    ticket = await _reserve_async(owner, url, method)
     try:
         _dispatch(owner, ticket)
         yield
@@ -93,8 +123,11 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
             if self._owner.fence_active():
                 _blocked(self._owner, PhaseFenceBlocked(
                     self._owner.execution_state.reason_code or "phase_fence_active"))
-        elif name.endswith("send_request_headers.started") and info["request"].method != b"CONNECT":
-            _dispatch(self._owner, ticket)
+        elif name.endswith(("start_tls.started", "send_request_headers.started")):
+            if ticket.dispatched:
+                _recheck(self._owner, ticket)
+            else:
+                _dispatch(self._owner, ticket)
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         if self._inner is None:
@@ -102,7 +135,14 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         ticket = _reserve(self._owner, str(request.url), request.method)
         try:
             if isinstance(self._inner, httpx.HTTPTransport):
-                request.extensions["trace"] = lambda name, info: self._on_trace(ticket, name, info)
+                prev = request.extensions.get("trace")
+
+                def trace(name: str, info: dict) -> None:
+                    self._on_trace(ticket, name, info)
+                    if callable(prev):
+                        prev(name, info)
+
+                request.extensions["trace"] = trace
             else:
                 _dispatch(self._owner, ticket)
             return self._inner.handle_request(request)
@@ -112,11 +152,17 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._inner is None:
             self._inner = httpx.AsyncHTTPTransport(**self._options)
-        ticket = _reserve(self._owner, str(request.url), request.method)
+        ticket = await _reserve_async(self._owner, str(request.url), request.method)
         try:
             if isinstance(self._inner, httpx.AsyncHTTPTransport):
-                async def trace(name, info):
+                prev = request.extensions.get("trace")
+
+                async def trace(name: str, info: dict) -> None:
                     self._on_trace(ticket, name, info)
+                    if callable(prev):
+                        res = prev(name, info)
+                        if inspect.isawaitable(res):
+                            await res
 
                 request.extensions["trace"] = trace
             else:
@@ -225,12 +271,49 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     browser = manager._browser
     cdp = await browser.new_browser_cdp_session()
 
+    pending: dict[str, Any] = {}
+    pending_keys: dict[tuple[str, str], collections.deque[str]] = {}
+
+    def _track(request_id: str, url: str, method: str, ticket: Any) -> None:
+        pending[request_id] = ticket
+        pending_keys.setdefault((url, method.upper()), collections.deque()).append(request_id)
+
+    def _settle_id(request_id: str) -> None:
+        ticket = pending.pop(request_id, None)
+        if ticket is None:
+            return
+        key = (ticket.url, ticket.method.upper())
+        queue = pending_keys.get(key)
+        if queue is not None:
+            with contextlib.suppress(ValueError):
+                queue.remove(request_id)
+            if not queue:
+                pending_keys.pop(key, None)
+        owner.settle_send(ticket)
+
+    def _on_request_failed(request: Any) -> None:
+        key = (getattr(request, "url", ""), str(getattr(request, "method", "GET")).upper())
+        queue = pending_keys.get(key)
+        while queue:
+            rid = queue.popleft()
+            if rid in pending:
+                _settle_id(rid)
+                break
+        if queue is not None and not queue:
+            pending_keys.pop(key, None)
+
+    def _settle_all(*_args: Any) -> None:
+        for rid in list(pending):
+            _settle_id(rid)
+
     async def close_websocket(route) -> None:
         await route.close()
 
     async def harden(context) -> None:
         await context.add_init_script(_HARDEN_SCRIPT)
         await context.route_web_socket("**/*", close_websocket)
+        if hasattr(context, "on"):
+            context.on("requestfailed", _on_request_failed)
 
     new_context = browser.new_context
 
@@ -242,26 +325,46 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     browser.new_context = hardened_context
     for context in browser.contexts:
         await harden(context)
+    if hasattr(browser, "on"):
+        browser.on("disconnected", _settle_all)
 
     tasks: set = set()
 
     async def decide(event: dict) -> None:
+        request_id = event["requestId"]
+        answer = {"requestId": request_id}
+        if "responseStatusCode" in event or "responseErrorReason" in event:
+            # 応答 header 到達または失敗で送信枠を精算する（HTTPX と同じ粒度にそろえる）。
+            _settle_id(request_id)
+            try:
+                await cdp.send("Fetch.continueResponse", answer)
+            except Exception:
+                pass
+            return
+
+        if prev_id := event.get("redirectedRequestId"):
+            _settle_id(prev_id)
         request, ticket = event["request"], None
-        answer = {"requestId": event["requestId"]}
         try:
             try:
-                ticket = owner.reserve_send(request["url"], request["method"],
-                                            str(event.get("resourceType") or "other").lower())
+                ticket = await owner.reserve_send_async(
+                    request["url"], request["method"],
+                    str(event.get("resourceType") or "other").lower(),
+                )
                 owner.dispatch_send(ticket)
             except Exception:
+                if ticket is not None:
+                    owner.settle_send(ticket)
                 await cdp.send("Fetch.failRequest", {**answer, "errorReason": "BlockedByClient"})
-            else:
+                return
+            _track(request_id, request["url"], request["method"], ticket)
+            try:
                 await cdp.send("Fetch.continueRequest", answer)
+            except Exception:
+                # 続行できなくても送信確定済みなので使った数は残し、枠だけ返す。
+                _settle_id(request_id)
         except Exception:
             pass  # 応答できなければ要求は止まったまま（送られない）
-        finally:
-            if ticket is not None:
-                owner.settle_send(ticket)
 
     def on_paused(event: dict) -> None:
         task = asyncio.ensure_future(decide(event))
@@ -269,7 +372,12 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         task.add_done_callback(tasks.discard)
 
     cdp.on("Fetch.requestPaused", on_paused)
-    await cdp.send("Fetch.enable", {"patterns": [{"urlPattern": "*"}]})
+    await cdp.send("Fetch.enable", {
+        "patterns": [
+            {"urlPattern": "*", "requestStage": "Request"},
+            {"urlPattern": "*", "requestStage": "Response"},
+        ]
+    })
     # route.fetch は CDP Fetch を通らないので、呼ぶ側がこの owner で判定する。
     browser._vulix_phase_owner = owner
 
@@ -315,9 +423,29 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
                    and method.upper() in ("GET", "HEAD") and decision.reason == "out_of_scope_destination")
         in_scope = bool(paused) or passive
     state = owner.execution_state
-    # 開始（または継続）の確定が、この run の利用者の承認にあたる。
+    # 開始（または継続）の確定は承認の事実だけに使う。成果物・前提は artifact_refs から確認する。
     approved = any(r.reason_code in ("start_committed", "continuation_committed")
                    for r in state.receipts.values())
+    artifacts = state.artifact_refs
+    required_kinds = pc.PHASE_REQUIRED_ARTIFACTS.get(state.phase, (pc.ArtifactKind.SCAN_CONTEXT,))
+    present_kinds = {a.kind for a in artifacts}
+    eng_policy_rev = getattr(engine, "policy_revision", None)
+    eng_auth_ctx = getattr(engine, "auth_context_id", None)
+    policy_current = eng_policy_rev is None or all(
+        not a.policy_revision or a.policy_revision == eng_policy_rev for a in artifacts)
+    session_current = (
+        not bool(getattr(engine, "session_expired", False))
+        and state.reason_code != "auth_revalidation_required"
+        and (eng_auth_ctx is None or all(
+            not a.auth_context_id or a.auth_context_id == eng_auth_ctx for a in artifacts))
+    )
+    artifacts_ready = (
+        bool(artifacts)
+        and all(a.validity == pc.ArtifactValidity.READY for a in artifacts)
+        and all(kind in present_kinds for kind in required_kinds)
+        and policy_current
+        and session_current
+    )
     controller = engine.controller
     aborted = bool(getattr(engine, "scan_aborted", False)) or controller.abort_requested()
     return {
@@ -326,12 +454,11 @@ def send_facts(engine: Any, owner: Any, url: str = "", method: str = "GET",
         "scope_valid": policy.is_configured,
         "grants_valid": approved,
         "explicit_approval_covers": approved,
-        "artifacts_valid": approved,
-        "prerequisites_current": approved,
+        "artifacts_valid": artifacts_ready,
+        "prerequisites_current": artifacts_ready,
         "plan_review_completed": not state.spec.plan_review_required,
-        "policy_valid": not aborted,
-        # ponytail: 通常の検査に session の有効期限は無い。失効は従来の再ログインが扱う。
-        "session_valid": True,
+        "policy_valid": (not aborted) and policy_current,
+        "session_valid": session_current,
     }
 
 

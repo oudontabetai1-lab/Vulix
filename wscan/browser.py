@@ -1823,8 +1823,8 @@ class BrowserManager:
             attempted_fetch = True
             # route.fetch は browser 全体の送信判定を通らないので、権限付きの検査ではここで判定する。
             owner = getattr(getattr(self, "_browser", None), "_vulix_phase_owner", None)
-            with (contextlib.nullcontext() if owner is None
-                  else phase_gate.send_guard(owner, request.url, request.method)):
+            async with (contextlib.nullcontext() if owner is None
+                        else phase_gate.async_send_guard(owner, request.url, request.method)):
                 response = await route.fetch(headers=headers, max_redirects=0)
             await route.fulfill(response=response)
             return

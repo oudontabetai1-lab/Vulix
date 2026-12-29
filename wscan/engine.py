@@ -2049,6 +2049,13 @@ class ScanEngine:
             if hasattr(self.phase_owner, "attach_controller"):
                 self.phase_owner.attach_controller(self.controller)
             self._browser.phase_fence_check = self._browser_phase_fence_check
+            # 権限付きの検査では、上限が無い LLM でも既存台帳を観測用に配線し使用量を残す。
+            if (phase_gate.authority(self.phase_owner)
+                    and getattr(self, "payload_gen", None) is not None
+                    and getattr(self.payload_gen, "scan_budget_state", None) is None
+                    and getattr(self.payload_gen, "provider", "none") != "none"):
+                self.payload_gen.scan_budget_state = llm_budget.ScanBudgetState(llm_budget.ScanBudget())
+                self.payload_gen.scan_budget_state.on_change = self._persist_llm_usage
         # 検査時間帯ゲートをコントローラへ設定（空なら常時許可）
         self.allowed_hours: list = list(allowed_hours or [])
         self.forbidden_hours: list = list(forbidden_hours or [])

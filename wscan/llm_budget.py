@@ -193,24 +193,38 @@ class ScanBudgetState:
         self.budget = budget
         self.ledger = Ledger()
         self.on_change = None
+        self.unknown_tokens = False
+        self.unknown_cost = False
 
     def snapshot(self) -> dict:
-        """保存する形。未精算の予約は見積りのまま ``pending`` に残す。"""
+        """保存する形。未精算の予約は見積りのまま ``pending`` に残す。不明は 0 にしない。"""
         def row(total: UsageTotals) -> dict:
             return {key: value for key, value in total.to_dict().items()
                     if key in ("requests", "input_tokens", "output_tokens", "cost_usd")}
 
-        return {**row(self.ledger.usage), "pending": row(aggregate_reservations(self.ledger.active.values()))}
+        snap = {**row(self.ledger.usage), "pending": row(aggregate_reservations(self.ledger.active.values()))}
+        if self.unknown_tokens:
+            snap["input_tokens"] = None
+            snap["output_tokens"] = None
+        if self.unknown_cost:
+            snap["cost_usd"] = None
+        return snap
 
     def restore(self, data: Any) -> None:
-        """前回の使用量を足す。未精算分は見積りで確定する（多めに数える側）。"""
+        """前回の使用量を足す。未精算分は見積りで確定し、不明（None）は 0 に丸めない。"""
         if not isinstance(data, Mapping):
             return
         for row in (data, data.get("pending")):
-            if isinstance(row, Mapping):
-                self.ledger.usage = self.ledger.usage.with_delta(**{
-                    key: row.get(key) or 0
-                    for key in ("requests", "input_tokens", "output_tokens", "cost_usd")})
+            if not isinstance(row, Mapping) or not row:
+                continue
+            if ("input_tokens" in row and row["input_tokens"] is None) or (
+                    "output_tokens" in row and row["output_tokens"] is None):
+                self.unknown_tokens = True
+            if "cost_usd" in row and row["cost_usd"] is None:
+                self.unknown_cost = True
+            self.ledger.usage = self.ledger.usage.with_delta(**{
+                key: row.get(key) or 0
+                for key in ("requests", "input_tokens", "output_tokens", "cost_usd")})
 
 
 # ── 予約と精算 ──────────────────────────────────────────────────────────
@@ -325,6 +339,10 @@ async def reserve(conn: Any, scan: ScanBudgetState | None, *, provider: str, bas
     shared = connection_ledger(connection_id) if limited is not None else None
     waited = 0.0
     while True:  # 検査と追加の間に await を置かない（並行で上限を超えない）
+        if scan is not None and (
+                (scan.budget.tokens is not None and scan.unknown_tokens)
+                or (scan.budget.cost_usd is not None and scan.unknown_cost)):
+            raise BudgetBlocked("budget_unknown")
         if scan is not None and scan.ledger.over(tokens, cost, scan.budget.tokens, scan.budget.cost_usd):
             raise BudgetBlocked("scan_budget")
         if limited is None:
@@ -417,7 +435,8 @@ def limited(pg: Any) -> bool:
 def budgeted(pg: Any) -> bool:
     """今の接続か検査に token / 費用の上限があるか（出力上限の無い送信はできない）。"""
     conn, scan = _context(pg)
-    return scan is not None or any(
+    scan_capped = scan is not None and (scan.budget.tokens is not None or scan.budget.cost_usd is not None)
+    return scan_capped or any(
         getattr(conn, name, None) is not None for name in ("budget_tokens", "budget_cost_usd"))
 
 

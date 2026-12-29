@@ -219,13 +219,31 @@ def test_paused_time_is_not_counted_as_active_seconds(tmp_path, monkeypatch):
 
 
 def test_missing_or_false_facts_do_not_send(tmp_path):
-    owner = _owner(tmp_path)
-    for provider in (None, lambda *a: {}, lambda *a: {**_allow(), "action_in_scope": False},
-                     lambda *a: {**_allow(), "session_valid": False}):
+    # action_in_scope=False のみは単一送信の拒否（run 全体の admission は閉じない）。
+    owner_scope = _owner(tmp_path / "scope")
+    owner_scope.fact_provider = lambda *a: {**_allow(), "action_in_scope": False}
+    with pytest.raises(PhaseFenceBlocked, match="action_out_of_scope"):
+        owner_scope.reserve_send(URL)
+    assert not owner_scope.fence_active()
+    assert _counts(owner_scope) == (0, 0, 0)
+    owner_scope.close()
+
+    # それ以外の事実が欠落・偽なら run 全体の admission を閉じて送らない。
+    for idx, provider in enumerate((
+        None,
+        lambda *a: {},
+        lambda *a: {**_allow(), "scope_valid": False},
+        lambda *a: {**_allow(), "grants_valid": False},
+        lambda *a: {**_allow(), "session_valid": False},
+        lambda *a: {**_allow(), "artifacts_valid": False},
+    )):
+        owner = _owner(tmp_path / f"bad-{idx}")
         owner.fact_provider = provider
         with pytest.raises(PhaseFenceBlocked):
             owner.reserve_send(URL)
-    assert _counts(owner) == (0, 0, 0)
+        assert owner.fence_active()
+        assert _counts(owner) == (0, 0, 0)
+        owner.close()
 
 
 def test_step_limit_closes_admission(tmp_path):
@@ -603,3 +621,351 @@ def test_auth_header_route_aborts_on_phase_fence_without_continuing(tmp_path):
 
     asyncio.run(bm._auth_header_route(_FakeRoute(), _FakeRoute.request))
     assert events == ["abort"]
+
+
+# ── R1–R10 反証テスト ────────────────────────────────────────────────────
+
+
+def test_r1_start_tls_and_connect_gate_before_first_byte_and_count_tls_once(tmp_path):
+    """R1: start_tls.started と CONNECT を含めて最初の 1 byte 直前に判定し、TLS 送信後の停止も 1 と数える。"""
+    # 1) connect_tcp 後に停止 → start_tls.started / CONNECT で AbortScan、0 byte / used=0
+    for event_name, req_method in (
+        ("connection.start_tls.started", b"GET"),
+        ("http11.send_request_headers.started", b"CONNECT"),
+    ):
+        owner = _owner(tmp_path / f"pre-{event_name}-{req_method.decode()}")
+        wrote = []
+
+        class _PreStopTransport(httpx.HTTPTransport):
+            def handle_request(self, request):
+                _cancel(owner, pc.ControlCommandKind.PAUSE)
+                request.extensions["trace"](event_name, {"request": SimpleNamespace(method=req_method)})
+                wrote.append(1)
+                return httpx.Response(200)
+
+        with pytest.raises(AbortScan):
+            with httpx.Client(**phase_gate.client_kwargs(
+                    _engine(owner), {"transport": _PreStopTransport()})) as client:
+                client.get(URL)
+        assert wrote == [] and _counts(owner) == (0, 0, 0)
+        owner.close()
+
+    # 2) start_tls.started 後に停止 → header 書き出し直前の recheck で AbortScan、TLS 分は used=1
+    owner_tls = _owner(tmp_path / "after-tls")
+    wrote_headers = []
+
+    class _AfterTlsStopTransport(httpx.HTTPTransport):
+        def handle_request(self, request):
+            request.extensions["trace"]("connection.start_tls.started", {})
+            _cancel(owner_tls, pc.ControlCommandKind.PAUSE)
+            request.extensions["trace"]("http11.send_request_headers.started",
+                                        {"request": SimpleNamespace(method=b"GET")})
+            wrote_headers.append(1)
+            return httpx.Response(200)
+
+    with pytest.raises(AbortScan):
+        with httpx.Client(**phase_gate.client_kwargs(
+                _engine(owner_tls), {"transport": _AfterTlsStopTransport()})) as client:
+            client.get(URL)
+    assert wrote_headers == [] and _counts(owner_tls) == (1, 0, 0)
+    assert owner_tls.execution_state.status == pc.Status.PAUSED
+    owner_tls.close()
+
+    # 3) CONNECT → start_tls → header は 1 回の送信として 1 だけ数える
+    owner_ok = _owner(tmp_path / "connect-tls-header")
+
+    class _FullProxyTransport(httpx.HTTPTransport):
+        def handle_request(self, request):
+            request.extensions["trace"]("http11.send_request_headers.started",
+                                        {"request": SimpleNamespace(method=b"CONNECT")})
+            request.extensions["trace"]("connection.start_tls.started", {})
+            request.extensions["trace"]("http11.send_request_headers.started",
+                                        {"request": SimpleNamespace(method=b"GET")})
+            return httpx.Response(200)
+
+    with httpx.Client(**phase_gate.client_kwargs(
+            _engine(owner_ok), {"transport": _FullProxyTransport()})) as client:
+        assert client.get(URL).status_code == 200
+    assert _counts(owner_ok) == (1, 0, 0)
+    owner_ok.close()
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+def test_r2_llm_transport_refuses_send_after_pool_wait_when_fenced(mode):
+    """R2: LLM も request hook 通過後（pool 待ち後）の TLS/header 直前で停止を確かめる。"""
+    from wscan import llm_privacy
+
+    fenced_flag = [False]
+    wrote = []
+
+    class _SyncLLM(httpx.HTTPTransport):
+        def handle_request(self, request):
+            fenced_flag[0] = True
+            request.extensions["trace"]("http11.send_request_headers.started", {})
+            wrote.append(1)
+            return httpx.Response(200, json={})
+
+    class _AsyncLLM(httpx.AsyncHTTPTransport):
+        async def handle_async_request(self, request):
+            fenced_flag[0] = True
+            await request.extensions["trace"]("connection.start_tls.started", {})
+            wrote.append(1)
+            return httpx.Response(200, json={})
+
+    spec = llm_gate.ConnectionSpec("fixture", "ollama", "http://127.0.0.1:11434")
+    policy = llm_privacy.build_policy("local_only", False, None)
+    token = llm_gate.phase_fence.set(lambda: fenced_flag[0])
+    try:
+        with llm_gate.bind_spec(spec, purpose="fixture", operation="POST /api/generate", policy=policy) as bound:
+            with pytest.raises(llm_gate.LLMDenied, match="phase_fenced"):
+                if mode == "sync":
+                    with llm_gate.sync_client(transport=_SyncLLM(), trust_env=False) as client:
+                        client.post("http://127.0.0.1:11434/api/generate", json={})
+                else:
+                    async def run_async():
+                        async with llm_gate.async_client(transport=_AsyncLLM(), trust_env=False) as client:
+                            await client.post("http://127.0.0.1:11434/api/generate", json={})
+
+                    asyncio.run(run_async())
+            assert bound.denied == "phase_fenced"
+    finally:
+        llm_gate.phase_fence.reset(token)
+    assert wrote == []
+
+
+def test_r3_cors_grant_denial_aborts_and_never_marks_unit_completed(tmp_path):
+    """R3: grants_valid=False 等の run 全体の拒否は AbortScan を投げ、CORS の広い except に取られない。"""
+    from unittest.mock import AsyncMock
+    from wscan.engine import CrawledPage, ScanEngine
+
+    owner = _owner(tmp_path)
+    owner.advance_phase(pc.Phase.EXPLORE)
+    owner.fact_provider = lambda *_: {**_allow(), "grants_valid": False}
+    engine = ScanEngine(
+        url=URL, output_dir=str(tmp_path / "scan"), checks=["cors"], llm_provider="none",
+        phase_owner=owner, open_report=False, enable_ai_analysis=False,
+        enable_component_intel=False, enable_tls_scan=False, enable_payload_learning=False,
+    )
+    engine._init_checkpoint()
+    engine._maybe_relogin_for_page = AsyncMock()
+    engine._sync_cookies_from_browser = AsyncMock()
+    engine._recover_if_dialog_flood = AsyncMock()
+    engine._recovered_page_healthy = AsyncMock(return_value=True)
+    engine._page_recovery_failed = lambda *_: False
+    engine._match_pre_attack_flows = lambda *_: []
+    engine._dialog_wedged_since = lambda *_: False
+    engine.scanners["cors"].current_page_pair = lambda *_: {
+        "request": {"url": URL}, "response": {"status": 200, "headers": {}},
+    }
+    with pytest.raises(AbortScan):
+        asyncio.run(engine._attack_one_page(
+            CrawledPage(url=URL, depth=0, html="", forms=[], url_params=[]),
+            {}, run_pre_attack_flows=False,
+        ))
+    assert owner.fence_active()
+    assert not engine.checkpoint.completed_units
+    assert engine.scan_matrix == []
+    assert owner.execution_state.budget_ref.used["target_requests"] == 0
+    owner.close()
+
+
+def test_r4_send_facts_tracks_artifact_validity_and_mid_scan_policy_or_session_drift(tmp_path):
+    """R4: artifact_refs の validity・必須成果物・policy/session 変化を実際の事実として判定する。"""
+    from dataclasses import replace
+
+    owner = _owner(tmp_path)
+    engine = SimpleNamespace(
+        target_url=URL, target_urls=[URL], access_urls=[], exclude_urls=[], login_url="",
+        controller=ScanController(), scan_aborted=False, _browser=None,
+    )
+    owner.fact_provider = lambda u, m, r: phase_gate.send_facts(engine, owner, u, m, r)
+    assert owner.fact_provider(URL, "GET", "")["artifacts_valid"] is True
+
+    # 1) artifact_refs が STALE なら拒否
+    st = owner.execution_state
+    owner.execution_state = replace(
+        st, artifact_refs=tuple(replace(a, validity=pc.ArtifactValidity.STALE) for a in st.artifact_refs))
+    facts = owner.fact_provider(URL, "GET", "")
+    assert facts["artifacts_valid"] is False and facts["prerequisites_current"] is False
+    with pytest.raises(PhaseFenceBlocked, match="artifact_stale"):
+        owner.reserve_send(URL)
+    owner.close()
+
+    # 2) artifact_refs が空なら拒否
+    owner_empty = _owner(tmp_path / "empty")
+    owner_empty.execution_state = replace(owner_empty.execution_state, artifact_refs=())
+    owner_empty.fact_provider = lambda u, m, r: phase_gate.send_facts(engine, owner_empty, u, m, r)
+    assert owner_empty.fact_provider(URL, "GET", "")["artifacts_valid"] is False
+    with pytest.raises(PhaseFenceBlocked, match="artifact_stale"):
+        owner_empty.reserve_send(URL)
+    owner_empty.close()
+
+    # 3) policy_revision や auth_context_id が途中で変わったら拒否
+    for attr, val in (("policy_revision", "policy-v2"), ("auth_context_id", "auth-rotated")):
+        owner_drift = _owner(tmp_path / attr)
+        eng = SimpleNamespace(
+            target_url=URL, target_urls=[URL], access_urls=[], exclude_urls=[], login_url="",
+            controller=ScanController(), scan_aborted=False, _browser=None, **{attr: val},
+        )
+        owner_drift.fact_provider = lambda u, m, r, e=eng, o=owner_drift: phase_gate.send_facts(e, o, u, m, r)
+        f = owner_drift.fact_provider(URL, "GET", "")
+        assert not f["artifacts_valid"] and not f["prerequisites_current"]
+        with pytest.raises(PhaseFenceBlocked):
+            owner_drift.reserve_send(URL)
+        assert owner_drift.fence_active()
+        owner_drift.close()
+
+
+def test_r5_r6_concurrency_limit_sync_refuse_async_wait_and_stopping_to_paused(tmp_path):
+    """R5/R6: 同期は待たずに断り、非同期は空きを待ち、PAUSE は送信中の精算後に paused になる。"""
+    owner = _owner(tmp_path, budget_limits={"concurrency": 1})
+    one = owner.reserve_send(URL)
+    owner.dispatch_send(one)
+    # 同期は待たずに concurrency_limit_reached で断り、run は閉じない
+    with pytest.raises(PhaseFenceBlocked, match="concurrency_limit_reached"):
+        owner.reserve_send(URL)
+    assert not owner.fence_active()
+
+    # 非同期は空きを待ち、精算で起きて取得できる
+    async def wait_then_acquire():
+        task = asyncio.create_task(owner.reserve_send_async(URL))
+        await asyncio.sleep(0.03)
+        assert not task.done()
+        owner.settle_send(one)
+        return await asyncio.wait_for(task, timeout=2)
+
+    two = asyncio.run(wait_then_acquire())
+    owner.dispatch_send(two)
+    assert owner.in_flight_count == 1
+
+    # 送信中に PAUSE → stopping、精算完了で paused へ移る
+    _cancel(owner, pc.ControlCommandKind.PAUSE)
+    assert owner.execution_state.status == pc.Status.STOPPING
+    owner.settle_send(two)
+    assert owner.in_flight_count == 0
+    assert owner.execution_state.status == pc.Status.PAUSED
+    owner.close()
+
+
+def test_r7_ticket_registry_rejects_foreign_and_second_dispatch(tmp_path):
+    """R7: 未登録の券と 2 回目の dispatch を断り、reserved が負にならない。"""
+    from wscan.phase_runtime import SendTicket
+
+    owner = _owner(tmp_path)
+    foreign = SendTicket("forged", URL, "GET")
+    for fn in (owner.dispatch_send, owner.recheck_send, owner.settle_send):
+        with pytest.raises(PhaseFenceBlocked, match="invalid_send_ticket"):
+            fn(foreign)
+    assert _counts(owner) == (0, 0, 0)
+
+    ticket = owner.reserve_send(URL)
+    with pytest.raises(PhaseFenceBlocked, match="ticket_not_dispatched"):
+        owner.recheck_send(ticket)
+    owner.dispatch_send(ticket)
+    with pytest.raises(PhaseFenceBlocked, match="ticket_already_dispatched"):
+        owner.dispatch_send(ticket)
+    owner.recheck_send(ticket)
+    owner.settle_send(ticket)
+    owner.settle_send(ticket)  # 正規券の二重精算は冪等
+    assert _counts(owner) == (1, 0, 0)
+    owner.close()
+
+
+def test_r8_unknown_reserved_and_unknown_llm_never_coerce_to_zero(tmp_path):
+    """R8: reserved=None と LLM 不明は budget_unknown で断り、復元・snapshot で 0 に変えない。"""
+    from dataclasses import replace
+    from wscan import llm_budget
+    from wscan.engine import ScanEngine
+
+    # 1) reserved["target_requests"] が None なら budget_unknown
+    owner = _owner(tmp_path / "res", budget_limits={"target_requests": 10})
+    b = owner.execution_state.budget_ref
+    owner.execution_state = replace(
+        owner.execution_state, budget_ref=replace(b, reserved={**b.reserved, "target_requests": None}))
+    with pytest.raises(PhaseFenceBlocked, match="budget_unknown"):
+        owner.reserve_send(URL)
+    owner.close()
+
+    # 2) LLM の不明（None）は復元・snapshot で 0 にならず、上限あり予約は budget_unknown で断る
+    owner_llm = _owner(tmp_path / "llm")
+    owner_llm.checkpoint_state.llm_usage = {
+        "requests": 1, "input_tokens": None, "output_tokens": None, "cost_usd": None, "pending": {},
+    }
+    assert owner_llm.sync_checkpoint_fields(owner_llm.checkpoint_state)
+    state = llm_budget.ScanBudgetState(llm_budget.ScanBudget(tokens=100, cost_usd=10.0))
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.enable_checkpoint = True
+    engine.phase_owner = owner_llm
+    engine.output_dir = tmp_path / "llm" / "scan"
+    engine.payload_gen = SimpleNamespace(scan_budget_state=state)
+    engine.all_findings = []
+    engine.wave_errors = []
+    engine._init_checkpoint()
+    assert state.snapshot()["input_tokens"] is None and state.snapshot()["cost_usd"] is None
+    used = owner_llm.execution_state.budget_ref.used
+    assert used["llm_tokens"] is None and used["llm_cost_usd"] is None
+
+    async def try_reserve():
+        async with llm_budget.reserve(None, state, provider="ollama", base_url="", model="m",
+                                      input_tokens=1, output_tokens=1):
+            pass
+
+    with pytest.raises(llm_budget.BudgetBlocked, match="budget_unknown"):
+        asyncio.run(try_reserve())
+    owner_llm.close()
+
+
+def test_r9_unlimited_llm_ledger_wired_only_for_authority_owner(tmp_path):
+    """R9: 権限付きの検査だけ上限無しの LLM 観測台帳を作り、通常・記録専用は変えない。"""
+    from wscan import llm_budget
+    from wscan.engine import ScanEngine
+
+    common = dict(
+        url=URL, checks=["security_headers"], llm_provider="ollama", ollama_url="http://127.0.0.1:9001",
+        open_report=False, enable_component_intel=False, enable_tls_scan=False,
+    )
+    plain = ScanEngine(output_dir=str(tmp_path / "plain"), **common)
+    assert plain.payload_gen.scan_budget_state is None
+
+    rec_owner, _ = PhaseRunOwner.start_new(
+        output_base=tmp_path / "rec", scan_dir=tmp_path / "rec" / "scan",
+        target_url=URL, checks=["security_headers"], intent=_intent(), recording_only=True)
+    rec_engine = ScanEngine(output_dir=str(tmp_path / "rec" / "scan"), phase_owner=rec_owner, **common)
+    assert rec_engine.payload_gen.scan_budget_state is None
+    rec_owner.close()
+
+    auth_owner = _owner(tmp_path / "auth")
+    auth_engine = ScanEngine(output_dir=str(tmp_path / "auth" / "scan"), phase_owner=auth_owner, **common)
+    budget_state = auth_engine.payload_gen.scan_budget_state
+    assert budget_state is not None
+    assert budget_state.budget.tokens is None and budget_state.budget.cost_usd is None
+    assert budget_state.on_change == auth_engine._persist_llm_usage
+    assert llm_budget.budgeted(auth_engine.payload_gen) is False
+    auth_owner.close()
+
+
+def test_r10_directory_fsync_failure_is_strict_only_for_authority_head(tmp_path, monkeypatch):
+    """R10: directory fsync の失敗は権限付きの系譜 head のみ例外にし、Agent marker は main と同じ。"""
+    import os as _os
+    import stat as _stat
+    from wscan import phase_runtime as pr
+
+    real_fsync = _os.fsync
+
+    def fail_dir_fsync(fd):
+        if _stat.S_ISDIR(_os.fstat(fd).st_mode):
+            raise OSError("fixture dir fsync failed")
+        return real_fsync(fd)
+
+    owner = _owner(tmp_path / "auth")
+    monkeypatch.setattr(pr.os, "fsync", fail_dir_fsync)
+    marker = pr.write_legacy_agent_state_pointer(
+        tmp_path / "agent",
+        identity=pc.ExecutionIdentity("s", "r", "l", 1),
+        revision=1,
+    )
+    assert marker.exists()
+    with pytest.raises(PhaseFenceBlocked, match="persistence_failed"):
+        owner.reserve_send(URL)
+    assert owner.fence_active()
+    owner.close()

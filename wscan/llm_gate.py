@@ -777,10 +777,17 @@ def _needs_dns(bound: Bind | None, request: httpx.Request, proxy_active: bool) -
     return bool(bound.spec.saved and not proxy_active)
 
 
+def _deny_phase_fenced() -> None:
+    bound = _current.get()
+    if bound is not None:
+        bound.denied = "phase_fenced"
+    raise LLMDenied("phase_fenced")
+
+
 def _enforce(request: httpx.Request, verify: Any, resolved: tuple[str, ...] = (), *, proxy_active: bool | None = None) -> None:
     fenced = phase_fence.get()
     if fenced is not None and fenced():
-        raise LLMDenied("phase_fenced")
+        _deny_phase_fenced()
     bound = _current.get()
     reason = check_request(
         bound, request.method, str(request.url), request.headers,
@@ -885,6 +892,72 @@ def _close_refused(client) -> None:
             task.add_done_callback(_closing.discard)
 
 
+class _PhaseFencedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
+    """LLM 送信の pool 待ち後・書き出し直前（connect / TLS / header）でも停止を確かめる。"""
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+
+    @staticmethod
+    def _attach_trace(request: httpx.Request, fenced: Any, *, is_async: bool) -> None:
+        prev = request.extensions.get("trace")
+        if is_async:
+            async def trace(name: str, info: dict) -> None:
+                if name.endswith(("connect_tcp.started", "start_tls.started", "send_request_headers.started")):
+                    if fenced():
+                        _deny_phase_fenced()
+                if callable(prev):
+                    res = prev(name, info)
+                    if inspect.isawaitable(res):
+                        await res
+
+            request.extensions["trace"] = trace
+        else:
+            def trace(name: str, info: dict) -> None:
+                if name.endswith(("connect_tcp.started", "start_tls.started", "send_request_headers.started")):
+                    if fenced():
+                        _deny_phase_fenced()
+                if callable(prev):
+                    prev(name, info)
+
+            request.extensions["trace"] = trace
+
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        fenced = phase_fence.get()
+        if fenced is None:
+            return self._inner.handle_request(request)
+        if fenced():
+            _deny_phase_fenced()
+        self._attach_trace(request, fenced, is_async=False)
+        return self._inner.handle_request(request)
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        fenced = phase_fence.get()
+        if fenced is None:
+            return await self._inner.handle_async_request(request)
+        if fenced():
+            _deny_phase_fenced()
+        self._attach_trace(request, fenced, is_async=True)
+        return await self._inner.handle_async_request(request)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    async def aclose(self) -> None:
+        await self._inner.aclose()
+
+
+def _wrap_client_transports(client: Any) -> None:
+    transport = getattr(client, "_transport", None)
+    if transport is not None and not isinstance(transport, _PhaseFencedTransport):
+        client._transport = _PhaseFencedTransport(transport)
+    mounts = getattr(client, "_mounts", None)
+    if isinstance(mounts, dict):
+        for pattern, inner in list(mounts.items()):
+            if inner is not None and not isinstance(inner, _PhaseFencedTransport):
+                mounts[pattern] = _PhaseFencedTransport(inner)
+
+
 def _new_client(cls, default, allowed, hooks, kwargs):
     """hook を付けたクライアント。``cls`` は SDK が指定する型で、検査できない型なら送らせない。"""
     # 型は作る前に確かめる（引数を受けない型や、作るだけで資源を開く型を作らない）。
@@ -898,6 +971,7 @@ def _new_client(cls, default, allowed, hooks, kwargs):
         finally:
             _refuse_client()
     client.event_hooks = hooks(kwargs.get("verify", True), trust_env=kwargs.get("trust_env", True))
+    _wrap_client_transports(client)
     return _keep_written_url(client)
 
 

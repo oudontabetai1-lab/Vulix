@@ -315,3 +315,225 @@ def test_login_preauth_and_waf_detection_stay_gated(target, tmp_path):
     phases = [visit.phase.value for visit in owner.execution_state.phase_visits]
     assert phases == ["prepare", "discover", "explore", "discover", "explore", "validate", "finalize"], (
         phases, engine.wave_errors)
+
+
+@pytest.mark.parametrize("use_proxy", [False, True])
+def test_r1_tls_and_proxy_connect_send_zero_bytes_after_tcp_pause(tmp_path, use_proxy, monkeypatch):
+    """R1: TCP 接続完了直後に PAUSE したとき、TLS ClientHello も proxy CONNECT も 1 byte も出ない。"""
+    import socket as _socket
+
+    owner = start_owner(tmp_path, "https://127.0.0.1:9443/", ["xss"])
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    listener = _socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(3)
+    port = listener.getsockname()[1]
+    received = []
+
+    def accept_one():
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(2)
+            received.append(conn.recv(4096))
+
+    thread = threading.Thread(target=accept_one, daemon=True)
+    thread.start()
+    orig_trace = phase_gate.GuardedTransport._on_trace
+    paused = []
+
+    def pause_after_tcp(self, ticket, name, info):
+        if name.endswith("connect_tcp.complete") and not paused:
+            command(owner, pc.ControlCommandKind.PAUSE)
+            paused.append(True)
+        return orig_trace(self, ticket, name, info)
+
+    try:
+        monkeypatch.setattr(phase_gate.GuardedTransport, "_on_trace", pause_after_tcp)
+        kwargs = dict(timeout=2, trust_env=False, verify=False)
+        if use_proxy:
+            kwargs["proxy"] = f"http://127.0.0.1:{port}"
+        url = "https://127.0.0.1:9443/" if use_proxy else f"https://127.0.0.1:{port}/"
+        with pytest.raises(AbortScan):
+            with httpx.Client(**phase_gate.client_kwargs(
+                    type("E", (), {"phase_owner": owner})(), kwargs)) as client:
+                client.get(url)
+        thread.join(timeout=3)
+        assert paused and received == [b""]
+        assert owner.execution_state.budget_ref.used["target_requests"] == 0
+        assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+    finally:
+        listener.close()
+        owner.close()
+
+
+def test_r2_llm_client_blocks_second_request_waiting_in_pool_after_cancel(tmp_path):
+    """R2: llm_gate.async_client で pool 待ち中に CANCEL された 2 件目は対象へ届かない。"""
+    from wscan import llm_gate, llm_privacy
+
+    entered, release = threading.Event(), threading.Event()
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            hits.append(self.path)
+            if len(hits) == 1:
+                entered.set()
+                release.wait(4)
+            body = b"{}"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    owner = start_owner(tmp_path, base, ["xss"])
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    token = llm_gate.phase_fence.set(owner.report_sends_closed)
+    try:
+        async def exercise():
+            with llm_gate.bind_spec(
+                llm_gate.ConnectionSpec("fixture", "ollama", base),
+                purpose="fixture", operation="POST /api/generate",
+                policy=llm_privacy.build_policy("local_only", False, None),
+            ):
+                async with llm_gate.async_client(
+                    timeout=3, trust_env=False, limits=httpx.Limits(max_connections=1),
+                ) as client:
+                    first = asyncio.create_task(client.post(base + "/api/generate?first", json={}))
+                    assert await asyncio.to_thread(entered.wait, 2)
+                    second_hook_done = asyncio.Event()
+
+                    async def after_hook(request):
+                        if "second" in str(request.url):
+                            second_hook_done.set()
+
+                    client.event_hooks["request"].append(after_hook)
+                    second = asyncio.create_task(client.post(base + "/api/generate?second", json={}))
+                    await asyncio.wait_for(second_hook_done.wait(), 2)
+                    await asyncio.sleep(0.05)
+                    command(owner, pc.ControlCommandKind.CANCEL)
+                    release.set()
+                    return await asyncio.gather(first, second, return_exceptions=True)
+
+        first_res, second_res = asyncio.run(exercise())
+        assert isinstance(first_res, httpx.Response) and first_res.status_code == 200
+        assert isinstance(second_res, llm_gate.LLMDenied)
+        assert hits == ["/api/generate?first"]
+    finally:
+        release.set()
+        llm_gate.phase_fence.reset(token)
+        owner.close()
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_r5_r6_browser_concurrency_one_subresources_drain_and_abort_no_leak(target, tmp_path):
+    """R5/R6: concurrency=1 で iframe/下位資源が固まらず、PAUSE は stopping→paused、abort でも枠が漏れない。"""
+    from playwright.async_api import async_playwright
+
+    owner = start_owner(tmp_path / "drain", target.url, ["xss"], limits={"concurrency": 1})
+    owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner.advance_phase(pc.Phase.DISCOVER)
+    slow_entered, release = threading.Event(), threading.Event()
+    orig_on_hit = target.on_hit
+
+    def on_hit(path):
+        if path.startswith("/slow"):
+            slow_entered.set()
+            release.wait(3)
+        if orig_on_hit:
+            orig_on_hit(path)
+
+    target.on_hit = on_hit
+    try:
+        async def exercise():
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                try:
+                    ctx = await browser.new_context(service_workers="block")
+                    page = await ctx.new_page()
+                    await phase_gate.guard_browser(
+                        type("E", (), {"phase_owner": owner})(),
+                        type("M", (), {"_browser": browser})(),
+                    )
+                    # iframe・img・fetch・redirect・popup を含む通常ページが concurrency=1 で固まらない
+                    await page.goto(target.url, wait_until="load")
+                    await asyncio.sleep(0.2)
+                    assert "/frame" in target.hits and "/fetch" in target.hits and "/final" in target.hits
+
+                    # 2 本同時 fetch → concurrency=1 なので 1 本だけ対象へ届き、PAUSE で stopping→paused
+                    task = asyncio.create_task(
+                        page.evaluate("Promise.allSettled([fetch('/slow1'), fetch('/slow2')])"))
+                    assert await asyncio.to_thread(slow_entered.wait, 2)
+                    await asyncio.sleep(0.15)
+                    assert sum(p.startswith("/slow") for p in target.hits) == 1
+                    assert owner.in_flight_count == 1
+                    assert owner.execution_state.budget_ref.used["concurrency"] == 1
+                    command(owner, pc.ControlCommandKind.PAUSE)
+                    assert owner.execution_state.status == pc.Status.STOPPING
+                    release.set()
+                    await task
+                    await asyncio.sleep(0.1)
+                    assert owner.in_flight_count == 0
+                    assert owner.execution_state.budget_ref.used["concurrency"] == 0
+                    assert owner.execution_state.status == pc.Status.PAUSED
+                    assert sum(p.startswith("/slow") for p in target.hits) == 1
+                finally:
+                    await browser.close()
+
+        asyncio.run(exercise())
+    finally:
+        release.set()
+        owner.close()
+
+    # JS AbortController で応答前に取り消しても送信枠は漏れず、使用数は残る。
+    owner_abort = start_owner(tmp_path / "abort", target.url, ["xss"], limits={"concurrency": 1})
+    owner_abort.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
+    owner_abort.advance_phase(pc.Phase.DISCOVER)
+    release_hang = threading.Event()
+    target.on_hit = lambda path: release_hang.wait(3) if path == "/hang" else None
+    try:
+        async def exercise_abort():
+            async with async_playwright() as pw:
+                browser = await pw.chromium.launch(headless=True)
+                try:
+                    ctx = await browser.new_context(service_workers="block")
+                    page = await ctx.new_page()
+                    await phase_gate.guard_browser(
+                        type("E", (), {"phase_owner": owner_abort})(),
+                        type("M", (), {"_browser": browser})(),
+                    )
+                    await page.goto(target.url + "ok")
+                    before = owner_abort.execution_state.budget_ref.used["target_requests"]
+                    await page.evaluate("""async () => {
+                        const c = new AbortController();
+                        const p = fetch('/hang', {signal: c.signal}).catch(() => {});
+                        setTimeout(() => c.abort(), 120);
+                        await p;
+                    }""")
+                    await asyncio.sleep(0.15)
+                    assert owner_abort.in_flight_count == 0
+                    assert owner_abort.execution_state.budget_ref.used["concurrency"] == 0
+                    assert owner_abort.execution_state.budget_ref.used["target_requests"] >= before + 1
+                finally:
+                    await browser.close()
+
+        asyncio.run(exercise_abort())
+    finally:
+        release_hang.set()
+        owner_abort.close()

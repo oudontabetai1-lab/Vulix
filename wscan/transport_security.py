@@ -342,10 +342,16 @@ async def observe_tls(host: str, port: int, timeout: float, ca_cert: str = "",
 
     async def handshake(context):
         guard = contextlib.nullcontext() if send_guard is None else send_guard()
-        with guard:
-            _, writer = await asyncio.wait_for(asyncio.open_connection(
-                host, port, ssl=context, server_hostname=host,
-                ssl_handshake_timeout=timeout), timeout=timeout)
+        if hasattr(guard, "__aenter__"):
+            async with guard:
+                _, writer = await asyncio.wait_for(asyncio.open_connection(
+                    host, port, ssl=context, server_hostname=host,
+                    ssl_handshake_timeout=timeout), timeout=timeout)
+        else:
+            with guard:
+                _, writer = await asyncio.wait_for(asyncio.open_connection(
+                    host, port, ssl=context, server_hostname=host,
+                    ssl_handshake_timeout=timeout), timeout=timeout)
         try:
             peer = writer.get_extra_info("ssl_object")
             cipher = peer.cipher()
