@@ -21,8 +21,10 @@ Phase 3: Attack   — Execute attacks guided by the plan.
 Phase 4: Report   — Save evidence JSON and generate HTML report.
 """
 import asyncio
+import contextlib
 import datetime
 import fnmatch
+import functools
 import hashlib
 import json
 import math
@@ -765,7 +767,7 @@ from .chain_scanner import ChainScanner, ChainFinding
 from .ctf_flag_finder import FlagFinder
 from . import llm_budget, llm_gate, phase_gate
 from .intervention import (
-    ScanController, AbortScan, SkipField, SkipPage, finishing_unit, in_finishing_unit,
+    ScanController, AbortScan, PhaseInterrupted, SkipField, SkipPage, finishing_unit, in_finishing_unit,
 )
 from .monitor import MonitorServer
 from .payload_gen import PayloadGenerator
@@ -3427,7 +3429,11 @@ class ScanEngine:
         owner = getattr(self, "phase_owner", None)
         if phase_gate.authority(owner):
             from wscan.phase_contract import Phase
-            owner.advance_phase(Phase(phase), interrupted=interrupted)
+            while True:  # 一時停止中に着いた区切りは、再開を待ってから渡す。
+                await phase_gate.wait_resume(owner)
+                owner.advance_phase(Phase(phase), interrupted=interrupted)
+                if owner.execution_state.phase == Phase(phase) or not owner.pause_pending():
+                    break
             # 停止・確認の境界では、次の探索を始めずに後始末へ回る。
             if phase in ("discover", "explore") and (
                     owner.fence_active() or owner.execution_state.phase != Phase(phase)):
@@ -3503,10 +3509,14 @@ class ScanEngine:
 
     def _browser_phase_fence_check(self, action_label: str, url: str = "") -> None:
         """Enforce active controller/phase send fence right before browser navigation/JS submit."""
+        gated = phase_gate.engine_owner(self)
+        if gated is not None and gated.pause_pending():
+            raise PhaseInterrupted("operator_pause")  # 再開後にやり直す。
         ctrl = getattr(self, "controller", None)
         if ctrl is not None and callable(getattr(ctrl, "phase_fenced", None)) and ctrl.phase_fenced():
             reason = getattr(ctrl, "_phase_fence_reason", "") or "phase_fence_active"
-            raise AbortScan(f"Action fenced: {reason}")
+            if gated is None or gated.sends_halted():
+                raise AbortScan(f"Action fenced: {reason}")
         owner = getattr(self, "phase_owner", None)
         if owner is None:
             return
@@ -4223,6 +4233,9 @@ class ScanEngine:
     ) -> None:
         if not self.enable_checkpoint or self.checkpoint is None:
             return
+        if phase_gate.unit_interrupted(self):
+            self.wave_errors.append(f"phase_pause_unit_incomplete:{check}")
+            return
         self.checkpoint.mark_done(url, field_name, form_index, check, is_url_param)
 
     def _checkpoint_truncation_exhausted_ip(self, ip, check: str) -> bool:
@@ -4276,6 +4289,9 @@ class ScanEngine:
 
     def _checkpoint_mark_done_ip(self, ip, check: str) -> None:
         if not self.enable_checkpoint or self.checkpoint is None:
+            return
+        if phase_gate.unit_interrupted(self):
+            self.wave_errors.append(f"phase_pause_unit_incomplete:{check}")
             return
         self.checkpoint.mark_done_ip(ip, check)
 
@@ -4948,6 +4964,8 @@ class ScanEngine:
             gated = phase_gate.engine_owner(self)
             self._phase_authority_active = False
             fence_token = llm_gate.phase_fence.set(gated.report_sends_closed if gated is not None else None)
+            wait_token = llm_gate.phase_wait.set(
+                functools.partial(phase_gate.wait_resume, gated) if gated is not None else None)
             try:
                 return await self._run()
             except BaseException as exc:
@@ -4966,6 +4984,7 @@ class ScanEngine:
                     await phase_gate.drain_api_requests(owner)
                     owner.close()
                 llm_gate.phase_fence.reset(fence_token)
+                llm_gate.phase_wait.reset(wait_token)
                 _aclose = getattr(_pg, "aclose", None)
                 if callable(_aclose):
                     try:
@@ -5270,6 +5289,8 @@ class ScanEngine:
                 # 通常 _scan_field 末尾で reset 済みだが、例外離脱時の漏れに備えた安全ネット。
                 _FIELD_ATTACK_DEADLINE.set(None)
                 _owner = getattr(self, "phase_owner", None)
+                with contextlib.suppress(AbortScan):  # 一時停止中なら再開を待ってから判定する。
+                    await phase_gate.wait_resume(gated)
                 _verify_fenced = (
                     scan_aborted
                     or self.scan_aborted
@@ -5337,6 +5358,8 @@ class ScanEngine:
             self._profile("report: done")
             # 検査後（レポート生成中）の stop も終端状態は中断にする。
             scan_aborted = scan_aborted or self.scan_aborted
+            with contextlib.suppress(AbortScan):
+                await phase_gate.wait_resume(gated)
             self._finish_phase_recording(self._terminal_status(scan_aborted=scan_aborted))
 
             if self.monitor:
@@ -7638,6 +7661,7 @@ class ScanEngine:
         owner = phase_gate.engine_owner(self)
         if owner is None:
             return True
+        await phase_gate.wait_resume(owner)
         conf = (
             owner.open_boundary_confirmation(pc.Phase.EXPLORE, grant_remaining_seconds=grant_remaining_seconds,
                                              session_remaining_seconds=session_remaining_seconds)

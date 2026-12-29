@@ -6854,6 +6854,7 @@ class MonitorServer:
         from wscan import phase_contract as pc, phase_gate
         owner = getattr(self, "phase_owner", None)
         if phase_gate.authority(owner):
+            await phase_gate.wait_resume(owner)
             ok, reason, cid = await self._wait_authority_confirmation(
                 owner, owner.open_boundary_confirmation(pc.Phase.EXPLORE),
                 timeout=timeout, interactive_kind="crawl_review",
@@ -6895,6 +6896,7 @@ class MonitorServer:
         from wscan import phase_gate
         owner = getattr(self, "phase_owner", None)
         if phase_gate.authority(owner):
+            await phase_gate.wait_resume(owner)
             ok, _reason, _cid = await self._wait_authority_confirmation(
                 owner, owner.open_plan_confirmation(),
                 timeout=timeout, interactive_kind="plan_review",

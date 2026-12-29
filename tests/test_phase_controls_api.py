@@ -604,28 +604,18 @@ def test_applied_commands_are_audited_without_request_content(server, live, monk
     assert [(action, detail) for action, _, detail in records] == [("execution_command", "scan cancel control")]
 
 
-# ---- pause / resume は公開の口では断る ----
+# ---- pause / resume を公開の口で受け付ける ----
 
-PAUSE_DENIED = {"reason_code": "unsupported_execution_contract", "reasons": ["pause_not_available"]}
-
-
-@pytest.mark.parametrize("kind", ["pause", "resume"])
-def test_public_mouths_refuse_pause_and_resume_without_any_effect(server, live, kind):
-    before = cp.checkpoint_path(live.scan_dir).read_bytes()
-    response = post(server, command(live, kind))
-    assert (response.status_code, response.json()) == (422, PAUSE_DENIED)
+def test_public_mouths_accept_pause_and_resume(server, live):
+    paused = post(server, command(live, "pause", "p"))
+    assert (paused.status_code, paused.json()["receipt"]["state"]) == (200, "applied")
+    assert live.execution_state.status == pc.Status.PAUSED and live.fence_active()
     with client(server).websocket_connect(WS) as ws:
         ws_result(ws, "scan_snapshot")
-        ws.send_json({"action": "execution_command", "scan_id": "scan", "command": command(live, kind)})
+        ws.send_json({"action": "execution_command", "scan_id": "scan", "command": command(live, "resume", "r")})
         result = ws_result(ws)
-    assert (result["status_code"], result["data"]) == (422, PAUSE_DENIED)
-    unchanged(live, before)
-    assert not live.fence_active()
-    body = command(live, kind)
-    live.close()
-    server.phase_owner = None
-    assert post(server, body).json() == PAUSE_DENIED
-    assert cp.checkpoint_path(live.scan_dir).read_bytes() == before
+    assert (result["status_code"], result["data"]["receipt"]["state"]) == (200, "applied")
+    assert live.execution_state.status == pc.Status.RUNNING and not live.fence_active()
 
 
 # ---- 確認待ちの間の stop / pause ----

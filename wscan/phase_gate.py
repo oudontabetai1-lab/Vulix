@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from . import phase_contract as pc
-from .intervention import AbortScan
+from .intervention import AbortScan, PhaseInterrupted
 from .phase_runtime import PhaseFenceBlocked
 from .runtime_scope_guard import ScopePolicy, runtime_scope_decision
 
@@ -38,9 +38,93 @@ def engine_owner(engine: Any) -> Any:
     return owner if authority(owner) else None
 
 
+# ── 一時停止: 送る前に断り、再開後にやり直す ──────────────────────────────
+# 要求は保留しない。page の timeout や空の画面を「脆弱性なし」と読み、応答時間の判定にも停止時間が混ざる。
+_attempt: contextvars.ContextVar = contextvars.ContextVar("vulix_probe_attempt", default=None)
+_unit_mark: contextvars.ContextVar = contextvars.ContextVar("vulix_unit_pause_mark", default=None)
+
+
+def in_attempt() -> bool:
+    return _attempt.get() is not None
+
+
+def interrupted(owner: Any) -> bool:
+    """今の試行が一時停止で断られたか。"""
+    hits = _attempt.get()
+    return hits is not None and owner.pause_hits != hits
+
+
+async def wait_resume(owner: Any) -> None:
+    """一時停止中なら再開まで待つ。取消・失効・保存失敗は直ちに中止する。
+
+    やり直しの単位の中では待たない（送信意図を持ったまま待つと drain が終わらない）。
+    """
+    if not authority(owner) or _attempt.get() is not None or not owner.pause_pending():
+        return
+    from .engine import _exclude_from_field_deadline
+    start, checked = time.monotonic(), 0.0
+    while owner.pause_pending():
+        await asyncio.sleep(0.05)
+        if time.monotonic() - checked >= 1.0:
+            checked = time.monotonic()
+            with contextlib.suppress(PhaseFenceBlocked):
+                owner.check_owner()
+    _exclude_from_field_deadline(start, time.monotonic())
+    if owner.sends_halted():
+        raise AbortScan(f"Action fenced: {owner.execution_state.reason_code or 'phase_fence_active'}")
+
+
+async def redo(owner: Any, run: Any, snapshot: Any = None):
+    """一時停止に当たった試行を捨て、再開後にやり直す。入れ子は外側に任せる。
+
+    ``snapshot()`` は、捨てる試行が残した失敗の印を戻す関数を返す。
+    """
+    if not authority(owner) or _attempt.get() is not None:
+        return await run()
+    while True:
+        await wait_resume(owner)
+        hits = owner.pause_hits
+        restore = snapshot() if snapshot else None
+        token = _attempt.set(hits)
+        try:
+            result = await run()
+            if owner.pause_hits == hits:
+                return result
+        except PhaseInterrupted:
+            pass
+        except Exception:
+            if owner.pause_hits == hits:
+                raise
+        finally:
+            _attempt.reset(token)
+            owner.pause_absorbed += owner.pause_hits - hits
+        if restore:
+            restore()
+
+
+async def unsent_retry(owner: Any, run: Any):
+    """送る前に断られた要求を、再開後に出し直す。やり直しの単位の中では外側に任せる。"""
+    while True:
+        try:
+            return await run()
+        except PhaseInterrupted:
+            if _attempt.get() is not None:
+                raise
+            owner.pause_absorbed += 1
+            await wait_resume(owner)
+
+
+def unit_interrupted(engine: Any) -> bool:
+    """今の単位で、やり直せなかった送信があるか（完了にしない）。"""
+    owner, mark = engine_owner(engine), _unit_mark.get()
+    return owner is not None and mark is not None and owner.pause_hits - owner.pause_absorbed > mark
+
+
 def _blocked(owner: Any, exc: PhaseFenceBlocked):
     """検査全体が閉じたなら中止、その送信だけの拒否ならそのまま伝える。"""
-    if owner.fence_active():
+    if exc.reason_code == "operator_pause":
+        raise PhaseInterrupted("operator_pause") from exc
+    if owner.sends_halted():
         raise AbortScan(f"Action fenced: {exc.reason_code}") from exc
     raise exc
 
@@ -93,9 +177,18 @@ async def async_send_guard(owner: Any, url: str, method: str = "GET"):
     if not authority(owner):
         yield
         return
-    ticket = await _reserve_async(owner, url, method)
+
+    async def open_ticket():
+        ticket = await _reserve_async(owner, url, method)
+        try:
+            _dispatch(owner, ticket)
+        except BaseException:
+            owner.settle_send(ticket)
+            raise
+        return ticket
+
+    ticket = await unsent_retry(owner, open_ticket)
     try:
-        _dispatch(owner, ticket)
         yield
     finally:
         owner.settle_send(ticket)
@@ -115,6 +208,10 @@ async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     seconds = seconds if math.isfinite(seconds) and seconds > 0 else 30
     if not authority(owner):
         return await send(seconds * 1000)
+    return await unsent_retry(owner, lambda: _api_request_once(owner, url, send, seconds))
+
+
+async def _api_request_once(owner: Any, url: str, send: Any, seconds: float):
     state = seed_send_state.get()
     # 予約前に未配達の取消を届け、処理済みの取消履歴と区別する。
     await asyncio.sleep(0)
@@ -186,6 +283,7 @@ def begin_step(engine: Any) -> None:
         owner.begin_step()
     except PhaseFenceBlocked as exc:
         raise AbortScan(f"Action fenced: {exc.reason_code}") from exc
+    _unit_mark.set(owner.pause_hits - owner.pause_absorbed)
 
 
 # ── HTTPX ────────────────────────────────────────────────────────────────
@@ -203,7 +301,10 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
 
     def _on_trace(self, ticket: Any, name: str, info: dict) -> None:
         if name.endswith("connect_tcp.started"):
-            if self._owner.fence_active():
+            if self._owner.pause_pending():
+                self._owner.pause_hits += 1
+                raise PhaseInterrupted("operator_pause")
+            if self._owner.sends_halted():
                 _blocked(self._owner, PhaseFenceBlocked(
                     self._owner.execution_state.reason_code or "phase_fence_active"))
         elif name.endswith(("start_tls.started", "send_request_headers.started")):
@@ -235,11 +336,14 @@ class GuardedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
     async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
         if self._inner is None:
             self._inner = httpx.AsyncHTTPTransport(**self._options)
+        prev = request.extensions.get("trace")
+        # 断られるのは本文を書き出す前なので、同じ request を出し直せる。
+        return await unsent_retry(self._owner, lambda: self._handle_once(request, prev))
+
+    async def _handle_once(self, request: httpx.Request, prev: Any) -> httpx.Response:
         ticket = await _reserve_async(self._owner, str(request.url), request.method)
         try:
             if isinstance(self._inner, httpx.AsyncHTTPTransport):
-                prev = request.extensions.get("trace")
-
                 async def trace(name: str, info: dict) -> None:
                     self._on_trace(ticket, name, info)
                     if callable(prev):
@@ -569,6 +673,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         goto, lock = page.goto, asyncio.Lock()
 
         async def guarded_goto(*args: Any, **kwargs: Any):
+            await wait_resume(owner)
             async with lock:
                 nav = _push_nav(page)
                 url = args[0] if args else kwargs.get("url")
@@ -628,6 +733,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
 
         def wrap(operation):
             async def guarded(*args: Any, **kwargs: Any):
+                await wait_resume(owner)
                 async with drop_on_failure():
                     return await operation(*args, **kwargs)
 
@@ -839,6 +945,32 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     # route.fetch は CDP Fetch を通らないので、呼ぶ側がこの owner で判定する。
     browser._vulix_phase_owner = owner
     # route の予備経路が、失敗を返した goto の応答を捨てるために使う。
+    def redoable(operation):
+        async def run(*args: Any, **kwargs: Any):
+            return await redo(owner, lambda: operation(*args, **kwargs))
+
+        return run
+
+    def resubmittable(operation):
+        async def run(*args: Any, **kwargs: Any):
+            start, tried = manager.page.url, False
+
+            async def attempt():
+                nonlocal tried
+                if tried:  # 断られた画面からは送れないので、送る前の画面へ戻る。
+                    await manager.navigate(start)
+                tried = True
+                return await operation(*args, **kwargs)
+
+            return await redo(owner, attempt)
+
+        return run
+
+    for name, wrapper in (("navigate", redoable), ("auto_login", redoable),
+                          ("fill_and_submit_form", resubmittable),
+                          ("fill_and_submit_form_multi", resubmittable)):
+        if operation := getattr(manager, name, None):
+            setattr(manager, name, wrapper(operation))
     browser._vulix_active_goto = lambda frame: _current_nav(frame.page) if frame == frame.page.main_frame else None
 
 
@@ -860,7 +992,7 @@ def body_read_would_send(manager: Any, response: Any) -> bool:
     if not authority(owner):
         return False
     request = response.request
-    return (owner.fence_active() or request.resource_type not in _RETAINED_BODY_TYPES
+    return (owner.sends_halted() or request.resource_type not in _RETAINED_BODY_TYPES
             or request.method == "HEAD" or response.status == 304)
 
 

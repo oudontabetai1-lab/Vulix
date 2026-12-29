@@ -411,7 +411,7 @@ def test_llm_requests_are_refused_after_the_phase_closes():
     ("fetch", "HEAD", False, True), ("document", "GET", True, True),
 ])
 def test_body_reads_that_would_send_are_skipped(kind, method, fence, expected):
-    owner = SimpleNamespace(recording_only=False, fence_active=lambda: fence)
+    owner = SimpleNamespace(recording_only=False, sends_halted=lambda: fence)
     manager = SimpleNamespace(_browser=SimpleNamespace(_vulix_phase_owner=owner))
     response = SimpleNamespace(status=200, request=SimpleNamespace(resource_type=kind, method=method))
     assert phase_gate.body_read_would_send(manager, response) is expected

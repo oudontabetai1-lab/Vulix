@@ -169,7 +169,16 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 残る形はその前のコメントにあり、機能有効化の前提は未充足。権限付きの起動は site isolation を切り
 （別 process の iframe の遷移が送られないため）、`--site-per-process` は開始前に断る。
 使用数は checkpoint の `budget_ref` が唯一の台帳で、保存は fsync し、失敗したら送らない。止められない構成は
-`phase_gate._UNCONTROLLED` が開始前に断る。browser は Worker・SharedWorker・WebSocket 等を無効にし、
+`phase_gate._UNCONTROLLED` が開始前に断る。
+
+一時停止は中止ではない（`AbortScan` を投げず fence で待つ）。要求は保留せず**送る前に断り**（`PhaseInterrupted`）、
+再開後にやり直す。保留すると page の timeout や空の画面を陰性と読み、応答時間の判定に停止時間が混ざる。
+やり直しの単位は `scanners/base.py` の `_REDOABLE`（送信意図の記録と時間計測はこの内側）と、`phase_gate` が包む
+`navigate` / `auto_login` / `fill_and_submit_form(_multi)`。単位の中では待たない（意図を持ったまま待つと
+drain が終わらない）。単位の外の httpx 要求は `phase_gate.unsent_retry` がその場で待つ。**scanner に送信の口を
+足すときは、`_send_probe` を通すか `_REDOABLE` に名前を足す。** 同期の送信口（`send_guard`・同期 transport）は
+待てず、呼び出し元へ `PhaseInterrupted` が出る。区切り停止は始めた単位を送り切り（`_unit_open`）、
+Finalize を通って `partial` / `stopped_at_safe_boundary` で終わる。browser は Worker・SharedWorker・WebSocket 等を無効にし、
 本文が手元に残らない型の `response.body()` は読まない（Playwright が判定の外で取り直すため）。
 
 ### 主要モジュール（`wscan/`）
@@ -180,7 +189,7 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |
 | `monitor.py` | FastAPI+WebSocket ダッシュボード（`MonitorServer`）。**`None` でも動く**（`--no-monitor`/バッチ） |
 | `phase_contract.py` / `phase_runtime.py` | 5フェーズの型・遷移 reducer と単一 checkpoint owner。通常検査の記録専用訪問、commit 後の読取り投影、writer lease の解放を管理。authority は既定のまま維持し、記録専用を送信証拠へ昇格させない |
-| `phase_api.py` | 実行操作の HTTP（`POST /api/v1/scans/{scan_id}/execution/commands`）と WS（`execution_command`）が共有する入力検証と安全な応答。操作者・方針・認証の事実は本文から取らず、適用は `PhaseRunOwner.apply_operator_command`（CLI の確認も同じ口）。型付き開始（`command_id` + `start_intent`、`MonitorServer.typed_scan_start` → `commit_start` → serve の実行ループ）は内部配線だけで、`phase_api.start_enabled()` が False の間、`execution` を含む開始要求は入口（HTTP・WS・定期実行）が 422 で断る。開ける口はこの述語だけ（env・設定・要求からは開かない）。設定の変換は `phase_settings.normalize_execution` の 1 か所（有限の深さは上限 4 種と全 URL の読取り承認が必須）。権限付きの checkpoint は `execution` なしでは再開しない。公開の口の `pause` / `resume` も 422（`pause_not_available`）。権限付きの検査の旧画面・キー入力は abort だけで、型付き cancel にもなる。操作者の receipt は 256 件まで。driver の command ID の接頭辞は `phase_contract.DRIVER_COMMAND_PREFIXES`（新しい接頭辞は必ず足す。足さないと操作者の件数に数える） |
+| `phase_api.py` | 実行操作の HTTP（`POST /api/v1/scans/{scan_id}/execution/commands`）と WS（`execution_command`）が共有する入力検証と安全な応答。操作者・方針・認証の事実は本文から取らず、適用は `PhaseRunOwner.apply_operator_command`（CLI の確認も同じ口）。型付き開始（`command_id` + `start_intent`、`MonitorServer.typed_scan_start` → `commit_start` → serve の実行ループ）は内部配線だけで、`phase_api.start_enabled()` が False の間、`execution` を含む開始要求は入口（HTTP・WS・定期実行）が 422 で断る。開ける口はこの述語だけ（env・設定・要求からは開かない）。設定の変換は `phase_settings.normalize_execution` の 1 か所（有限の深さは上限 4 種と全 URL の読取り承認が必須）。権限付きの checkpoint は `execution` なしでは再開しない。権限付きの検査の旧画面・キー入力は abort だけで、型付き cancel にもなる。操作者の receipt は 256 件まで。driver の command ID の接頭辞は `phase_contract.DRIVER_COMMAND_PREFIXES`（新しい接頭辞は必ず足す。足さないと操作者の件数に数える） |
 | `phase_gate.py` | 権限付きの検査の送信口（httpx transport・browser 全体の CDP Fetch・APIRequestContext・TLS handshake）と開始前の拒否一覧。**対象へ送る経路を足すときは必ず通す**（httpx は `engine.httpx_client_kwargs` か `phase_gate.client_kwargs`） |
 | `attack_planner.py` / `action_plan.py` | 攻撃計画とデータ構造 |
 | `adaptive_payload.py` / `payload_gen.py` / `payload_encoder.py` / `payload_learning.py` | バイパス生成(LLM)・ペイロード生成/符号化/成功率学習 |

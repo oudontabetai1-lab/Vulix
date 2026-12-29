@@ -254,6 +254,14 @@ class Bind:
 _current: ContextVar[Bind | None] = ContextVar("wscan_llm_bind", default=None)
 # 権限付きの検査が入れる「もう送らない」の判定。True を返したら LLM も送らない。
 phase_fence: ContextVar[Any] = ContextVar("wscan_llm_phase_fence", default=None)
+phase_wait: ContextVar[Any] = ContextVar("wscan_llm_phase_wait", default=None)
+
+
+async def wait_phase() -> None:
+    """一時停止中は LLM への送信も待つ（断ると計画が既定値に落ちて見逃す）。"""
+    wait = phase_wait.get()
+    if wait is not None:
+        await wait()
 
 
 @contextmanager
@@ -833,6 +841,7 @@ def sync_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
 
 def async_event_hooks(verify: Any = True, *, trust_env: bool = True) -> dict:
     async def on_request(request: httpx.Request) -> None:
+        await wait_phase()
         bound = _current.get()
         is_saved = bool(bound is not None and bound.spec.saved)
         proxy_active = env_proxy_applies(str(request.url)) if (is_saved and trust_env) else False
@@ -904,6 +913,7 @@ class _PhaseFencedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         if is_async:
             async def trace(name: str, info: dict) -> None:
                 if name.endswith(("connect_tcp.started", "start_tls.started", "send_request_headers.started")):
+                    await wait_phase()
                     if fenced():
                         _deny_phase_fenced()
                 if callable(prev):
@@ -935,6 +945,7 @@ class _PhaseFencedTransport(httpx.BaseTransport, httpx.AsyncBaseTransport):
         fenced = phase_fence.get()
         if fenced is None:
             return await self._inner.handle_async_request(request)
+        await wait_phase()
         if fenced():
             _deny_phase_fenced()
         self._attach_trace(request, fenced, is_async=True)

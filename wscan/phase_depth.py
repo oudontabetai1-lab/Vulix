@@ -71,13 +71,17 @@ def eligible_reads(owner) -> tuple[str, ...]:
 
 async def observe_seed(engine, url: str):
     """seed の開始・結果を永続化する。要求数は下層の hop だけが数える。"""
-    from .scanners.security_headers import SecurityHeadersScanner, evaluate_security_header_rules
     owner = phase_gate.engine_owner(engine)
     if owner is None or not ready(owner):
         raise phase_gate.PhaseUnsupported(["read_plan_unapproved"])
     url = url.split("#", 1)[0]
     if url not in eligible_reads(owner):
         raise phase_gate.PhaseUnsupported(["read_plan_unapproved"])
+    return await phase_gate.redo(owner, lambda: _observe_seed_once(engine, owner, url))
+
+
+async def _observe_seed_once(engine, owner, url: str):
+    from .scanners.security_headers import SecurityHeadersScanner, evaluate_security_header_rules
     lid = seed_id(url)
     decision = owner.admit_action(
         owner.make_work_ref(lid, strategy_id="seed:direct_get"),

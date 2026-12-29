@@ -146,6 +146,19 @@ def test_normal_probe_and_payload_fences_zero_sends_after_immediate_control(tmp_
     assert owner.fence_active() is True
     assert ctrl.phase_fenced() is True
 
+    if cmd_kind == pc.ControlCommandKind.PAUSE:
+        # 一時停止は中止せず、再開するまで送らずに待つ。
+        with pytest.raises(asyncio.TimeoutError):
+            asyncio.run(asyncio.wait_for(scanner._send_probe(ip, fake_send, payload_fingerprint="fp-2"), 0.3))
+        assert sent_count["n"] == 1
+        owner.apply_command(pc.ControlCommand(
+            command_id="cmd-resume", identity=owner.identity, expected_revision=owner.revision,
+            kind=pc.ControlCommandKind.RESUME))
+        asyncio.run(scanner._send_probe(ip, fake_send, payload_fingerprint="fp-2"))
+        assert sent_count["n"] == 2
+        owner.close()
+        return
+
     # Queued probe MUST raise AbortScan and issue 0 sends.
     with pytest.raises(AbortScan):
         asyncio.run(scanner._send_probe(ip, fake_send, payload_fingerprint="fp-2"))
@@ -200,8 +213,8 @@ def test_httpx_token_managed_blocks_initial_and_retry_sends_when_fenced(tmp_path
 
     scanner._refresh_httpx_token = _fake_refresh  # type: ignore[method-assign]
 
-    with pytest.raises(AbortScan):
-        asyncio.run(
+    with pytest.raises(asyncio.TimeoutError):  # 再開するまで再送を始めない
+        asyncio.run(asyncio.wait_for(
             scanner._send_httpx_token_managed(
                 _FakeClient(),
                 "POST",
@@ -209,14 +222,14 @@ def test_httpx_token_managed_blocks_initial_and_retry_sends_when_fenced(tmp_path
                 {"name": "x"},
                 {"X-CSRF-Token": "old-tok"},
                 "json",
-            )
+            ), 0.3)
         )
     # Initial request fired once; retry was FENCED (0 retry sends)!
     assert requests_sent["n"] == 1
 
     # Subsequent new httpx call while fenced sends 0 requests.
-    with pytest.raises(AbortScan):
-        asyncio.run(
+    with pytest.raises(asyncio.TimeoutError):  # 再開するまで再送を始めない
+        asyncio.run(asyncio.wait_for(
             scanner._send_httpx_token_managed(
                 _FakeClient(),
                 "POST",
@@ -224,7 +237,7 @@ def test_httpx_token_managed_blocks_initial_and_retry_sends_when_fenced(tmp_path
                 {"name": "y"},
                 {"X-CSRF-Token": "old-tok"},
                 "json",
-            )
+            ), 0.3)
         )
     assert requests_sent["n"] == 1
     owner.close()
@@ -618,8 +631,8 @@ def test_direct_get_stale_owner_epoch_and_after_send_persist_failure_zero_sends(
     assert isinstance(stale_rej, pc.Rejection) and stale_rej.reason_code == "stale_revision"
     assert owner.fence_active() is True
 
-    with pytest.raises(AbortScan):
-        asyncio.run(scanner._get("http://127.0.0.1:9000/app"))
+    with pytest.raises(asyncio.TimeoutError):  # 一時停止中は送らずに待つ
+        asyncio.run(asyncio.wait_for(scanner._get("http://127.0.0.1:9000/app"), 0.3))
     assert get_calls["n"] == 0
 
     # 2. Stale owner_epoch denies admit_action -> 0 sends.
