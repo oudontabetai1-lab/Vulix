@@ -844,6 +844,7 @@ def test_legacy_ui_zero_checks_rejection_and_agent_allowance():
     for name in [
         "mfaImapFields", "mfaTotpFields", "parseHeaderText",
         "authHeaderFields", "timeWindowFields", "mfaImapPassword",
+        "testValueFields", "engineFields",
         "collectRoleModels", "collectAccounts", "collectFlows",
         "submitScanConfig", "submitHybridScan", "submitAgentScan",
     ]:
