@@ -6,11 +6,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import hashlib
+import html
 import inspect
 import ipaddress
 import json
+import re
 import urllib.request
 from typing import Any
 
@@ -248,44 +251,127 @@ def client_kwargs(engine: Any, kwargs: dict) -> dict:
     return kwargs
 
 
+# ── 文書の本文の先読み規則 ────────────────────────────────────────────────
+
+# 本文を確かめる上限。超える文書と、時間内に読み終わらない文書は表示しない。
+_DOCUMENT_BODY_LIMIT = 5 * 1024 * 1024
+_DOCUMENT_BODY_WAIT = 10.0
+_BROWSER_SLOT_WAIT_LIMIT = 15.0
+# byte 列では読めない文字コードの label (UTF-16 の別名と UTF-32)。
+_UNREADABLE_CHARSET = re.compile(r"""charset\s*=\s*["']?\s*(utf-?(16|32)|unicode|ucs-2|iso-10646-ucs-2|csunicode)""", re.I)
+_SCRIPT_TAG = re.compile(rb"<(?:[^\t\n\f\r />:<]+:)?script(?=[\t\n\f\r />])", re.I)
+# ISO-2022-JP で、文字を生まずに tag の中へ挟める切替。
+_ISO2022_SWITCH = re.compile(rb"\x1b(?:\([BJI]|\$[@B]|\$\(D)")
+_ATTRIBUTE = re.compile(rb"""[\t\n\f\r /]*([^\t\n\f\r />][^\t\n\f\r />=]*)"""
+                        rb"""(?:[\t\n\f\r ]*=[\t\n\f\r ]*("[^"]*"|'[^']*'|[^\t\n\f\r >]*))?""")
+
+
+def document_headers_judgeable(headers: list[dict]) -> bool | None:
+    """本文を確かめる文書なら True、確かめる必要がなければ False、表示してはいけないなら None。"""
+    values: dict[str, list[str]] = {}
+    for h in headers:  # 同じ名前が重なる応答は、確かめる側に倒す。
+        values.setdefault(h["name"].lower(), []).append(h["value"].strip().lower())
+    dispositions = values.get("content-disposition", [])
+    if dispositions and all(v.startswith("attachment") for v in dispositions):
+        return False
+    types = values.get("content-type", [])
+    kinds = [part.split(";")[0].strip() for v in types for part in v.split(",")]
+    if any(k.startswith("multipart/") for k in kinds) or any(_UNREADABLE_CHARSET.search(v) for v in types):
+        return None  # 終わらない本文と、byte 列では読めない文字コード。
+    # 型が正しく書かれていて HTML でも XML でもないときだけ読まない。
+    if kinds and all(re.fullmatch(r"[\w.+-]+/[\w.+-]+", k) and "html" not in k and "xml" not in k
+                     and k not in ("unknown/unknown", "application/unknown") for k in kinds):
+        return False
+    lengths = values.get("content-length", [])
+    return None if any(v.isdigit() and int(v) > _DOCUMENT_BODY_LIMIT for v in lengths) else True
+
+
+def document_body_judgeable(body: bytes) -> bool:
+    """元本文をそのまま表示できるか。規則らしい文字列や判定不能な本文は文書だけ断る。"""
+    if (len(body) > _DOCUMENT_BODY_LIMIT or body[:2] in (b"\xff\xfe", b"\xfe\xff")
+            or b"<\x00" in body or b"<!ENTITY" in body):
+        return False
+    if _ISO2022_SWITCH.search(body):
+        # 切替を除いた本文に規則があれば、ISO-2022-JP として読むと現れ得るので判定しない。
+        plain = _ISO2022_SWITCH.sub(b"", body)
+        if not document_body_judgeable(plain):
+            return False
+    budget = 4 * len(body) + 4096  # 属性を読み直させる本文に時間を使い切らない。
+    for tag in _SCRIPT_TAG.finditer(body):
+        position = tag.end()
+        while attribute := _ATTRIBUTE.match(body, position):
+            raw = attribute[2] or b""
+            quoted = raw[:1] in (b'"', b"'")
+            unclosed = quoted and (len(raw) < 2 or raw[-1:] != raw[:1])
+            budget -= (len(body) if unclosed else attribute.end()) - position
+            if budget < 0:
+                return False
+            if unclosed:  # 閉じない引用は tag にならない。
+                break
+            position = attribute.end()
+            if attribute[1].lower() == b"type":  # 同じ名前は最初の属性が効く。
+                value = html.unescape((raw[1:-1] if quoted else raw).decode("latin-1"))
+                if value.strip("\t\n\f\r ").lower() == "speculationrules":
+                    return False  # script 内の文字列かもしれない。証拠や CSP hash を変えず、表示を断る。
+                break
+    return True
+
+
 # ── Browser ──────────────────────────────────────────────────────────────
 
 # CDP Fetch が handshake を捕まえない経路は、ページから使えなくする。WebSocket は
 # context の route で閉じるが、worker の中のものは閉じられないので worker ごと無効にする。
 # ponytail: worker を使う画面は検査できない。worker target ごとに CDP を張れば外せる。
-# 先読み (Speculation Rules) はブラウザ側で切れず、CDP Fetch にも出ないので、規則の script と
-# header を外す。これは普通の画面で試した形では外れるというだけで、画面側が妨げれば外れない。
-# 権限付きの検査を使えるようにする前に必ず閉じる: 次の規則は残り、範囲の判定も使用数も通らず、
-# 停止後にも送られ得る。
-#   - HTML の宣言型 shadow root
-#   - opener のある popup (window を使い回し、この script が走り直さない)
-#   - 画面側が DOM の remove / getAttribute / trim / querySelectorAll / localName を上書きするか、
-#     同名の入力欄で隠す (clobbering) 画面 (この script は画面と同じ world で走る)
+# 先読み (Speculation Rules) はブラウザ側で切れず、CDP Fetch にも出ない。HTTP で届く文書の静的な規則は
+# 本文に規則らしい tag がある文書は表示せず、script が足す規則は下の script が外し、header も外す。
+# 本文を書き換えると script 内の文字列・CSP hash・元本文の証拠を変えるので、書き換えない。
+# 残る形は次の 3 つで、範囲の判定も使用数も通らない。
+#   - window.open(url) の popup で、読み込みの完了前に画面の script が足す規則（window を使い回すため、
+#     この script はその文書では load まで見られない）
+#   - script が文字列を組み立てて document.write で宣言型 shadow root ごと書く規則
+#     （閉じた shadow root は script から見えず、本文にも tag が現れない）
+#   - HTTP を通らない文書（blob: の URL など）の、閉じた宣言型 shadow root の規則
 _HARDEN_SCRIPT = """(() => {
   for (const name of ['Worker', 'SharedWorker', 'WebTransport', 'RTCPeerConnection', 'webkitRTCPeerConnection']) {
     try { Object.defineProperty(self, name, {value: undefined}); } catch (e) {}
   }
   try { navigator.serviceWorker.register = () => Promise.reject(new Error('disabled')); } catch (e) {}
-  // 先読み (Speculation Rules) は判定に出ないので、規則の script を外す (限界は上のコメント)。
+  // 画面が後から prototype を差し替えたり同名の欄で隠したりしても効くよう、今の実体を握る。
+  const call = Function.prototype.call.bind(Function.prototype.call);
+  const read = (owner, key) => Object.getOwnPropertyDescriptor(owner, key).get;
+  const nodeType = read(Node.prototype, 'nodeType'), localName = read(Element.prototype, 'localName');
+  const target = read(MutationRecord.prototype, 'target'), added = read(MutationRecord.prototype, 'addedNodes');
+  const size = read(NodeList.prototype, 'length'), item = NodeList.prototype.item;
+  const {getAttribute, remove, querySelectorAll, attachShadow} = Element.prototype;
+  const {trim, toLowerCase} = String.prototype;
+  const Observer = MutationObserver, observe = Observer.prototype.observe, apply = Reflect.apply;
   const drop = n => {
-    if (n.localName === 'script' && String(n.getAttribute('type')).trim().toLowerCase() === 'speculationrules') n.remove();
+    if (call(nodeType, n) === 1 && call(localName, n) === 'script'
+        && call(toLowerCase, call(trim, '' + call(getAttribute, n, 'type'))) === 'speculationrules') call(remove, n);
   };
-  const watch = root => new MutationObserver(records => {
-    for (const record of records) {
-      drop(record.target);
-      for (const n of record.addedNodes) if (n.nodeType === 1) { drop(n); n.querySelectorAll('script').forEach(drop); }
+  const watch = root => call(observe, new Observer(records => {
+    for (let i = 0; i < records.length; i++) {
+      drop(call(target, records[i]));
+      const nodes = call(added, records[i]);
+      for (let j = 0; j < call(size, nodes); j++) {
+        const n = call(item, nodes, j);
+        if (call(nodeType, n) !== 1) continue;
+        drop(n);
+        const scripts = call(querySelectorAll, n, 'script');
+        for (let k = 0; k < call(size, scripts); k++) drop(call(item, scripts, k));
+      }
     }
-  }).observe(root, {subtree: true, childList: true, attributes: true, attributeFilter: ['type']});
+  }), root, {subtree: true, childList: true, attributes: true});  // filter の配列は差し替えられる。
   watch(document);
-  const attach = Element.prototype.attachShadow;
+  addEventListener('load', () => watch(document), true);  // 使い回された window の次の文書。
   Element.prototype.attachShadow = function (init) {
-    const root = attach.call(this, init);
+    const root = call(attachShadow, this, init);
     watch(root);
     return root;
   };
   const open = window.open;  // window.open('') の空の画面は、この script より先に書き込める。
   window.open = function (...args) {
-    const opened = open.apply(this, args);
+    const opened = apply(open, this, args);
     try { watch(opened.document); } catch (e) {}
     return opened;
   };
@@ -318,20 +404,47 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     if failed_gotos is None:
         failed_gotos = engine._phase_failed_gotos = set()
 
+    def document_refused() -> None:
+        if hasattr(engine, "wave_errors"):
+            engine.wave_errors.append("phase_document_not_judged")
+
+    browser._vulix_document_refused = document_refused  # route の予備経路も同じ抜けを記録する。
+
     pending: dict[str, Any] = {}
     network_requests: dict[str, str] = {}
     request_networks: dict[str, str] = {}
     request_frames: dict[str, str] = {}
     frame_pages: dict[str, Any] = {}
     main_frames: dict[Any, str] = {}
-    active_gotos: dict[Any, dict] = {}
+    active_gotos: dict[Any, list[dict]] = {}
     network_gotos: dict[str, dict] = {}
-    waiting: dict[str, tuple[asyncio.Task, dict]] = {}
+    waiting: dict[str, tuple[asyncio.Task, dict | None, Any]] = {}  # 枠待ちの main Document
     handing: set[str] = set()
-    pings: set[str] = set()  # beacon / ping は frame が消えても送信中のまま残る。
     finished: set[str] = set()
     sessions: dict[Any, Any] = {}
     watch_lock = asyncio.Lock()
+
+    def _current_nav(page: Any) -> dict | None:
+        stack = active_gotos.get(page)
+        return stack[-1] if stack else None
+
+    def _push_nav(page: Any) -> dict:
+        nav = {"page": page, "cancelled": False, "ambiguous": False, "networks": set()}
+        active_gotos.setdefault(page, []).append(nav)
+        return nav
+
+    def _pop_nav(page: Any, nav: dict) -> None:
+        # 終了済みの nav を非 LIFO 終了で戻さないよう、生存中の nav を object 同一性で管理する。
+        stack = active_gotos.get(page)
+        if stack is not None:
+            remaining = [entry for entry in stack if entry is not nav]
+            if remaining:
+                active_gotos[page] = remaining
+            else:
+                active_gotos.pop(page, None)
+        if not nav["cancelled"]:
+            for nid in nav["networks"]:
+                network_gotos.pop(nid, None)
 
     def _settle_id(request_id: str) -> None:
         # 続行の handoff 中は、失敗・redirect・close が来ても戻るまで枠を保持する。
@@ -346,19 +459,30 @@ async def guard_browser(engine: Any, manager: Any) -> None:
             network_requests.pop(network_id, None)
         request_frames.pop(request_id, None)
         finished.discard(request_id)
-        pings.discard(request_id)
         owner.settle_send(ticket)
+
+    def _settle_page(page: Any) -> None:
+        # BrowserContext.close ends its requests. Page/frame replacement alone does not.
+        for request_id, frame_id in list(request_frames.items()):
+            if frame_pages.get(frame_id) is page:
+                _settle_id(request_id)
+        for network_id, nav in list(network_gotos.items()):
+            if nav["page"] is page:
+                network_gotos.pop(network_id, None)
 
     def _on_loading_failed(event: dict) -> None:
         # Fetch.networkId と Network.requestId だけで対応付ける。URL/method は使わない。
-        if rid := network_requests.get(event["requestId"]):
+        # canceled は、文書を離れた keepalive が受信側に届いたままでも通知される。
+        # 文書側の取消だけでは送信枠を返さず、応答か非取消の失敗まで保持する。
+        if not event.get("canceled") and (rid := network_requests.get(event["requestId"])):
             _settle_id(rid)
 
     def _on_network_request(event: dict, page: Any) -> None:
         if frame_id := event.get("frameId"):
             frame_pages[frame_id] = page
-        nav = active_gotos.get(page)
+        nav = _current_nav(page)
         if nav is not None and event.get("type") == "Document" and frame_id == main_frames.get(page):
+            nav["url"] = event["request"]["url"]
             nav["networks"].add(event["requestId"])
             network_gotos[event["requestId"]] = nav
 
@@ -367,8 +491,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
 
         async def guarded_goto(*args: Any, **kwargs: Any):
             async with lock:
-                nav = {"page": page, "cancelled": False, "ambiguous": False, "networks": set()}
-                active_gotos[page] = nav
+                nav = _push_nav(page)
                 url = args[0] if args else kwargs.get("url")
                 try:
                     response = await goto(*args, **kwargs)
@@ -380,54 +503,61 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                     if hasattr(engine, "wave_errors"):
                         engine.wave_errors.append("phase_navigation_failed")
 
-                    async def cancel_waiting() -> None:
-                        for rid, (task, token) in list(waiting.items()):
-                            if token is nav:
-                                task.cancel()
-                                await asyncio.gather(task, return_exceptions=True)
-                                with contextlib.suppress(Exception):
-                                    await cdp.send("Fetch.failRequest", {"requestId": rid, "errorReason": "Aborted"})
-
-                    cleanup = asyncio.ensure_future(cancel_waiting())
-                    while not cleanup.done():
-                        with contextlib.suppress(asyncio.CancelledError):
-                            await asyncio.shield(cleanup)
+                    await drop_waiting(lambda rid, token, _page: token is nav)
                     raise  # 取消完了まで待ち、元の timeout / cancel / AbortScan を返す。
                 finally:
-                    active_gotos.pop(page, None)
-                    if not nav["cancelled"]:
-                        for nid in nav["networks"]:
-                            network_gotos.pop(nid, None)
+                    _pop_nav(page, nav)
 
         page.goto = guarded_goto
 
-    def _settle_page(page: Any) -> None:
-        for rid, frame_id in list(request_frames.items()):
-            if frame_pages.get(frame_id) is page:
-                _settle_id(rid)
-        for nid, nav in list(network_gotos.items()):
-            if nav["page"] is page:
-                network_gotos.pop(nid, None)
+    async def drop_waiting(matches) -> None:
+        """枠待ちの要求を取り消す。送る前なので相手には届かない。"""
+        async def cancel() -> None:
+            for rid, (task, nav, page) in list(waiting.items()):
+                if matches(rid, nav, page):
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
+                    waiting.pop(rid, None)
+                    with contextlib.suppress(Exception):
+                        await cdp.send("Fetch.failRequest", {"requestId": rid, "errorReason": "Aborted"})
 
-    def _has_child(tree: dict, frame_id: str) -> bool:
-        return any(child["frame"]["id"] == frame_id or _has_child(child, frame_id)
-                   for child in tree.get("childFrames", ()))
+        cleanup = asyncio.ensure_future(cancel())
+        while not cleanup.done():
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.shield(cleanup)
 
-    async def _release_destroyed(target_id: str) -> None:
-        # popup の最初の遷移と別 process の iframe は、消えると通知が来ないので枠が残る。
-        # iframe が親の process へ戻るときも target は消える。子として残る frame は返さない。
-        # ponytail: keepalive の fetch は通常の fetch と区別できず、page を閉じた時と同じく返す。
-        if target_id not in request_frames.values():
-            return
-        for session in list(sessions.values()):
-            if session is None:
-                continue
-            with contextlib.suppress(Exception):
-                if _has_child((await session.send("Page.getFrameTree"))["frameTree"], target_id):
-                    return
-        for rid, frame_id in list(request_frames.items()):
-            if frame_id == target_id and rid not in pings:
-                _settle_id(rid)
+    def protect_operations(page: Any) -> None:
+        # goto 以外の遷移を起こす操作。失敗を返したら、その間に枠待ちになった遷移を後で送らない。
+        @contextlib.asynccontextmanager
+        async def drop_on_failure():
+            before = set(waiting)
+            # Each operation owns its cancellation state. Never cancel a goto whose wait
+            # merely overlaps an independent operation's failure context.
+            nav = _push_nav(page)
+            try:
+                yield
+            except BaseException:
+                nav["cancelled"] = True  # 既に送った文書も、遅い応答から次の送信を起こさせない。
+                if nav.get("url"):
+                    failed_gotos.add(nav["url"])
+                    if hasattr(engine, "wave_errors"):
+                        engine.wave_errors.append("phase_navigation_failed")
+                await drop_waiting(lambda rid, _nav, owner_page: owner_page is page and rid not in before)
+                raise
+            finally:
+                _pop_nav(page, nav)
+
+        def wrap(operation):
+            async def guarded(*args: Any, **kwargs: Any):
+                async with drop_on_failure():
+                    return await operation(*args, **kwargs)
+
+            return guarded
+
+        page._vulix_drop_on_failure = drop_on_failure  # 要素の click を使う送信の待ち (browser.py)。
+        for name in ("reload", "go_back", "go_forward", "click", "set_content", "wait_for_url"):
+            if operation := getattr(page, name, None):
+                setattr(page, name, wrap(operation))
 
     def _remember_frames(tree: dict, page: Any) -> None:
         frame_pages[tree["frame"]["id"]] = page
@@ -448,6 +578,8 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                             session = await context.new_cdp_session(target)
                             session.on("Network.loadingFailed", _on_loading_failed)
                             session.on("Network.requestWillBeSent", lambda e, p=page: _on_network_request(e, p))
+                            if target is page:
+                                await session.send("Page.enable")
                             await session.send("Network.enable")
                             tree = await session.send("Page.getFrameTree")
                             _remember_frames(tree["frameTree"], page)
@@ -459,7 +591,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                     if page not in watched_pages:
                         watched_pages.add(page)
                         protect_goto(page)
-                        page.on("close", lambda p=page: _settle_page(p))
+                        protect_operations(page)
                         page.on("framenavigated", lambda frame: sessions.pop(frame, None))
 
     watched_pages: set = set()
@@ -518,7 +650,26 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                     kept = [h for h in headers if h["name"].lower() != "speculation-rules"]
                     if len(kept) != len(headers):  # 規則ファイル経由の先読みを断つ。
                         answer = {**answer, "responseCode": event["responseStatusCode"], "responseHeaders": kept}
-                    await cdp.send("Fetch.continueResponse", answer)
+                    status = event.get("responseStatusCode") or 0
+                    if (event.get("resourceType") != "Document" or status < 200 or 300 <= status < 400
+                            or status in (204, 205) or (judge := document_headers_judgeable(headers)) is False):
+                        await cdp.send("Fetch.continueResponse", answer)
+                        return
+                    judged = False
+                    if judge:
+                        with contextlib.suppress(Exception):  # 読めなければ判定できない文書として扱う。
+                            result = await asyncio.wait_for(
+                                cdp.send("Fetch.getResponseBody", {"requestId": request_id}), _DOCUMENT_BODY_WAIT)
+                            body = (base64.b64decode(result["body"]) if result["base64Encoded"]
+                                    else result["body"].encode())
+                            judged = document_body_judgeable(body)
+                    if stale is not None and stale["cancelled"]:  # 本文を読む間に goto が失敗した。
+                        await cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
+                    elif not judged:
+                        document_refused()
+                        await cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByResponse"})
+                    else:
+                        await cdp.send("Fetch.continueResponse", answer)  # 元の本文・圧縮・CSP を保つ。
             except Exception:
                 pass
             return
@@ -534,10 +685,15 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                         engine.wave_errors.append("phase_navigation_identity_ambiguous")
                     raise PhaseFenceBlocked("navigation_cancelled")
                 # 上限 1 で header 待ちが残ると navigation は呼出元の timeout まで待つ。
-                ticket = await owner.reserve_send_async(
-                    request["url"], request["method"],
-                    str(event.get("resourceType") or "other").lower(),
-                )
+                try:
+                    ticket = await asyncio.wait_for(owner.reserve_send_async(
+                        request["url"], request["method"],
+                        str(event.get("resourceType") or "other").lower(),
+                    ), timeout=_BROWSER_SLOT_WAIT_LIMIT)
+                except asyncio.TimeoutError as exc:
+                    if hasattr(engine, "wave_errors"):
+                        engine.wave_errors.append("phase_concurrency_wait_timeout")
+                    raise PhaseFenceBlocked("concurrency_wait_timeout") from exc
                 await asyncio.sleep(0)  # 予約後・dispatch 前の取消も未送信として回収する。
                 if nav is not None and (nav["cancelled"] or nav["ambiguous"]):
                     if nav["ambiguous"] and hasattr(engine, "wave_errors"):
@@ -555,8 +711,6 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                 waiting.pop(request_id, None)
             pending[request_id] = ticket
             request_frames[request_id] = event.get("frameId", "")
-            if event.get("resourceType") == "Ping":
-                pings.add(request_id)
             if network_id := event.get("networkId"):
                 network_requests[network_id] = request_id
                 request_networks[request_id] = network_id
@@ -579,28 +733,23 @@ async def guard_browser(engine: Any, manager: Any) -> None:
             pass  # 応答できなければ要求は止まったまま（送られない）
 
     def on_paused(event: dict) -> None:
-        nav = None
-        if "responseStatusCode" not in event and "responseErrorReason" not in event and event.get("resourceType") == "Document":
+        nav = operation_page = None
+        if "responseStatusCode" not in event and "responseErrorReason" not in event:
             page = frame_pages.get(event.get("frameId"))
-            if page is not None and event.get("frameId") == main_frames.get(page):
+            if page is not None:
+                operation_page = page
+            if page is not None and event.get("resourceType") == "Document" and event.get("frameId") == main_frames.get(page):
                 nav = network_gotos.get(event.get("networkId"))
-                if nav is None and page in active_gotos:
-                    nav = active_gotos[page]
+                if nav is None and (active := _current_nav(page)) is not None:
+                    nav = active
                     nav["ambiguous"] = True  # Network identity が不明な main Document は送らない。
         task = asyncio.ensure_future(decide(event, nav))
-        if nav is not None:
-            waiting[event["requestId"]] = (task, nav)
-        tasks.add(task)
-        task.add_done_callback(tasks.discard)
-
-    def on_destroyed(event: dict) -> None:
-        task = asyncio.ensure_future(_release_destroyed(event["targetId"]))
+        if operation_page is not None:
+            waiting[event["requestId"]] = (task, nav, operation_page)
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
     cdp.on("Fetch.requestPaused", on_paused)
-    cdp.on("Target.targetDestroyed", on_destroyed)
-    await cdp.send("Target.setDiscoverTargets", {"discover": True})
     await watch_pages(new_pages=True)
     await cdp.send("Fetch.enable", {
         "patterns": [
@@ -611,7 +760,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     # route.fetch は CDP Fetch を通らないので、呼ぶ側がこの owner で判定する。
     browser._vulix_phase_owner = owner
     # route の予備経路が、失敗を返した goto の応答を捨てるために使う。
-    browser._vulix_active_goto = lambda frame: active_gotos.get(frame.page) if frame == frame.page.main_frame else None
+    browser._vulix_active_goto = lambda frame: _current_nav(frame.page) if frame == frame.page.main_frame else None
 
 
 async def init_guarded_browser(engine: Any, manager: Any) -> None:

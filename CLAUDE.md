@@ -163,8 +163,11 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 
 権限付きの owner（記録専用でない。現状は内部の土台で CLI・画面・API からは作らない）を渡した検査だけ、
 対象への送信を `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。通ることを
-確かめたのは試した経路に限る。先読み規則の除去は普通の画面で試した形では外れるだけで、画面側が妨げれば
-外れない（残る形は `_HARDEN_SCRIPT` の前のコメント。閉じるまで入口を作らない）。
+確かめたのは試した経路に限る。先読み (Speculation Rules) の要求は CDP Fetch に出ないので、HTML 文書の本文で
+規則らしい tag を含む文書と、判定できない文書を表示せず `wave_errors` に残す。本文は書き換えない
+（通常 script 内の文字列・CSP hash・元本文の証拠を保つため）。script が足す規則は `_HARDEN_SCRIPT` が外すが、
+残る形はその前のコメントにあり、機能有効化の前提は未充足。権限付きの起動は site isolation を切り
+（別 process の iframe の遷移が送られないため）、`--site-per-process` は開始前に断る。
 使用数は checkpoint の `budget_ref` が唯一の台帳で、保存は fsync し、失敗したら送らない。止められない構成は
 `phase_gate._UNCONTROLLED` が開始前に断る。browser は Worker・SharedWorker・WebSocket 等を無効にし、
 本文が手元に残らない型の `response.body()` は読まない（Playwright が判定の外で取り直すため）。

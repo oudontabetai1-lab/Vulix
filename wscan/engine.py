@@ -10983,7 +10983,10 @@ class ScanEngine:
             for e in getattr(self, "wave_errors", [])
         )
         # 権限付きの検査だけが記録する（phase_gate の goto 包み）。移れなかった画面は検査していない。
-        unfinished = bool(getattr(self, "_phase_failed_gotos", None))
+        unfinished = phase_gate.engine_owner(self) is not None and (
+            bool(getattr(self, "_phase_failed_gotos", None))
+            or any(reason in getattr(self, "wave_errors", []) for reason in (
+                "phase_document_not_judged", "phase_concurrency_wait_timeout")))
         return "incomplete" if auth_failed or recon_incomplete or unfinished else "done"
 
     def _save_evidence(self):

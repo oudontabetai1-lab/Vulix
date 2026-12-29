@@ -4,6 +4,9 @@
 （判定を通らない経路があれば超える）。止めた後は、その数が増えない。
 """
 import asyncio
+import base64
+import gzip
+import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import threading
@@ -515,12 +518,12 @@ def test_r5_r6_browser_concurrency_one_subresources_drain_and_abort_no_leak(targ
         release.set()
         owner.close()
 
-    # JS AbortController で応答前に取り消しても送信枠は漏れず、使用数は残る。
+    # JS AbortController で応答前に取り消しても送信枠は context 終了まで保持し、使用数は残る。
     owner_abort = start_owner(tmp_path / "abort", target.url, ["xss"], limits={"concurrency": 1})
     owner_abort.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
     owner_abort.advance_phase(pc.Phase.DISCOVER)
-    release_hang = threading.Event()
-    target.on_hit = lambda path: release_hang.wait(3) if path == "/hang" else None
+    entered_hang, release_hang = threading.Event(), threading.Event()
+    target.on_hit = lambda path: (entered_hang.set(), release_hang.wait(3)) if path == "/hang" else None
     try:
         async def exercise_abort():
             async with async_playwright() as pw:
@@ -534,13 +537,15 @@ def test_r5_r6_browser_concurrency_one_subresources_drain_and_abort_no_leak(targ
                     )
                     await page.goto(target.url + "ok")
                     before = owner_abort.execution_state.budget_ref.used["target_requests"]
-                    await page.evaluate("""async () => {
-                        const c = new AbortController();
-                        const p = fetch('/hang', {signal: c.signal}).catch(() => {});
-                        setTimeout(() => c.abort(), 120);
-                        await p;
-                    }""")
+                    await page.evaluate("window._ac = new AbortController(); window._p = fetch('/hang', {signal: _ac.signal}).catch(() => {}); void 0")
+                    assert await asyncio.to_thread(entered_hang.wait, 2)
+                    await page.evaluate("async () => { window._ac.abort(); await window._p; }")
                     await asyncio.sleep(0.15)
+                    # canceled=True だけでは送信枠を返さず、context.close で漏れなく解放される。
+                    assert owner_abort.in_flight_count == 1
+                    assert owner_abort.execution_state.budget_ref.used["concurrency"] == 1
+                    assert owner_abort.execution_state.budget_ref.used["target_requests"] >= before + 1
+                    await ctx.close()
                     assert owner_abort.in_flight_count == 0
                     assert owner_abort.execution_state.budget_ref.used["concurrency"] == 0
                     assert owner_abort.execution_state.budget_ref.used["target_requests"] >= before + 1
@@ -620,13 +625,18 @@ def test_same_url_failure_during_handoff_cannot_confirm_pause(target, tmp_path):
 
 
 @pytest.mark.parametrize("action", ["cancel", "page", "context"])
-def test_browser_cancel_navigation_and_close_release_concurrency_one(target, tmp_path, action):
+def test_browser_cancel_navigation_and_close_release_concurrency_one(target, tmp_path, monkeypatch, action):
     from types import SimpleNamespace
-    from playwright.async_api import async_playwright
+    from playwright.async_api import Error as PlaywrightError, async_playwright
 
     owner = start_owner(tmp_path, target.url, ["security_headers"], limits={"concurrency": 1})
     owner.fact_provider = lambda *_: dict.fromkeys(SEND_FACTS, True)
     owner.advance_phase(pc.Phase.DISCOVER)
+    engine = ScanEngine.__new__(ScanEngine)
+    engine.phase_owner = owner
+    engine.wave_errors = []
+    if action != "context":
+        monkeypatch.setattr(phase_gate, "_BROWSER_SLOT_WAIT_LIMIT", 0.3)
     entered, release = threading.Event(), threading.Event()
 
     def on_hit(path):
@@ -642,7 +652,7 @@ def test_browser_cancel_navigation_and_close_release_concurrency_one(target, tmp
             try:
                 ctx = await browser.new_context()
                 page = await ctx.new_page()
-                await phase_gate.guard_browser(SimpleNamespace(phase_owner=owner), SimpleNamespace(_browser=browser))
+                await phase_gate.guard_browser(engine, SimpleNamespace(_browser=browser))
                 await page.goto(target.url + "plain")
                 await page.evaluate("window.cancel=new AbortController(); void fetch('/hang',{signal:cancel.signal}).catch(()=>{})")
                 assert await asyncio.to_thread(entered.wait, 2)
@@ -656,11 +666,28 @@ def test_browser_cancel_navigation_and_close_release_concurrency_one(target, tmp
                     await ctx.close()
                     ctx = await browser.new_context()
                     page = await ctx.new_page()
-                for _ in range(100):
-                    if not owner.in_flight_count:
-                        break
-                    await asyncio.sleep(.01)
-                assert owner.in_flight_count == 0
+                if action == "context":
+                    for _ in range(100):
+                        if not owner.in_flight_count:
+                            break
+                        await asyncio.sleep(.01)
+                    assert owner.in_flight_count == 0
+                else:
+                    # cancel / page close だけでは送信枠を返さず、上限待ち超過で未送信拒否し incomplete にする。
+                    await asyncio.sleep(0.2)
+                    assert owner.in_flight_count == 1
+                    with pytest.raises(PlaywrightError):
+                        await page.goto(target.url + "blocked", timeout=2000)
+                    assert "/blocked" not in target.hits
+                    assert owner.in_flight_count == 1
+                    assert "phase_concurrency_wait_timeout" in engine.wave_errors
+                    assert engine._terminal_status() == "incomplete"
+                    assert not owner._slot_waiters
+                    assert owner.execution_state.budget_ref.reserved["target_requests"] == 0
+                    await ctx.close()
+                    assert owner.in_flight_count == 0
+                    ctx = await browser.new_context()
+                    page = await ctx.new_page()
                 await page.goto(target.url + "done", timeout=2000)
                 assert "/done" in target.hits
                 assert owner.in_flight_count == 0
@@ -690,7 +717,10 @@ def _in_guarded_page(owner, body, *, args=(), channel=None):
 
     async def exercise():
         async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=True, channel=channel, args=list(args))
+            browser = await pw.chromium.launch(
+                headless=True, channel=channel, args=list(args),
+                executable_path=os.environ.get("WSCAN_ACCEPTANCE_CHROME"),
+            )
             try:
                 context = await browser.new_context()
                 page = await context.new_page()
@@ -747,11 +777,11 @@ def test_goto_timeout_during_a_redirect_sends_nothing_later(target, tmp_path, pe
     _in_guarded_page(owner, body)
 
 
-@pytest.mark.parametrize("shape,released", [
-    ("popup_close", True), ("iframe_removed", True),
-    ("iframe_back_with_keepalive", False), ("iframe_removed_with_beacon", False),
+@pytest.mark.parametrize("shape,expects_response", [
+    ("popup_close", False), ("iframe_removed", False),
+    ("iframe_back_with_keepalive", True), ("iframe_removed_with_beacon", True),
 ])
-def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_path, shape, released):
+def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_path, shape, expects_response):
     entered, release = threading.Event(), threading.Event()
     target.on_hit = lambda path: (entered.set(), release.wait(5)) if path == "/hang" else None
     owner = _guarded(tmp_path, target.url)
@@ -785,13 +815,24 @@ def test_destroyed_target_returns_slots_only_when_the_frame_is_gone(target, tmp_
         else:
             await page.evaluate("document.getElementById('f').remove()")
         await asyncio.sleep(.5)
-        assert owner.in_flight_count == (0 if released else 1)
+        # target 破棄・popup 閉鎖・iframe 削除だけでは未完了要求の送信枠を返さない。
+        assert owner.in_flight_count == 1
         release.set()
-        for _ in range(100):
-            if not owner.in_flight_count:
-                break
-            await asyncio.sleep(.01)
-        assert owner.in_flight_count == 0
+        if expects_response:
+            for _ in range(100):
+                if not owner.in_flight_count:
+                    break
+                await asyncio.sleep(.01)
+            assert owner.in_flight_count == 0
+        else:
+            await asyncio.sleep(.2)
+            assert owner.in_flight_count == 1
+            if shape == "popup_close":
+                # 初回遷移が未 commit の popup は page 未生成のため、browser 終了で精算される。
+                await browser.close()
+            else:
+                await context.close()
+            assert owner.in_flight_count == 0
 
     try:
         # headless shell は site を分けないので、別 process の iframe は full の Chromium で作る。
@@ -804,8 +845,18 @@ _RULES = b'{"prefetch":[{"source":"list","urls":["/speculated"],"eagerness":"imm
 _RULES_TAG = b"<script type=speculationrules>" + _RULES + b"</script>"
 # ページの script から規則を入れる形。R は規則の本文。
 _INSERT = "const s = document.createElement('script'); s.type = 'speculationrules'; s.textContent = R;"
+# script が DOM の操作を差し替えた画面。静的な規則は本文で、後から足す規則は握った実体で外す。
+_HOSTILE = (b"<script>Element.prototype.remove = Element.prototype.getAttribute = () => '';"
+            b"Array.prototype[Symbol.iterator] = function* () {}</script>")
 _SPECULATION = {
-    "html": None, "header": None, "header_route": None,
+    "html": None, "header": None, "header_route": None, "html_route": None,
+    "shadow_static": None, "override_static": None,
+    "popup_static": "window.open('/html')",
+    "popup_added": "const w = window.open('/plain'); setTimeout(() => w.eval(" + repr(
+        "const s = document.createElement('script'); s.type = 'speculationrules';"
+        "s.textContent = " + repr(_RULES.decode()) + "; document.head.append(s)") + "), 500)",
+    "override_added": "Element.prototype.remove = Element.prototype.getAttribute = () => '';"
+                      + _INSERT + "document.head.append(s)",
     "append": _INSERT + "document.head.append(s)",
     "type_later": "const s = document.createElement('script'); document.head.append(s);"
                   "s.type = 'speculationrules'; s.textContent = R",
@@ -819,7 +870,10 @@ _SPECULATION = {
 def test_speculation_rules_send_nothing_even_after_pause(target, tmp_path, monkeypatch, shape):
     from types import SimpleNamespace
 
-    target.bodies = {"/html": _RULES_TAG, "/rules.json": _RULES}
+    target.bodies = {
+        "/html": _RULES_TAG, "/rules.json": _RULES, "/override_static": _HOSTILE + _RULES_TAG,
+        "/shadow_static": b"<div><template shadowrootmode=closed>" + _RULES_TAG + b"</template></div>",
+    }
     if shape.startswith("header"):
         original = target.server.RequestHandlerClass.send_response
 
@@ -832,18 +886,23 @@ def test_speculation_rules_send_nothing_even_after_pause(target, tmp_path, monke
     owner = _guarded(tmp_path, target.url, limits={"concurrency": 8})
 
     async def body(browser, context, page):
-        if shape == "header_route":
+        path = shape.removesuffix("_route")
+        if shape.endswith("_route"):
             manager = SimpleNamespace(_browser=browser, extra_headers={"X-Fixture": "1"},
                                       header_scope_origins={target.url.rstrip("/")}, _runtime_scope_check=None)
-            await context.route("**/header", lambda route: BrowserManager._auth_header_route(
+            await context.route("**/" + path, lambda route: BrowserManager._auth_header_route(
                 manager, route, route.request))
         if _SPECULATION[shape] is None:
-            await page.goto(target.url + ("header" if shape.startswith("header") else shape))
+            if path in ("html", "shadow_static", "override_static"):
+                with pytest.raises(Exception, match="ERR_|aborted"):
+                    await page.goto(target.url + path)
+            else:
+                await page.goto(target.url + path)
         else:
             await page.goto(target.url + "plain")
             command(owner, pc.ControlCommandKind.PAUSE)
             await page.evaluate("R => {" + _SPECULATION[shape] + "}", _RULES.decode())
-        await asyncio.sleep(1)
+        await asyncio.sleep(1.5 if shape == "popup_added" else 1)
         assert "/speculated" not in target.hits and "/rules.json" not in target.hits, target.hits
 
     _in_guarded_page(owner, body)
@@ -893,16 +952,31 @@ def test_navigation_behind_header_wait_obeys_limit_and_caller_timeout(target, tm
                     ctx = await browser.new_context()
                     page = await ctx.new_page()
                 release.set()
-                for _ in range(100):
-                    if not owner.in_flight_count:
-                        break
-                    await asyncio.sleep(.01)
-                assert owner.in_flight_count == 0
+                retains_hang = (finish == "page") or (limit == 2 and finish == "response")
+                if retains_hang:
+                    # page close・文書交代でブラウザが取り消した未完了要求は context 終了まで枠を保持する。
+                    await asyncio.sleep(.2)
+                    assert owner.in_flight_count == 1
+                else:
+                    for _ in range(100):
+                        if not owner.in_flight_count:
+                            break
+                        await asyncio.sleep(.01)
+                    assert owner.in_flight_count == 0
                 await asyncio.sleep(.1)
                 assert target.hits.count("/next") == (0 if limit == 1 else 1)
                 assert not owner._slot_waiters
+                if finish == "page":
+                    await ctx.close()
+                    assert owner.in_flight_count == 0
+                    ctx = await browser.new_context()
+                    page = await ctx.new_page()
                 await page.goto(target.url + "done", timeout=2000)
                 assert "/done" in target.hits
+                if limit == 2 and finish == "response":
+                    assert owner.in_flight_count == 1
+                    await ctx.close()
+                assert owner.in_flight_count == 0
             finally:
                 release.set()
                 await browser.close()
@@ -1099,3 +1173,356 @@ def test_a_cross_site_iframe_navigation_is_sent_in_the_full_browser(target, tmp_
         assert "/moved" in target.hits
 
     _in_guarded_page(owner, body, args=manager.extra_launch_args, channel="chromium")
+
+
+_LEAVE = {
+    "goto": "location.href = '/plain?n'", "reload": "location.reload()", "back": "history.back()",
+    "cross": "location.href = location.origin.replace('127.0.0.1', 'localhost') + '/plain?n'",
+    "push": "history.pushState({}, '', '/pushed')",
+    "hash": "location.hash = 'same-document'", "download": "location.href='/download'",
+    "204": "location.href='/204'",
+    "iframe": "const f=document.createElement('iframe'); f.src='/child'; document.body.append(f)",
+}
+_HANGING = {
+    "fetch": "void fetch('/hang').catch(() => {})",
+    "img": "const i = new Image(); i.src = '/hang'; document.body.append(i)",
+    "beacon": "navigator.sendBeacon('/hang', 'x')",
+}
+
+
+@pytest.mark.parametrize("send,leave", [
+    ("fetch", "goto"), ("fetch", "cross"), ("img", "reload"), ("fetch", "back"),
+    ("fetch", "push"), ("beacon", "goto"), ("beacon", "cross"),
+    ("fetch", "hash"), ("fetch", "iframe"), ("fetch", "download"), ("fetch", "204"),
+])
+def test_only_completed_or_failed_requests_return_their_slot(target, tmp_path, monkeypatch, send, leave):
+    handler = target.server.RequestHandlerClass
+    serve = handler._serve
+
+    def special(self):
+        if self.path not in ("/download", "/204"):
+            return serve(self)
+        target.hits.append(self.path)
+        self.send_response(204 if self.path == "/204" else 200)
+        if self.path == "/download":
+            self.send_header("Content-Disposition", "attachment; filename=fixture.txt")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    monkeypatch.setattr(handler, "do_GET", special)
+    entered, release = threading.Event(), threading.Event()
+    target.on_hit = lambda path: (entered.set(), release.wait(5)) if path == "/hang" else None
+    owner = _guarded(tmp_path, target.url)
+
+    async def body(browser, context, page):
+        hang_request_ids, terminal_request_ids = set(), set()
+        session = await context.new_cdp_session(page)
+        session.on("Network.requestWillBeSent", lambda e: hang_request_ids.add(e["requestId"])
+                   if e.get("request", {}).get("url", "").endswith("/hang") else None)
+        session.on("Network.loadingFailed", lambda e: terminal_request_ids.add(e["requestId"])
+                   if not e.get("canceled") else None)
+        session.on("Network.responseReceived", lambda e: terminal_request_ids.add(e["requestId"]))
+        await session.send("Network.enable")
+        await page.goto(target.url + "plain?0")
+        await page.goto(target.url + "plain")
+        await page.evaluate("() => {" + _HANGING[send] + "}")
+        assert await asyncio.to_thread(entered.wait, 2)
+        before_leave = len(target.hits)
+        await page.evaluate("() => {" + _LEAVE[leave] + "}")
+        await asyncio.sleep(.7)
+        ended_after_leave = bool(hang_request_ids & terminal_request_ids)
+        # Chromium may report a Ping failure when the initiating document leaves,
+        # while the keepalive request is still in flight at the target. canceled=True
+        # is therefore not terminal evidence for slot accounting.
+        expected = 0 if ended_after_leave and send != "beacon" else 1
+        assert owner.in_flight_count == expected
+        if expected:
+            assert "/hang" not in target.hits[before_leave:]
+        release.set()
+        for _ in range(200):
+            if not owner.in_flight_count:
+                break
+            await asyncio.sleep(.01)
+        if owner.in_flight_count:
+            await context.close()  # only context shutdown proves these requests cannot continue.
+        assert owner.in_flight_count == 0
+
+    try:
+        _in_guarded_page(owner, body)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("closed_by", ["cancel", "facts"])
+def test_keepalive_keeps_its_slot_and_stop_scope_still_apply(target, tmp_path, closed_by):
+    release = threading.Event()
+    target.on_hit = lambda path: release.wait(5) if path.startswith("/hang") else None
+    owner = start_owner(tmp_path, target.url, ["security_headers"], limits={"concurrency": 2})
+    refused = []
+    owner.fact_provider = lambda url, *_: dict.fromkeys(SEND_FACTS, not (url in refused or "/outside" in url))
+    owner.advance_phase(pc.Phase.DISCOVER)
+
+    async def received(path):
+        for _ in range(200):
+            if path in target.hits:
+                return True
+            await asyncio.sleep(.01)
+        return False
+
+    async def body(browser, context, page):
+        terminal_events = []
+        session = await context.new_cdp_session(page)
+        session.on("Network.requestWillBeSent", lambda e: terminal_events.append(
+            ("sent", e["requestId"], e.get("request", {}).get("url")))
+            if "/hang" in e.get("request", {}).get("url", "") else None)
+        session.on("Network.loadingFailed", lambda e: terminal_events.append(("failed", dict(e))))
+        session.on("Network.responseReceived", lambda e: terminal_events.append(("response", dict(e)))
+                   if e.get("requestId") in {row[1] for row in terminal_events if row[0] == "sent"} else None)
+        await session.send("Network.enable")
+        keepalive = "p => { fetch(p, {keepalive: true}).catch(() => {}) }"
+        await page.goto(target.url + "plain")
+        await page.evaluate(keepalive, "/hang1")
+        assert await received("/hang1")
+        await page.goto(target.url + "plain?n")
+        assert owner.in_flight_count == 1, repr(terminal_events)  # 文書交代では未完了の keepalive slot を返さない。
+        await page.evaluate(keepalive, "/hang2")
+        assert await received("/hang2") and owner.in_flight_count == 2
+        await page.evaluate(keepalive, "/hang3")
+        await asyncio.sleep(.3)
+        assert "/hang3" not in target.hits and owner.in_flight_count == 2
+        if closed_by == "cancel":
+            command(owner, pc.ControlCommandKind.CANCEL)
+        else:
+            refused.append(target.url.rstrip("/") + "/hang3")
+        await asyncio.sleep(.5)
+        assert "/hang3" not in target.hits and owner.in_flight_count == 2
+        release.set()
+        await asyncio.sleep(.3)
+        if owner.in_flight_count:
+            await context.close()
+        assert owner.in_flight_count == 0
+
+    try:
+        _in_guarded_page(owner, body)
+    finally:
+        release.set()
+
+
+def _serve_document(target, monkeypatch, path, headers, body, *, finish=True):
+    handler = target.server.RequestHandlerClass
+    serve = handler._serve
+
+    def document(self):
+        if self.path != path:
+            return serve(self)
+        target.hits.append(self.path)
+        self.send_response(200)
+        for name, value in headers:
+            self.send_header(name, value)
+        if finish:
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+        self.wfile.flush()
+        if not finish:  # 本文が終わらない文書。
+            time.sleep(3)
+
+    monkeypatch.setattr(handler, "do_GET", document)
+
+
+def test_a_judged_document_keeps_its_original_body_encoding_policy_and_cookies(target, tmp_path, monkeypatch):
+    script = b"document.title = document.characterSet + ':ran'"
+    digests = " ".join(f"'sha256-{base64.b64encode(hashlib.sha256(x).digest()).decode()}'" for x in (script, _RULES))
+    body = (b"<script>" + script + b"</script><p id=p>" + "漢字".encode("shift_jis") + b"</p>")
+    _serve_document(target, monkeypatch, "/doc", [
+        ("Content-Type", "text/html; charset=shift_jis"), ("Content-Encoding", "gzip"),
+        ("Content-Security-Policy", "script-src " + digests), ("Set-Cookie", "a=1"), ("Set-Cookie", "b=2"),
+    ], gzip.compress(body))
+    owner = _guarded(tmp_path, target.url)
+
+    async def ordinary_body():
+        from playwright.async_api import async_playwright
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            try:
+                page = await browser.new_page()
+                return await (await page.goto(target.url + "doc")).body()
+            finally:
+                await browser.close()
+
+    original = asyncio.run(ordinary_body())  # Chromium 自体が本文を UTF-8 に戻す場合も同じ証拠にする。
+    target.hits.clear()
+
+    async def check(browser, context, page):
+        response = await page.goto(target.url + "doc")
+        await asyncio.sleep(.5)
+        assert await page.title() == "Shift_JIS:ran"
+        assert await page.inner_text("#p") == "漢字"
+        assert {c["name"] for c in await context.cookies()} == {"a", "b"}
+        assert "content-security-policy" in response.headers
+        assert response.headers["content-encoding"] == "gzip"
+        assert await response.body() == original  # 通常経路と同じ本文を証拠に使う。
+        assert "/speculated" not in target.hits
+
+    _in_guarded_page(owner, check)
+
+
+@pytest.mark.parametrize("shape", ["unfinished", "too_large", "rule", "script_string", "undecodable"])
+def test_only_the_document_that_cannot_be_judged_is_withheld(target, tmp_path, monkeypatch, shape):
+    monkeypatch.setattr(phase_gate, "_DOCUMENT_BODY_WAIT", .7)
+    if shape == "too_large":
+        monkeypatch.setattr(phase_gate, "_DOCUMENT_BODY_LIMIT", 4096)
+    body = (b'''<script>const sample='<script type=speculationrules>{}</scr'+'ipt>';</script>'''
+            if shape == "script_string" else _RULES_TAG + b"x" * 8192)
+    content_type = "text/html; charset=utf-16le" if shape == "undecodable" else "text/html"
+    _serve_document(target, monkeypatch, "/doc", [("Content-Type", content_type)], body,
+                    finish=shape != "unfinished")
+    owner = _guarded(tmp_path, target.url)
+    engine = SimpleNamespace(phase_owner=owner, wave_errors=[])
+
+    async def exercise():
+        from playwright.async_api import async_playwright, Error
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch()
+            try:
+                page = await (await browser.new_context()).new_page()
+                await phase_gate.guard_browser(engine, SimpleNamespace(_browser=browser))
+                with pytest.raises(Error):
+                    await page.goto(target.url + "doc", timeout=5000)
+                assert "phase_document_not_judged" in engine.wave_errors
+                await asyncio.sleep(.5)  # 失敗した遷移のエラー画面が出終わるのを待つ。
+                await page.goto(target.url + "plain")  # 検査は続く。
+                assert "/speculated" not in target.hits
+            finally:
+                await browser.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+@pytest.mark.parametrize("operation", ["reload", "click", "submit", "location"])
+def test_a_failed_operation_leaves_no_navigation_to_send_later(target, tmp_path, operation):
+    target.bodies["/form"] = b"<a id=a href='/next'>a</a><form action='/posted'><button id=b>go</button></form>"
+    release = threading.Event()
+    target.on_hit = lambda path: release.wait(8) if path == "/hang" else None
+    owner = _guarded(tmp_path, target.url, limits={"concurrency": 1})
+
+    async def submit(page):
+        manager = SimpleNamespace(page=page, sleep_factor=1)
+        async with BrowserManager._form_submit_wait(manager, {}, 0):
+            await (await page.query_selector("#b")).click(timeout=600)
+
+    async def body(browser, context, page):
+        await page.goto(target.url + "form")
+        # 失敗した操作より前から待っている要求は、取り消さない。
+        await page.evaluate("void fetch('/hang').catch(() => {}); void fetch('/queued').catch(() => {})")
+        for _ in range(200):
+            if "/hang" in target.hits:
+                break
+            await asyncio.sleep(.01)
+        if operation == "location":  # 成功を返した遷移は、枠が空いた後に送る（普通の遅い遷移と同じ）。
+            await page.evaluate("location.href = '/next'")
+        else:
+            with pytest.raises(Exception, match="Timeout"):
+                await {"reload": lambda: page.reload(timeout=600), "click": lambda: page.click("#a", timeout=600),
+                       "submit": lambda: submit(page)}[operation]()
+        before = list(target.hits)
+        release.set()
+        await asyncio.sleep(1.2)
+        late = target.hits[len(before):]
+        assert ("/next" in late) if operation == "location" else ([x for x in late if x != "/queued"] == []), late
+        if operation != "location":
+            assert "/queued" in target.hits
+        assert owner.in_flight_count == 0
+
+    try:
+        _in_guarded_page(owner, body)
+    finally:
+        release.set()
+
+
+@pytest.mark.parametrize("operation", ["reload", "click", "submit"])
+def test_failed_operation_discards_its_late_document_before_it_can_send(target, tmp_path, operation):
+    target.bodies["/form"] = b"<a id=a href='/late'>a</a><form method=post action='/late'><button id=b>go</button></form>"
+    target.bodies["/late"] = b"<script>location.href='/after-late'</script>"
+    target.delay["/late"] = .9
+
+    async def body(browser, context, page):
+        await page.goto(target.url + "form")
+        if operation == "reload":
+            target.delay["/form"] = .9
+            target.bodies["/form"] = target.bodies["/late"]
+        with pytest.raises(Exception, match="Timeout"):
+            if operation == "submit":
+                manager = SimpleNamespace(page=page, sleep_factor=1)
+                async with BrowserManager._form_submit_wait(manager, {}, 0):
+                    await (await page.query_selector("#b")).click(timeout=200)
+            elif operation == "click":
+                await page.click("#a", timeout=200)
+            else:
+                await page.reload(timeout=200)
+        mark = list(target.hits)
+        await asyncio.sleep(1.2)
+        assert target.hits == mark
+        await page.goto(target.url + "plain")
+        assert target.hits[-1] == "/plain"
+
+    _in_guarded_page(_guarded(tmp_path, target.url), body)
+
+
+def test_failed_set_content_discards_only_its_unsent_requests(target, tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    target.on_hit = lambda path: (entered.set(), release.wait(5)) if path == "/hang" else None
+    owner = _guarded(tmp_path, target.url, limits={"concurrency": 1})
+
+    async def body(browser, context, page):
+        from playwright.async_api import TimeoutError as NavigationTimeout
+        queued = threading.Event()
+        page.on("request", lambda request: queued.set() if request.url.endswith("/img") else None)
+        await page.goto(target.url + "plain")
+        await page.evaluate("void fetch('/hang').catch(()=>{})")
+        assert await asyncio.to_thread(entered.wait, 2)
+        with pytest.raises(NavigationTimeout):
+            await page.set_content("<img src='/img'>", timeout=400)
+        assert await asyncio.to_thread(queued.wait, 1)
+        before = list(target.hits)
+        release.set()
+        await asyncio.sleep(1)
+        assert "/img" not in target.hits[len(before):], target.hits
+        await page.goto(target.url + "next")
+        assert target.hits[-1] == "/next"
+        assert owner.in_flight_count == 0
+
+    try:
+        _in_guarded_page(owner, body)
+    finally:
+        release.set()
+
+
+def test_failed_location_wait_discards_its_unsent_document(target, tmp_path):
+    entered, release = threading.Event(), threading.Event()
+    target.on_hit = lambda path: (entered.set(), release.wait(5)) if path == "/hang" else None
+    owner = _guarded(tmp_path, target.url, limits={"concurrency": 1})
+
+    async def body(browser, context, page):
+        from playwright.async_api import TimeoutError as NavigationTimeout
+        await page.goto(target.url + "plain")
+        await page.evaluate("void fetch('/hang').catch(()=>{})")
+        assert await asyncio.to_thread(entered.wait, 2)
+        await page.evaluate("location.href='/next'")
+        with pytest.raises(NavigationTimeout):
+            await page.wait_for_url("**/next", timeout=400)
+        before = list(target.hits)
+        release.set()
+        await asyncio.sleep(1)
+        assert "/next" not in target.hits[len(before):], target.hits
+        await page.goto(target.url + "after")
+        assert target.hits[-1] == "/after"
+        assert owner.in_flight_count == 0
+
+    try:
+        _in_guarded_page(owner, body)
+    finally:
+        release.set()
