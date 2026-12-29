@@ -378,18 +378,25 @@ def bench_evidence_and_knowledge(scales: list[int], trials: int) -> list[dict[st
     return results
 
 
+def _parse_scales(raw: str) -> list[int]:
+    return [int(x.strip()) for x in raw.split(",") if x.strip()]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Benchmark Vulix FileBackend, evidence.json, and Knowledge projection.")
     ap.add_argument("--write-trials", type=int, default=3, help="Trials for full measure_file_backend_profile runs")
     ap.add_argument("--op-trials", type=int, default=5, help="Trials for read/list/incremental/projection operations")
+    ap.add_argument("--runs-scales", default="100,1000,5000", help="Comma-separated run counts")
+    ap.add_argument("--traffic-scales", default="1000,10000,50000", help="Comma-separated traffic entry counts")
+    ap.add_argument("--findings-scales", default="100,1000,10000", help="Comma-separated finding counts")
     ap.add_argument("--json", action="store_true", help="Output JSON only")
     args = ap.parse_args()
 
     out = {
         "environment": collect_environment(),
-        "runs": bench_runs([100, 1000, 5000], write_trials=args.write_trials, op_trials=args.op_trials),
-        "traffic": bench_traffic([1000, 10000, 50000], write_trials=args.write_trials, op_trials=args.op_trials),
-        "evidence_and_knowledge": bench_evidence_and_knowledge([100, 1000, 10000], trials=args.op_trials),
+        "runs": bench_runs(_parse_scales(args.runs_scales), write_trials=args.write_trials, op_trials=args.op_trials),
+        "traffic": bench_traffic(_parse_scales(args.traffic_scales), write_trials=args.write_trials, op_trials=args.op_trials),
+        "evidence_and_knowledge": bench_evidence_and_knowledge(_parse_scales(args.findings_scales), trials=args.op_trials),
     }
     print(json.dumps(out, indent=2, ensure_ascii=False))
     return 0
