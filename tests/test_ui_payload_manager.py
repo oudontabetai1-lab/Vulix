@@ -658,7 +658,7 @@ def test_ui_g1_g2_g3_reload_fail_write_inert_and_loading_status(tmp_path, monkey
                     statusLive: st ? st.getAttribute('aria-live') : null,
                     statusInInert: Boolean(st && st.closest('[inert]')),
                     statusText: st ? st.textContent : '',
-                    focusInsideArea: Boolean(area && area.contains(document.activeElement)),
+                    addTookFocus: Boolean(addBtn && document.activeElement === addBtn),
                 };
             }""")
             assert locked_state["areaInert"] is True
@@ -666,7 +666,12 @@ def test_ui_g1_g2_g3_reload_fail_write_inert_and_loading_status(tmp_path, monkey
             assert locked_state["statusLive"] == "polite"
             assert locked_state["statusInInert"] is False
             assert "保存中" in locked_state["statusText"]
-            assert locked_state["focusInsideArea"] is False
+            assert locked_state["addTookFocus"] is False
+            # 押した保存ボタンは inert の直後も activeElement に残ることがあり、ブラウザが次の描画で外す。
+            await page.wait_for_function(
+                "() => !document.getElementById('pcInteractiveArea').contains(document.activeElement)",
+                timeout=5000,
+            )
 
             put_release.set()
             await page.wait_for_function(
