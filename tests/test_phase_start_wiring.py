@@ -371,15 +371,24 @@ def test_full_run_without_restartable_artifacts_is_refused_before_accepting(open
     assert not server.scan_request_event.is_set() and len(checkpoints(output)) == 1
 
 
-def test_source_left_running_by_a_dead_process_is_not_resumed(opened, server, output):
-    scan_id = interrupted_source(server, output, release=False)
+@pytest.mark.parametrize(("writer", "reason"), [
+    ("alive", "lineage_active_conflict"),
+    ("dead", "approval_required"),  # 書き手の確認は通る。engine まで進んでいないので方針の記録が無い
+])
+def test_source_left_running_is_resumed_only_after_its_writer_is_gone(opened, server, output, writer, reason):
+    scan_id = interrupted_source(server, output, release=False) if writer == "dead" else None
+    if writer == "alive":
+        scan_id = post(server, start_body()).json()["scan_id"]
+        server.scan_request_event.clear()
     state = cp.load_checkpoint(output / scan_id).execution
     source = {"scan_id": scan_id, "run_id": state["identity"]["run_id"], "revision": state["revision"],
               "phase_visit_id": state["phase_visit_id"]}
-    refused = post(server, start_body(config(resume_scan_id=scan_id), "resume-dead", "checkpoint_resume",
+    refused = post(server, start_body(config(resume_scan_id=scan_id), "resume-left", "checkpoint_resume",
                                       source))
-    assert (refused.status_code, refused.json()["reason_code"]) == (409, "lineage_active_conflict")
+    assert (refused.status_code, refused.json()["reason_code"]) == (409, reason)
     assert not server.scan_request_event.is_set() and len(checkpoints(output)) == 1
+    if writer == "alive":
+        server.release_phase_start()
 
 
 def test_recording_checkpoint_is_not_promoted_by_execution(opened, server, output):

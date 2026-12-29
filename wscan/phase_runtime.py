@@ -1342,6 +1342,10 @@ def reconcile_lineage_head(output_base: str | Path, lineage_id: str) -> Reconcil
             )
         # Crash recovery case 1: same scan/run committed a higher revision before pointer updated.
         same_run_advanced = cur_state.revision > ptr_rev
+        # 送信意図や予約の保存は revision を上げない。直前の保存が pointer の指す内容なら、続きの 1 保存。
+        same_run_advanced = same_run_advanced or (
+            cur_state.revision == ptr_rev and actual_digest != ptr_digest
+            and isinstance(ptr_digest, str) and cur_raw.get("prior_digest") == ptr_digest)
         if not same_run_advanced:
             if cur_state.revision != ptr_rev or actual_digest != ptr_digest:
                 return ReconciledLineageHead(
@@ -1668,6 +1672,16 @@ def _compute_initial_coverage(
     return cov
 
 
+def _charge_interrupted_time(budget: pc.BudgetSnapshot, saved_at: Any) -> pc.BudgetSnapshot:
+    """最後の保存から今までは稼働していたか分からない。時間に上限があれば全部使った側に数える。"""
+    if budget.limits.get("active_seconds") is None:
+        return budget
+    used, spent = dict(budget.used), budget.used.get("active_seconds")
+    gap = time.time() - saved_at if isinstance(saved_at, (int, float)) else math.nan
+    used["active_seconds"] = spent + gap if spent is not None and math.isfinite(gap) and gap >= 0 else None
+    return PhaseRunOwner._with_exhausted(budget, used, dict(budget.reserved))
+
+
 def _work_ids_by_state(state: pc.ExecutionState) -> tuple[frozenset[str], frozenset[str]]:
     completed = frozenset(w.logical_id for w in state.work_refs if w.state == pc.WorkState.COMPLETE)
     sent_or_unknown = frozenset(
@@ -1916,6 +1930,8 @@ class PhaseRunOwner:
 
         prev_exec = self.checkpoint_state.execution
         prev_adapter = self.checkpoint_state.adapter_state
+        if prev_exec:  # pointer が 1 保存ぶん遅れて落ちたことを、復旧側が見分けるための鎖
+            state_dict["prior_digest"] = _compute_state_digest(prev_exec)
         self.checkpoint_state.execution = state_dict
         self.checkpoint_state.adapter_state = clean_adapter
         self.checkpoint_state.updated_at = time.time()
@@ -2221,6 +2237,7 @@ class PhaseRunOwner:
         candidate_estimated_cost: Mapping[str, int | float] | None = None,
         candidate_auto_replay_work_ids: Iterable[str] = (),
         active_writer_conflict_override: bool | None = None,
+        allow_interrupted: bool = True,
     ) -> tuple[
         pc.SourceEligibilityResult | pc.Rejection,
         ReconciledLineageHead | None,
@@ -2265,11 +2282,17 @@ class PhaseRunOwner:
             )
 
         reconciled = reconcile_lineage_head(base, lineage_id)
-        active_conflict = (
-            bool(active_writer_conflict_override)
-            if active_writer_conflict_override is not None
-            else _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
-        )
+        # 書き手の不在は、開始時に作られた lock を実際に取れたときだけ言える。調べられなければ断る側。
+        writer_absent = False
+        if active_writer_conflict_override is not None:
+            active_conflict = bool(active_writer_conflict_override)
+        else:
+            try:
+                active_conflict = _ActiveWriterLease.is_locked_elsewhere(base, lineage_id)
+                writer_absent = (allow_interrupted and not active_conflict
+                                 and _lineage_writer_lock_path(base, lineage_id).is_file())
+            except (OSError, PhaseStorageError):
+                active_conflict = True
         src_completed, src_sent_unknown = _work_ids_by_state(src_exec)
         compatible = src_cp.is_compatible_with(target_url, list(checks))
 
@@ -2303,6 +2326,11 @@ class PhaseRunOwner:
             if head_state is not None
             else (frozenset(), frozenset())
         )
+        head_budget = head_state.budget_ref if head_state is not None else None
+        # 時間を数える状態のまま書き手が消えたときだけ、保存後の分を足す。
+        if writer_absent and head_state is not None and head_state.status in (pc.Status.RUNNING, pc.Status.STOPPING):
+            head_budget = _charge_interrupted_time(head_budget, reconciled.head_checkpoint.updated_at)
+        intent = head_state.control_intent if head_state is not None else None
         latest_head_facts = pc.LineageHeadFacts(
             lineage_id=lineage_id,
             reconciled=reconciled.reconciled,
@@ -2313,7 +2341,10 @@ class PhaseRunOwner:
             conflicting_heads=reconciled.conflicting_heads,
             active_writer_conflict=active_conflict,
             ancestor_chain=reconciled.ancestor_chain,
-            head_budget=head_state.budget_ref if head_state is not None else None,
+            head_budget=head_budget,
+            writer_absent=writer_absent,
+            head_control_kind=intent.kind if intent is not None else None,
+            head_confirmation=head_state.pending_confirmation if head_state is not None else None,
             candidate_estimated_cost=MappingProxyType(dict(candidate_estimated_cost or {})),
             head_completed_work_ids=head_completed,
             head_sent_or_unknown_work_ids=head_sent_unknown,
@@ -2502,6 +2533,7 @@ class PhaseRunOwner:
                 candidate_estimated_cost=candidate_estimated_cost,
                 candidate_auto_replay_work_ids=candidate_auto_replay_work_ids,
                 active_writer_conflict_override=active_writer_conflict_override,
+                allow_interrupted=acquire_writer_lease,  # lease を取らない続きは中断を引き取れない
             )
             if isinstance(elig, pc.Rejection):
                 return None, elig
@@ -3926,6 +3958,7 @@ class PhaseRunOwner:
         if self.recording_only or not policy_revision:
             return
         with self._dispatch_lock, _lineage_commit_lock(self.output_base, self.lineage_id):
+            self._require_head()  # 古い epoch の owner が head を巻き戻さない
             st = self.execution_state
             if not st.artifact_refs or any(a.policy_revision != "policy-v1" for a in st.artifact_refs):
                 return
