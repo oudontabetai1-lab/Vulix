@@ -83,6 +83,13 @@ console.log(JSON.stringify(out));
     return _run_node(script)
 
 
+def _setup_payload_applicable(field: dict, mode: str) -> bool:
+    """Scan Setup フォームに露出する項目（ui_exposed=True）かつ対象モードの項目だけ payload に載る。"""
+    if not field.get("ui_exposed", True):
+        return False
+    return mode in field["applicable_modes"]
+
+
 def test_payload_keys_follow_declared_applicable_modes():
     payloads = _filled_payloads()
     problems = []
@@ -90,16 +97,17 @@ def test_payload_keys_follow_declared_applicable_modes():
         sent = set(payloads[mode])
         for field in FIELDS:
             key, pkey = field["key"], payload_key(field["key"])
-            applicable = mode in field["applicable_modes"]
+            applicable = _setup_payload_applicable(field, mode)
             if applicable and pkey not in sent and (mode, key) not in KNOWN_PAYLOAD_GAPS:
                 problems.append(f"{mode}: 対応キー {key} が payload に無い")
             if not applicable and pkey in sent and (mode, key) not in KNOWN_PAYLOAD_GAPS:
-                problems.append(f"{mode}: 非対応キー {key} が payload に混入")
+                kind = "非公開キー" if not field.get("ui_exposed", True) else "非対応キー"
+                problems.append(f"{mode}: {kind} {key} が payload に混入")
     assert problems == []
     # 既知差分が解消済みなら表から外す（腐らせない）
     for (mode, key) in KNOWN_PAYLOAD_GAPS:
         field = next(f for f in FIELDS if f["key"] == key)
-        applicable = mode in field["applicable_modes"]
+        applicable = _setup_payload_applicable(field, mode)
         assert (payload_key(key) in payloads[mode]) != applicable, f"解消済みの既知差分: {(mode, key)}"
 
 

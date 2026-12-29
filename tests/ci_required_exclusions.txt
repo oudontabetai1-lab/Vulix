@@ -323,7 +323,7 @@ tests/test_server_settings.py # excluded from required CI selection
 tests/test_session_ending_link.py # excluded from required CI selection
 tests/test_session_guard.py # excluded from required CI selection
 tests/test_setup_accounts_flows_and_hybrid.py # excluded from required CI selection
-tests/test_setup_capability_check_enumeration.py # excluded from required CI selection
+tests/test_setup_capability_check_enumeration.py::test_backend_run_one_scan_zero_checks_gate # fake uvicorn.Server run_serve startup path (SERVER_PATTERN -> server/app in ci_test_selection)
 tests/test_setup_readiness_panel.py # excluded from required CI selection
 tests/test_shared_probe_evidence.py # excluded from required CI selection
 tests/test_shared_probe_evidence_e2e.py # excluded from required CI selection
@@ -400,7 +400,9 @@ tests/test_websocket_evidence.py # excluded from required CI selection
 tests/test_ws_origin.py # excluded from required CI selection
 tests/test_xml_injection_checks.py # excluded from required CI selection
 tests/test_storage_ports.py # excluded from required CI selection
-tests/test_setup_mode_matrix.py # excluded from required CI selection
+tests/test_setup_mode_matrix.py::test_serve_passes_zero_values_to_engine # fake uvicorn.Server run_serve startup path (SERVER_PATTERN -> server/app in ci_test_selection)
+tests/test_setup_mode_matrix.py::test_serve_passes_zero_agent_steps_to_agent_engine # fake uvicorn.Server run_serve startup path (SERVER_PATTERN -> server/app in ci_test_selection)
+tests/test_setup_mode_matrix.py::test_serve_rejects_empty_checks_in_every_mode_without_defaulting # fake uvicorn.Server run_serve startup path (SERVER_PATTERN -> server/app in ci_test_selection)
 tests/test_setup_mode_matrix_e2e.py # excluded from required CI selection
 tests/test_ui_knowledge_task_views.py # monkeypatches socket.socket to assert zero network calls (server/app static gate); nightly で実行（.github/workflows/nightly-ui.yml）
 tests/test_permission_boundary_serve.py # serve hybrid permission-boundary denial test; uses uvicorn stub so excluded from required CI selection
