@@ -39,6 +39,8 @@
     invalid_transition: ['今の状態では使えない操作です', 'Not allowed in the current state'],
     invalid_command: ['操作の形式が不正です', 'Invalid command'],
     invalid_start_intent: ['開始の指定が不正です', 'Invalid start settings'],
+    confirm_boundary_unsupported: ['この確認は待てないため開始できません', 'The scan cannot wait for this confirmation'],
+    invalid_spec: ['設定が不正です', 'Invalid setting'],
     read_approval_required: ['読み取り先の承認をやり直してください', 'Approve the read list again'],
     scan_already_running: ['別の検査が実行中です', 'Another scan is running'],
     scan_not_found: ['検査が見つかりません', 'Scan not found'],
@@ -61,12 +63,15 @@
     'continue_with_depth:full': ['全網羅で深く続ける', 'Continue as Full'],
   };
   const LIMITS = ['target_requests', 'active_seconds', 'work_steps', 'concurrency'];
+  // 送信を減らす操作だけは、実行中に revision が進んで断られたら取り直して送り直す。
+  const FAIL_SAFE = ['pause', 'stop_at_safe_boundary', 'finish_current_phase_then_boundary', 'cancel'];
   const LEGACY = ['interventionBar', 'crawlReviewOverlay', 'planModalOverlay', 'manualPayloadPanel'];
 
   const english = (doc) => String(doc.documentElement?.lang || 'ja').toLowerCase().startsWith('en');
   // 未知の理由コードはそのまま見せる。
   const label = (code, en) => (TEXT[code] || TEXT[String(code).split(':')[0]] || [code, code])[en ? 1 : 0];
-  const known = (value) => (value === null || value === undefined ? null : value);
+  // 秒や費用は小数 2 桁まで。値が無いときは null のまま（0 にしない）。
+  const known = (value) => (value === null || value === undefined ? null : Math.round(value * 100) / 100);
 
   // LAN の http は secure context ではなく randomUUID が無い。
   function newId() {
@@ -90,6 +95,12 @@
       return say('このフェーズから始めるには、前の検査の成果物が必要です。新しい検査は「準備」から始めます。', 'Starting here needs artifacts from an earlier scan. New scans start at Prepare.');
     }
     if (capability.phases.indexOf(form.start_phase) > capability.phases.indexOf(form.end_phase)) return say('終了フェーズは開始フェーズ以降にしてください。', 'End phase must not precede start phase.');
+    // サーバーが断る組を先に出す（確認を待てるのは全網羅の巡回の後と、攻撃前の計画確認だけ）。
+    const reachesExplore = !finite && capability.phases.indexOf(form.end_phase) >= capability.phases.indexOf('explore');
+    const stopped = form.boundaries.discover === 'stop';
+    if (!finite && !reachesExplore && form.boundaries.discover === 'confirm') return say('巡回の後の確認を待つには、終了フェーズを「攻撃」以降にしてください。', 'To confirm after Discover, end at Explore or later.');
+    if (payload.interactive_crawl_review && !(reachesExplore && !stopped)) return say('巡回レビューは、全網羅で「巡回」の後に止めず、「攻撃」以降まで進める場合だけ使えます。', 'Crawl review needs Full depth, no stop after Discover, and an end phase of Explore or later.');
+    if (payload.interactive_plan && (!reachesExplore || String(payload.login_url || '').trim() || payload.use_planner === false)) return say('計画の確認は、全網羅で「攻撃」以降まで進め、ログイン URL がなく AI プランナーが有効な場合だけ使えます。', 'Plan review needs Full depth reaching Explore, no login URL, and the AI planner enabled.');
     if (String(payload.output_dir || '').trim()) return say('出力先の指定と同時には使えません。空にしてください。', 'Clear the output directory to use execution depth.');
     const filled = LIMITS.filter((k) => form.limits[k] !== '');
     if (filled.length && filled.length < LIMITS.length) return say('上限は 4 つすべて指定するか、すべて空にしてください。', 'Set all four limits or none.');
@@ -270,9 +281,10 @@
       preview.disabled = false;
       const list = res.data.read_targets;
       if (res.status !== 200 || !Array.isArray(list) || !res.data.read_approval) {
-        const invalid = res.data.execution_error;
-        return setText(status, say(`読み取り先を作れません${invalid ? `（${invalid}）` : ''}。適応型は「攻撃対象 URL」に追加の URL が必要です。`,
-          `No read list${invalid ? ` (${invalid})` : ''}. Adaptive needs extra target URLs.`));
+        const code = res.data.execution_error;
+        const why = code ? `${label(code, en)}${res.data.execution_field ? ` (${res.data.execution_field})` : ''}` : '';
+        return setText(status, say(`読み取り先を作れません。${why}。適応型は「攻撃対象 URL」に追加の URL が必要です。`,
+          `No read list. ${why}. Adaptive needs extra target URLs.`));
       }
       offer(current, list, res.data.read_approval);
     }
@@ -365,7 +377,8 @@
       element.hidden = !view;
       toggleLegacy(Boolean(view));
       if (!view) return;
-      const why = view.reason_code ? ` — ${label(view.reason_code, en)}` : '';
+      const cause = view.cause ? `（${label(view.cause, en)}）` : '';
+      const why = view.reason_code ? ` — ${label(view.reason_code, en)}${cause}` : '';
       const intent = view.intent === 'pause' && view.status === 'paused' ? say('（一時停止を適用済み）', ' (pause applied)') : '';
       setText(status, `${label(view.depth, en)} / ${label(view.status, en)}${why}${intent}`);
       const shown = ['prepare', 'discover', 'explore', 'validate', 'finalize'];
@@ -379,7 +392,7 @@
       });
       const unknown = say('不明', 'unknown');
       const lines = Object.entries(view.budget).map(([key, b]) => {
-        const limit = known(b.limit) ?? say('上限なし', 'unlimited');
+        const limit = known(b.limit) ?? say('なし', 'none');
         const reserved = 'reserved' in b ? say(` / 予約 ${known(b.reserved) ?? unknown}`, ` / reserved ${known(b.reserved) ?? unknown}`) : '';
         return `${label(key, en)}: ${say('使用', 'used')} ${known(b.used) ?? unknown} / ${say('上限', 'limit')} ${limit}${reserved}`;
       });
@@ -403,7 +416,7 @@
 
     function renderLog() {
       for (const item of sent) {
-        const receipt = receipts.find((r) => r.command_id === item.body.command_id);
+        const receipt = receipts.find((r) => r.command_id === item.body?.command_id);
         if (receipt) item.state = receipt.state;
         const states = {
           sending: say('要求を送信中', 'sending'), requested: say('受理（適用待ち）', 'accepted, not yet applied'),
@@ -415,6 +428,19 @@
       }
     }
 
+    const fetchView = async (id) => (await request(`/api/v1/scans/${encodeURIComponent(id)}/execution`)).data.operator || null;
+
+    function commandBody(name, latest) {
+      const [kind, target] = name.split(':');
+      const body = { command_id: newId(), kind, identity: latest.identity, expected_revision: latest.revision };
+      const c = latest.confirmation;
+      if (kind === 'confirm_boundary' || kind === 'refuse_boundary') Object.assign(body, { phase_visit_id: c.phase_visit_id, confirmation_id: c.confirmation_id });
+      if (target || kind === 'finish_current_phase_then_boundary') Object.assign(body, { phase_visit_id: latest.phase_visit_id, expected_plan_revision: latest.plan_revision });
+      if (target) body.target_depth = target;
+      if (kind === 'finish_current_phase_then_boundary') body.boundary_action = 'stop';
+      return body;
+    }
+
     async function transmit(item) {
       item.state = 'sending';
       renderLog();
@@ -423,32 +449,41 @@
       else if (res.status === 0 || res.status >= 500) item.state = 'unknown';
       else Object.assign(item, { state: 'rejected', reason: res.data.reason_code });
       renderLog();
-      await poll();
     }
 
     async function press(name) {
-      if (!view || sent.some((item) => item.name === name && item.state === 'sending')) return;
-      const [kind, target] = name.split(':');
-      const c = view.confirmation;
-      const boundary = kind === 'confirm_boundary' || kind === 'refuse_boundary';
-      if (boundary && !c) return;
-      if (kind === 'cancel' && !global.confirm(say('この検査を取り消しますか？ 取り消した検査は再開できない場合があります。', 'Cancel this scan? A canceled scan may not be resumable.'))) return;
-      const body = { command_id: newId(), kind, identity: view.identity, expected_revision: view.revision };
-      if (boundary) Object.assign(body, { phase_visit_id: c.phase_visit_id, confirmation_id: c.confirmation_id });
-      if (target || kind === 'finish_current_phase_then_boundary') Object.assign(body, { phase_visit_id: view.phase_visit_id, expected_plan_revision: view.plan_revision });
-      if (target) body.target_depth = target;
-      if (kind === 'finish_current_phase_then_boundary') body.boundary_action = 'stop';
-      const item = { name, body, scanId: view.identity.scan_id, state: 'sending' };
+      const shown = view;
+      if (!shown || sent.some((item) => item.name === name && item.state === 'sending')) return;
+      const boundary = name === 'confirm_boundary' || name === 'refuse_boundary';
+      if (boundary && !shown.confirmation) return;
+      if (name === 'cancel' && !global.confirm(say('この検査を取り消しますか？ 取り消した検査は再開できない場合があります。', 'Cancel this scan? A canceled scan may not be resumable.'))) return;
+      const item = { name, body: null, scanId: shown.identity.scan_id, state: 'sending' };
       // 再送は同じ body（同じ ID・同じ revision）のまま。自動では送り直さない。
-      item.entry = el(doc, 'li', {}, el(doc, 'span'), el(doc, 'button', { type: 'button', text: say('同じ操作を再送', 'Resend'), onclick: () => transmit(item) }));
+      item.entry = el(doc, 'li', {}, el(doc, 'span'), el(doc, 'button', { type: 'button', text: say('同じ操作を再送', 'Resend'), onclick: () => transmit(item).then(poll) }));
       sent = [...sent.slice(-4), item];
       log.replaceChildren(...sent.map((entry) => entry.entry));
-      await transmit(item);
+      renderLog();
+      for (let attempt = 0; attempt < (FAIL_SAFE.includes(name) ? 5 : 1); attempt += 1) {
+        // 押した時点の状態を取り直す。取れなければ表示中の値で送り、サーバーの判断に任せる。
+        const latest = await fetchView(item.scanId) || shown;
+        // 見ていた確認と違うもの・別の実行には送らない。
+        if (latest.identity.run_id !== shown.identity.run_id || (boundary && latest.confirmation?.confirmation_id !== shown.confirmation.confirmation_id)) {
+          Object.assign(item, { state: 'rejected', reason: 'stale_revision' });
+          renderLog();
+          break;
+        }
+        item.body = commandBody(name, latest);
+        await transmit(item);
+        if (item.reason !== 'stale_revision' || item.state !== 'rejected') break;
+      }
+      await poll();
     }
 
     async function poll() {
       const id = getScanId();
       if (!id) { view = null; return render(); }
+      // 別の検査を開いたら、前の検査の表示と操作を残さない。
+      if (view && view.identity.scan_id !== id) { view = null; sent = []; log.replaceChildren(); render(); }
       const res = await request(`/api/v1/scans/${encodeURIComponent(id)}/execution`);
       if (res.status === 0 || res.status >= 500 || id !== getScanId()) return undefined; // 接続断は表示を保つ
       const next = res.data.operator || null;

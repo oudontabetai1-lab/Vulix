@@ -1043,7 +1043,7 @@ class MonitorServer:
                                    reasons=["output_dir_unsupported"])
         settings = normalize_execution(resolved)
         if settings is None or isinstance(settings, pc.Rejection):
-            return phase_api.error("invalid_start_intent", 400)
+            return phase_api.start_refusal(settings)
         resume_id = resolved.get("resume_scan_id") or ""
         if intent.kind == pc.StartIntentKind.PHASE_RERUN:
             return phase_api.error("unsupported_execution_contract", 422,
@@ -2632,8 +2632,9 @@ class MonitorServer:
             reads = ({"read_targets": execution.read_targets(),
                       "read_approval": execution.read_approval()}
                      if isinstance(execution, phase_settings.Execution) and execution.read_plan else {})
-            if isinstance(execution, pc.Rejection):  # 開始できない理由（欄の名前だけ）
-                reads = {"execution_error": execution.details.get("field", execution.reason_code)}
+            if isinstance(execution, pc.Rejection):  # 開始と同じ理由と、欄の名前だけ
+                reads = {"execution_error": execution.reason_code,
+                         "execution_field": execution.details.get("field", "")}
             return JSONResponse({**reads,
                                  "warnings": self.scan_warnings(config, ()),
                                  **({"notices": notices} if notices else {}),
@@ -2671,7 +2672,8 @@ class MonitorServer:
                 except (ValueError, RecursionError):
                     return JSONResponse({"reason_code": "invalid_start_intent"}, status_code=400)
                 if isinstance(intent, pc.Rejection):
-                    return JSONResponse({"reason_code": "invalid_start_intent"}, status_code=400)
+                    body, status = phase_api.start_refusal(intent)
+                    return JSONResponse(body, status_code=status)
             url = config.get("url")
             if not isinstance(url, str) or not url.strip():
                 return JSONResponse(
@@ -5605,9 +5607,9 @@ class MonitorServer:
                 except (ValueError, RecursionError):
                     invalid = True
                 if invalid:
+                    body, status = phase_api.start_refusal(intent)
                     asyncio.get_running_loop().create_task(self.emit("scan_rejected", {
-                        "message": "開始要求の形式が不正です。",
-                        "reason_code": "invalid_start_intent", "status_code": 400}))
+                        "message": "開始要求の形式が不正です。", **body, "status_code": status}))
                     return
             wants_execution = phase_api.requests_execution(msg, cfg)
             client_nonce = cfg.get("_client_nonce")

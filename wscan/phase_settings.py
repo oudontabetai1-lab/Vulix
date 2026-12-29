@@ -12,6 +12,7 @@ from .url_scope import redact_url
 
 _LIMIT_KEYS = frozenset({"target_requests", "active_seconds", "work_steps", "concurrency"})
 _APPROVAL_KEY = secrets.token_bytes(32)  # process ごと。再起動後は承認し直し。
+CONFIRM_UNSUPPORTED = "confirm_boundary_unsupported"
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,31 @@ def _read_plan(config: Mapping, depth: pc.Depth) -> phase_depth.ReadPlan | pc.Re
     return plan if plan.valid() else _invalid("url")
 
 
+def _unhonored_confirm(config: Mapping, spec: pc.ExecutionSpec) -> str:
+    """driver が待たずに進む確認の指定を返す（空なら、指定した確認と停止は全部守られる）。
+
+    待つのは全網羅の巡回の後と、攻撃前の計画確認だけ。停止はどの区切りでも効くが、
+    巡回レビューは巡回の後の停止を確認へ置き換えるので併用できない。
+    """
+    full = spec.depth == pc.Depth.FULL
+    end = pc.PHASE_INDEX[spec.end_phase]
+    reaches_explore = full and end >= pc.PHASE_INDEX[pc.Phase.EXPLORE]
+    for rule in spec.boundaries:
+        if rule.action == pc.BoundaryAction.CONFIRM and not (
+                reaches_explore and rule.after == pc.Phase.DISCOVER):
+            return f"boundaries.{rule.after.value}"
+    if config.get("interactive_crawl_review") and not (
+            reaches_explore and spec.boundary_for(pc.Phase.DISCOVER) != pc.BoundaryAction.STOP):
+        return "interactive_crawl_review"
+    # ログインページの検査は計画より先に送る。手動計画で planner が無いと、空の計画は確認しない。
+    plan_key = ("plan_review_required" if spec.plan_review_required
+                else "interactive_plan" if config.get("interactive_plan") else "")
+    if plan_key and (not reaches_explore or str(config.get("login_url") or "").strip()
+                     or (config.get("interactive_plan") and config.get("use_planner") is False)):
+        return plan_key
+    return ""
+
+
 def normalize_execution(config: Mapping) -> Execution | pc.Rejection | None:
     """指定が無ければ None（呼び出し側は何も足さない）。不正な指定は Full や既定値へ直さない。"""
     if "execution" not in config and "execution_limits" not in config:
@@ -109,6 +135,9 @@ def normalize_execution(config: Mapping) -> Execution | pc.Rejection | None:
     spec = pc.validate_spec(raw, capabilities)
     if isinstance(spec, pc.Rejection):
         return spec
+    if field := _unhonored_confirm(config, spec):
+        return pc.Rejection(CONFIRM_UNSUPPORTED, "the scan cannot wait for this confirmation",
+                            details={"field": field})
     plan = _read_plan(config, spec.depth) if finite else None
     if isinstance(plan, pc.Rejection):
         return plan

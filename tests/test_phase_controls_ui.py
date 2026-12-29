@@ -6,8 +6,9 @@ from pathlib import Path
 import pytest
 
 from tests.test_phase_controls_api import client, live, post, server  # noqa: F401  fixture
-from wscan import phase_api, phase_contract as pc, scan_resume
+from wscan import phase_api, phase_contract as pc, phase_runtime as runtime, scan_resume
 from wscan.capability_manifest import build_capability_manifest
+from wscan.phase_settings import Execution, normalize_execution
 from wscan.settings_schema import build_settings_schema
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +51,89 @@ def test_opened_gate_declares_only_what_the_driver_does(opened, server):
     assert declared == phase_api.capability()
     assert declared["depths"] == ["quick", "adaptive", "full"]
     assert declared["start_phases"] == ["prepare"] and declared["confirm_phases"] == ["discover"]
+
+
+# ── 受け付けた指定は必ず守られる ─────────────────────────
+
+
+def settings(depth="full", end="finalize", stop=(), confirm=(), **extra):
+    actions = {**dict.fromkeys(stop, "stop"), **dict.fromkeys(confirm, "confirm")}
+    execution = {"schema_version": 1, "depth": depth, "start_phase": "prepare", "end_phase": end,
+                 "boundaries": [{"after": p.value, "action": actions.get(p.value, "auto")}
+                                for p in pc.SUPPORTED_BOUNDARY_PHASES]}
+    if "plan_review_required" in extra:
+        execution["plan_review_required"] = extra.pop("plan_review_required")
+    limits = {"target_requests": 3, "active_seconds": 30, "work_steps": 3, "concurrency": 1}
+    return {"url": "http://127.0.0.1:9/", "checks": ["security_headers"], "llm": "none",
+            "execution": execution, **({} if depth == "full" else {"execution_limits": limits}), **extra}
+
+
+ACCEPTED = [
+    settings(confirm=["discover"]), settings(confirm=["discover"], end="explore"),
+    settings(confirm=["discover"], login_url="http://127.0.0.1:9/login"),
+    settings(stop=["prepare"]), settings(stop=["discover"]), settings(stop=["explore"]),
+    settings(stop=["validate"]), settings("quick", stop=["prepare"]), settings("quick", stop=["discover"]),
+    settings("quick", stop=["explore", "validate"]),
+    settings(interactive_crawl_review=True), settings(interactive_plan=True),
+    settings(plan_review_required=True), settings(plan_review_required=True, use_planner=False),
+    settings(interactive_crawl_review=False, interactive_plan=False),
+]
+REFUSED = [
+    (settings("quick", confirm=["discover"]), "boundaries.discover"),
+    (settings("adaptive", confirm=["prepare"], target_urls=["http://127.0.0.1:9/a"]), "boundaries.prepare"),
+    (settings(confirm=["prepare"]), "boundaries.prepare"),
+    (settings(confirm=["explore"]), "boundaries.explore"),
+    (settings(confirm=["validate"]), "boundaries.validate"),
+    (settings(confirm=["discover"], end="discover"), "boundaries.discover"),
+    (settings("quick", interactive_crawl_review=True), "interactive_crawl_review"),
+    (settings(stop=["discover"], interactive_crawl_review=True), "interactive_crawl_review"),
+    (settings(end="discover", interactive_crawl_review=True), "interactive_crawl_review"),
+    (settings("quick", interactive_plan=True), "interactive_plan"),
+    (settings(end="discover", interactive_plan=True), "interactive_plan"),
+    (settings(interactive_plan=True, use_planner=False), "interactive_plan"),
+    (settings(interactive_plan=True, login_url="http://127.0.0.1:9/login"), "interactive_plan"),
+    (settings(plan_review_required=True, login_url="http://127.0.0.1:9/login"), "plan_review_required"),
+    (settings(plan_review_required=True, end="prepare"), "plan_review_required"),
+]
+
+
+@pytest.mark.parametrize("config", ACCEPTED)
+def test_accepted_confirm_and_stop_settings(config):
+    assert isinstance(normalize_execution(config), Execution)
+
+
+@pytest.mark.parametrize("config,field", REFUSED)
+def test_unwaitable_confirmations_are_refused_the_same_way(opened, server, config, field):
+    checked = client(server).post("/api/v1/scan/check", json={"config": config}).json()
+    assert checked["execution_error"] == "confirm_boundary_unsupported" and checked["execution_field"] == field
+    body = {"config": config, "command_id": "start-1", "start_intent": {
+        "command_id": "start-1", "kind": "start", "config": config, "execution": config["execution"]}}
+    started = client(server).post("/api/v1/scan", json=body)
+    assert started.status_code == 422, started.text
+    assert started.json() == {"reason_code": "confirm_boundary_unsupported", "reasons": [field]}
+    assert not server.scan_request_event.is_set()
+
+
+@pytest.mark.parametrize("after", [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES])
+def test_every_accepted_stop_closes_sending_at_that_boundary(tmp_path, after):
+    execution = normalize_execution(settings(stop=[after]))
+    intent = pc.validate_start_intent({"command_id": "s", "kind": "start", "config": {},
+                                       "execution": settings(stop=[after])["execution"]},
+                                      capabilities=execution.capabilities)
+    owner, _ = runtime.PhaseRunOwner.start_new(
+        output_base=tmp_path, scan_dir=tmp_path / "scan", intent=intent,
+        target_url="http://127.0.0.1:9/", checks=["security_headers"])
+    try:
+        entered = []
+        for phase in (pc.Phase.DISCOVER, pc.Phase.EXPLORE, pc.Phase.VALIDATE):  # driver が渡す順
+            owner.advance_phase(phase)
+            entered.append(owner.execution_state.phase)
+        order = [p.value for p in pc.PHASE_ORDER]
+        assert all(order.index(p.value) <= order.index(after) or p == pc.Phase.FINALIZE for p in entered)
+        if after != "validate":  # 仕上げは送信しないので、検証の後の停止は通常の終了と同じ
+            assert owner.fence_active() and owner.execution_state.reason_code == "planned_boundary_stop"
+    finally:
+        owner.close()
 
 
 # ── 読取り投影 ─────────────────────────────────────────────
@@ -139,6 +223,10 @@ console.log(JSON.stringify({{
     block(form('quick'), {{ ...payload, checks: ['xss'] }}), block(form('quick'), {{ ...payload, llm: 'ollama' }}),
     block(form('full'), {{ ...payload, hybrid_mode: true }}), block(form('full'), {{ ...payload, output_dir: 'x' }}),
     block(form('full', {{ limits: {{ ...none, concurrency: '1' }} }})),
+    block(form('full', {{ limits: none, end_phase: 'discover', boundaries: {{ discover: 'confirm' }} }})),
+    block(form('quick'), {{ ...payload, interactive_crawl_review: true }}),
+    block(form('full', {{ limits: none, boundaries: {{ discover: 'stop' }} }}), {{ ...payload, interactive_crawl_review: true }}),
+    block(form('full', {{ limits: none }}), {{ ...payload, interactive_plan: true, login_url: 'http://127.0.0.1/login' }}),
   ],
   allowed: [block(form('')), block(form('quick')), block(form('full', {{ limits: none }}))],
   stale: m.isStale({{ identity, revision: 5 }}, {{ identity, revision: 4 }}),
