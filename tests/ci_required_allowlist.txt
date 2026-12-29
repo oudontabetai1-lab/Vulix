@@ -108,6 +108,7 @@ tests/test_ui_app_scan_identity_e2e.py # one scan id from acceptance to completi
 tests/test_server_settings_api.py # saved server settings: precedence, fixed limits, key destination, effect timing (loopback only, fake engine, no scan)
 tests/test_ui_app_server_settings_e2e.py # server settings card: confirm, fixed values, no secret echo (headless, loopback only, no scan)
 tests/test_llm_gate.py # LLM send boundary: pure checks, MockTransport and loopback mock only, static source checks; no browser, external network or scan
+tests/test_settings_connection_controls.py # connection input/retry controls and fixed intel probes (MockTransport and TestClient only; no network, browser or scan)
 tests/test_llm_golden.py # LLM request shape against recorded golden files (transport replaced, no socket to providers); no browser or scan
 tests/test_llm_saved_connections.py # saved LLM connections: validation, secret non-leakage, origin binding, concurrent atomic updates, and probe wiring (MockTransport/TestClient only; no browser, network or scan)
 tests/test_llm_saved_wiring.py::test_classify_ip_covers_embedded_and_nonstandard_ipv4_ranges # saved LLM IP classification pure checks (no network or server)

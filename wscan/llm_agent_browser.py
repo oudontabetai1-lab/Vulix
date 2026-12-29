@@ -1190,9 +1190,15 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
                 return response
             client.chat = counted_chat
             model_obj.get_client = lambda: client
+        from types import SimpleNamespace
+        context_conn = budget_owner.connection() if budget_owner is not None else saved_connection
+        context_call = SimpleNamespace(
+            input_limit=getattr(context_conn, "input_limit", None),
+            capabilities=caps, max_output=eff_max_output)
         return llm_gate.guard_model(
             model_obj, spec, role="agent", policy=policy, max_retries=max_retries,
-            concurrency=eff_concurrency, budget_owner=budget_owner)
+            concurrency=eff_concurrency, budget_owner=budget_owner,
+            context_call=context_call, context_owner=getattr(budget_owner, "scanner", None))
 
     if provider == "claude":
         from browser_use.llm import ChatAnthropic

@@ -86,6 +86,8 @@ class LLMConnection:
     tls_verify: bool = True
     timeout: float | None = None
     max_retries: int | None = None
+    input_limit: int | None = None
+    retry_limits: dict[str, int] | None = None
     max_output: int | None = None
     concurrency: int | None = None
     rpm: int | None = None
@@ -96,8 +98,9 @@ class LLMConnection:
     budget_cost_usd: float | None = None
 
 
-LIMIT_KEYS = ("rpm", "tpm", "price", "budget")
-LIMIT_FIELDS = ("rpm", "tpm", "price_input", "price_output", "budget_tokens", "budget_cost_usd")
+LIMIT_KEYS = ("rpm", "tpm", "price", "budget", "input_limit", "retry_limits")
+LIMIT_FIELDS = ("rpm", "tpm", "price_input", "price_output", "budget_tokens", "budget_cost_usd", "input_limit", "retry_limits")
+RETRY_KINDS = ("rate_limit", "server_error", "connection_error")
 
 
 def _limit_number(value: Any, label: str, *, integer: bool, minimum: float) -> Any:
@@ -124,6 +127,18 @@ def parse_budget(raw: Any, label: str = "budget") -> dict[str, Any]:
 def parse_connection_limits(raw: Mapping[str, Any]) -> dict[str, Any]:
     """接続の ``rpm`` / ``tpm`` / ``price`` / ``budget`` を検証し、接続の項目名で返す（純粋）。"""
     out: dict[str, Any] = {}
+    if raw.get("input_limit") is not None:
+        out["input_limit"] = _limit_number(raw["input_limit"], "input_limit", integer=True, minimum=1)
+    retry = raw.get("retry_limits")
+    if retry is not None:
+        if not isinstance(retry, Mapping) or set(retry) - set(RETRY_KINDS):
+            raise ValueError("retry_limits は rate_limit / server_error / connection_error のオブジェクトで指定してください。")
+        out["retry_limits"] = {}
+        for kind, value in retry.items():
+            number = _limit_number(value, f"retry_limits.{kind}", integer=True, minimum=0)
+            if number > 10:
+                raise ValueError("retry_limits の回数は 10 以下で指定してください。")
+            out["retry_limits"][kind] = number
     for key in ("rpm", "tpm"):
         if raw.get(key) is not None:
             out[key] = _limit_number(raw[key], key, integer=True, minimum=1)

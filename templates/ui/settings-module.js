@@ -1745,6 +1745,23 @@
           return renderServerField(groups.get(item.group), item, deleteServerSetting,
             (key, value) => postServerSettings({ [key]: value }));
         });
+        const tests = document.createElement('fieldset');
+        const legend = document.createElement('legend');
+        legend.textContent = '外部情報 API の接続テスト';
+        tests.appendChild(legend);
+        const note = document.createElement('p');
+        note.className = 'ui-note';
+        note.textContent = '保存済み・運用者指定の接続先へ固定の公開問い合わせだけを送ります。画面の未保存値や検査対象の情報は送信しません。各テストは最大 3 秒、同時に 1 件です。';
+        tests.appendChild(note);
+        [['nvd', 'NVD'], ['osv', 'OSV'], ['eol', 'endoflife.date']].forEach(function ([service, label]) {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'history-btn';
+          button.textContent = `${label} 接続テスト`;
+          button.addEventListener('click', () => testIntel(service, label));
+          tests.appendChild(button);
+        });
+        dom.serverFields.appendChild(tests);
         (res.data.notices || []).forEach(function (notice) {
           const p = document.createElement('p');
           p.className = 'ui-status error';
@@ -1762,6 +1779,26 @@
     }
 
     // 保存と削除の応答を表示し、成功したら読み直す。
+    async function testIntel(service, label) {
+      if (inFlight.has('server-op')) return;
+      inFlight.add('server-op');
+      setServerActionButtonsDisabled(true);
+      setStatusEl(dom.serverStatus, `${label}: 接続中…`, false);
+      try {
+        const res = await scope.post(`${SERVER_URL}/test/${service}`, {});
+        if (destroyed) return;
+        const result = res && res.data && res.data.result;
+        const labels = { success: '接続できました', auth_failed: '認証失敗', rate_limited: 'レート制限', unreachable: '到達不能', busy: '別のテストを実行中です' };
+        const withheld = res && res.data && res.data.key_withheld ? '（宛先が変わったため NVD キーは送っていません）' : '';
+        setStatusEl(dom.serverStatus, `${label}: ${labels[result] || apiErrorText(res, '接続できませんでした')}${withheld}`, result !== 'success');
+      } catch (_) {
+        if (!destroyed) setStatusEl(dom.serverStatus, `${label}: 到達不能`, true);
+      } finally {
+        inFlight.delete('server-op');
+        if (!destroyed) setServerActionButtonsDisabled(false);
+      }
+    }
+
     async function finishServerChange(res, done) {
       if (destroyed) return;
       if (!res || !res.ok) {

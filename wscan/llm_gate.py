@@ -1054,7 +1054,8 @@ def connection_semaphore(connection_id: str, revision: int, limit: int) -> async
 
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
                 policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0,
-                concurrency: int | None = None, budget_owner=None) -> Any:
+                concurrency: int | None = None, budget_owner=None,
+                context_call=None, context_owner=None) -> Any:
     """browser-use のモデルの呼び出しを bind の中で行う。
 
     ``ainvoke`` / ``invoke`` は一時的な失敗を ``max_retries`` 回まで試し直す（試行ごとに bind する）。
@@ -1063,6 +1064,25 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     """
     operation = "POST /api/chat" if spec.provider == "ollama" else INFERENCE[spec.provider]
     state = {"denied": ""}
+
+    def _input(args, kwargs):
+        if context_call is None or getattr(context_call, "input_limit", None) is None:
+            return
+        from . import llm_client
+        try:
+            prompt = _agent_context_prompt((args, kwargs))
+            reason = llm_client.check_context_window(context_call, prompt)
+        except (TypeError, ValueError):
+            reason = "context_input_unmeasurable"
+        if reason:
+            state["denied"] = reason
+            if context_owner is not None:
+                note(context_owner, f"llm_denied:{reason}:{role}")
+                gaps = getattr(context_owner, "llm_input_block_gaps", None)
+                gap = f"llm_denied:{reason}"
+                if isinstance(gaps, list) and gap not in gaps:
+                    gaps.append(gap)
+            raise LLMDenied(reason)
 
     def _sem():
         if not concurrency or concurrency < 1:
@@ -1096,6 +1116,7 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_async(original):
         async def call(*args, **kwargs):
+            _input(args, kwargs)
             for attempt in itertools.count():
                 _check()
                 sem = _sem()
@@ -1123,6 +1144,7 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_stream(original):
         async def call(*args, **kwargs):
+            _input(args, kwargs)
             _check()
             if budget_owner is not None and budget_owner.limited:
                 # 導入済み browser-use は ainvoke のみ。未知の逐次経路は券なしで送らない。
@@ -1138,6 +1160,7 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_sync(original):
         def call(*args, **kwargs):
+            _input(args, kwargs)
             if budget_owner is not None and budget_owner.limited:
                 raise LLMDenied("budget")
             for attempt in itertools.count():
@@ -1156,6 +1179,7 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
 
     def _wrap_sync_stream(original):
         def call(*args, **kwargs):
+            _input(args, kwargs)
             _check()
             if budget_owner is not None and budget_owner.limited:
                 raise LLMDenied("budget")
@@ -1172,3 +1196,23 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
         if callable(original):
             setattr(llm, name, wrap(original))
     return llm
+
+
+def _agent_context_prompt(value: Any) -> str:
+    """文字入力だけを同じ見積りへ渡す。画像・未知の型は上限付きでは送らない。"""
+    def plain(item):
+        if isinstance(item, type) and hasattr(item, "model_json_schema"):
+            return item.model_json_schema()
+        if hasattr(item, "model_dump"):
+            item = item.model_dump(mode="json")
+        if isinstance(item, dict):
+            if item.get("type") in ("image", "image_url", "input_image"):
+                raise ValueError("image_input")
+            return {key: plain(val) for key, val in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [plain(val) for val in item]
+        if item is None or isinstance(item, (str, int, float, bool)):
+            return item
+        raise TypeError("unknown_input")
+    import json
+    return json.dumps(plain(value), ensure_ascii=False)

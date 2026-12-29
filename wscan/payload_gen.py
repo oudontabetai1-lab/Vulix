@@ -93,6 +93,8 @@ class ActiveCallParams:
     conn_revision: int = 0
     conn_fingerprint: str = ""
     role_max_output_set: bool = False
+    input_limit: int | None = None
+    retry_limits: dict | None = None
 
     @property
     def client_kwargs(self) -> dict[str, Any]:
@@ -219,6 +221,8 @@ def resolve_active_call_params(
         temperature=eff_temp, reasoning_effort=eff_effort, capabilities=caps,
         conn_id=conn_id, conn_revision=conn_rev, conn_fingerprint=conn_fp,
         role_max_output_set=role_max_set,
+        input_limit=getattr(conn, "input_limit", None),
+        retry_limits=getattr(conn, "retry_limits", None),
     )
 
 

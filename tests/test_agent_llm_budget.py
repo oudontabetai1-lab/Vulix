@@ -107,6 +107,36 @@ MESSAGES = [UserMessage(content="hello")]
 
 
 @pytest.mark.asyncio
+async def test_input_ceiling_covers_agent_helpers_and_library_retries(server, tmp_path, monkeypatch):
+    from browser_use import Agent
+    from wscan.llm_profiles import LLMConnection
+    monkeypatch.setenv("ANONYMIZED_TELEMETRY", "false")
+    conn = LLMConnection(id="limited", provider="openai", raw_provider="openai", base_url=server.base,
+                         model="m", api_key_env="", input_limit=4)
+    scanner, owner, model = make(server, tokens=None, conn=conn)
+    agent = Agent(task="Public test", llm=model, use_vision=False, enable_signal_handler=False,
+                  file_system_path=str(tmp_path / "files"), calculate_cost=False)
+    compact = agent.settings.message_compaction.compaction_llm or agent.settings.page_extraction_llm or agent.llm
+    for helper in (agent.llm, agent.settings.page_extraction_llm, agent.judge_llm, compact):
+        assert helper is model
+        for _ in range(2):
+            with pytest.raises(llm_gate.LLMDenied, match="context_window_exceeded"):
+                await helper.ainvoke([UserMessage(content="public text over the small limit")])
+    assert server.sent == []
+    assert scanner.llm_input_block_gaps == ["llm_denied:context_window_exceeded"]
+
+
+@pytest.mark.asyncio
+async def test_input_ceiling_unset_keeps_sdk_and_agent_total_retries(server):
+    conn = LLMConnection(id="legacy", provider="openai", raw_provider="openai", base_url=server.base,
+                         model="m", api_key_env="", retry_limits={"rate_limit": 0})
+    _scanner, _owner, model = make(server, tokens=None, conn=conn)
+    server.fail = 1
+    await model.ainvoke(MESSAGES)
+    assert len(server.sent) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("provider", ["openai", "claude", "ollama"])
 async def test_retry_reserves_each_send_and_settles(server, provider):
     scanner, owner, model = make(server, provider=provider)
