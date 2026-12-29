@@ -2051,12 +2051,13 @@ class ScanEngine:
                 self.phase_owner.attach_controller(self.controller)
             self._browser.phase_fence_check = self._browser_phase_fence_check
             # 権限付きの検査では、上限が無い LLM でも既存台帳を観測用に配線し使用量を残す。
-            if (phase_gate.authority(self.phase_owner)
-                    and getattr(self, "payload_gen", None) is not None
-                    and getattr(self.payload_gen, "scan_budget_state", None) is None
-                    and getattr(self.payload_gen, "provider", "none") != "none"):
-                self.payload_gen.scan_budget_state = llm_budget.ScanBudgetState(llm_budget.ScanBudget())
-                self.payload_gen.scan_budget_state.on_change = self._persist_llm_usage
+            if phase_gate.authority(self.phase_owner) and getattr(self, "payload_gen", None) is not None:
+                if (getattr(self.payload_gen, "scan_budget_state", None) is None
+                        and getattr(self.payload_gen, "provider", "none") != "none"):
+                    self.payload_gen.scan_budget_state = llm_budget.ScanBudgetState(llm_budget.ScanBudget())
+                    self.payload_gen.scan_budget_state.on_change = self._persist_llm_usage
+                if getattr(self.payload_gen, "scan_budget_state", None) is not None:
+                    self.payload_gen.scan_budget_state.on_blocked = self.phase_owner.record_llm_budget_exhausted
         # 検査時間帯ゲートをコントローラへ設定（空なら常時許可）
         self.allowed_hours: list = list(allowed_hours or [])
         self.forbidden_hours: list = list(forbidden_hours or [])
@@ -3449,13 +3450,42 @@ class ScanEngine:
                 import logging
                 logging.getLogger(__name__).warning("Phase projection delivery unavailable")
 
+    def _sync_phase_coverage(self, *, status: str = "done") -> None:
+        """権限付き実行の永続 detector 判定・gap・frontier を phase_runtime の coverage へ供給する。"""
+        owner = phase_gate.engine_owner(self)
+        if owner is None:
+            return
+        from wscan import phase_contract as pc
+        in_scope = sorted(set(getattr(self, "checks", []) or []) | set((getattr(self, "scanners", None) or {}).keys()))
+        ledger = getattr(self, "probe_ledger", None)
+        ok = status == "done" and not getattr(self, "_execution_failed", False)
+        reconciled = (ledger.completion_summary(in_scope, execution_success=ok)
+                      if ledger is not None and callable(getattr(ledger, "completion_summary", None)) else None)
+        gaps = [str(g) for g in (getattr(getattr(ledger, "manifest", None), "gaps", None) or ())]
+        gaps.extend(str(e) for e in (getattr(self, "wave_errors", []) or ())
+                    if str(e).startswith(("phase_", "llm_exhausted:", "llm_budget:")))
+        if owner.execution_state.spec.depth != pc.Depth.FULL:
+            frontier = pc.FrontierState.OPEN
+        elif ledger is None or getattr(ledger, "evidence_incomplete", False):
+            frontier = pc.FrontierState.UNKNOWN
+        else:
+            frontier = pc.FrontierState.CLOSED if (ok and not owner._closed_early) else pc.FrontierState.OPEN
+        owner.update_coverage(reconciled, selected_checks=in_scope, frontier=frontier, extra_gaps=gaps)
+
     def _finish_phase_recording(self, status: str) -> None:
         owner = getattr(self, "phase_owner", None)
         if phase_gate.authority(owner):
             if not getattr(self, "_phase_authority_active", False):
                 return
+            effective_status = status
             try:
-                owner.finish_execution(status)
+                self._sync_phase_coverage(status=status)
+            except Exception:
+                self.wave_errors.append("phase_coverage_sync_failed")
+                if effective_status == "done":
+                    effective_status = "incomplete"
+            try:
+                owner.finish_execution(effective_status)
             except Exception:
                 # 終端を保存できなくても、ローカルのレポートは続ける。
                 self.wave_errors.append("phase_finish_failed")
@@ -5075,7 +5105,21 @@ class ScanEngine:
                 self._profile(f"crawl: done ({len(crawled_pages)} pages)")
 
                 # ── Phase 1b: Crawl Review (crawl→plan 間の一時停止レビュー) ──
-                if self.interactive_crawl_review and self.monitor:
+                _auth_owner = phase_gate.engine_owner(self)
+                if _auth_owner is not None:
+                    from wscan import phase_contract as _pc
+                    _need_discover_confirm = bool(
+                        self.interactive_crawl_review
+                        or _auth_owner.execution_state.spec.boundary_for(_pc.Phase.DISCOVER)
+                        == _pc.BoundaryAction.CONFIRM
+                    )
+                    if _need_discover_confirm:
+                        if self.monitor:
+                            crawled_pages = await self._phase_crawl_review(crawled_pages)
+                        else:
+                            if not await self._await_authority_cli_confirmation(kind="crawl_review"):
+                                raise AbortScan("crawl confirmation denied")
+                elif self.interactive_crawl_review and self.monitor:
                     crawled_pages = await self._phase_crawl_review(crawled_pages)
 
                 # A: Auto-register accounts via registration forms (after crawl)
@@ -6505,18 +6549,13 @@ class ScanEngine:
                     self.attack_plans = list(plans.values())
                     self._print_all_plans(plans)
                     console.print()
-                    if self.monitor:
-                        # Dashboard mode: send plans to web UI for review
-                        console.print(
-                            "  [bold cyan][Web Dashboard][/bold cyan] "
-                            "プラン確認モーダルが開きます。ダッシュボードで確認後に攻撃を開始してください。"
-                        )
-                        plans_data = self._serialize_plans(plans)
-                        await self.monitor.emit_plan_review(plans_data)
-                        edits = await self.monitor.wait_for_plan_confirm()
-                        if edits:
-                            self._apply_plan_edits(plans, edits)
-                            console.print("  [dim]プラン編集が適用されました。[/dim]")
+                    if self.monitor or phase_gate.authority(self.phase_owner):
+                        if self.monitor:
+                            console.print(
+                                "  [bold cyan][Web Dashboard][/bold cyan] "
+                                "プラン確認モーダルが開きます。ダッシュボードで確認後に攻撃を開始してください。"
+                            )
+                        await self._confirm_plan_review(plans)
                     else:
                         # Terminal fallback: interactive CUI editor
                         self._interactive_plan_editor(plans)
@@ -6531,6 +6570,12 @@ class ScanEngine:
                     self._record_skip_marks(pages, plans, shown)
             else:
                 console.print("  [dim]Planner disabled — all checks will run on every field.[/dim]")
+            if (
+                not self.interactive_plan
+                and phase_gate.authority(self.phase_owner)
+                and self.phase_owner.execution_state.spec.plan_review_required
+            ):
+                await self._confirm_plan_review(plans)
             return plans
 
         # Build a site map string so LLM can reason about cross-page flows
@@ -6667,8 +6712,12 @@ class ScanEngine:
         # When the web dashboard is active, send plans there and wait for
         # the operator to click "Start Attack" (edits are applied below).
         # Without a dashboard, fall back to the terminal interactive editor.
+        _authority_plan_review = bool(
+            phase_gate.authority(self.phase_owner)
+            and (self.interactive_plan or self.phase_owner.execution_state.spec.plan_review_required)
+        )
         if self.monitor:
-            if plans and not self.interactive_plan:
+            if plans and not (self.interactive_plan or _authority_plan_review):
                 # 手動レビュー無効（既定）: モーダルを出さず待たない。件数だけ通知して続行する。
                 n_fields = sum(len(getattr(pl, "fields", []) or []) for pl in plans.values())
                 note = (
@@ -6677,17 +6726,12 @@ class ScanEngine:
                 )
                 await self.monitor.emit_status(note)
                 console.print(f"  [dim]{note}[/dim]")
-            elif plans:
+            elif plans or _authority_plan_review:
                 console.print(
                     "\n  [bold cyan][Web Dashboard][/bold cyan] "
                     "プラン確認モーダルが開きます。ダッシュボードで確認・修正後に攻撃を開始してください。"
                 )
-                plans_data = self._serialize_plans(plans)
-                await self.monitor.emit_plan_review(plans_data)
-                edits = await self.monitor.wait_for_plan_confirm()
-                if edits:
-                    self._apply_plan_edits(plans, edits)
-                    console.print("  [dim]プラン編集が適用されました。[/dim]")
+                await self._confirm_plan_review(plans)
             else:
                 # Empty plans on a dashboard run: nothing to confirm.
                 # Never block on input() — the WebUI has no way to respond.
@@ -6697,6 +6741,8 @@ class ScanEngine:
                 console.print(
                     "  [dim]No plans to review — continuing without confirmation.[/dim]"
                 )
+        elif _authority_plan_review:
+            await self._confirm_plan_review(plans)
         elif self.interactive_plan:
             # Terminal fallback: show interactive editor then wait for Enter
             if plans:
@@ -6715,6 +6761,20 @@ class ScanEngine:
 
         self._record_skip_marks(review_pages, plans, shown)
         return plans
+
+    async def _confirm_plan_review(self, plans: dict) -> None:
+        """プラン確認を実行する。権限付き owner のみ None を不承認として中止する。"""
+        if self.monitor:
+            await self.monitor.emit_plan_review(self._serialize_plans(plans) if plans else [])
+            edits = await self.monitor.wait_for_plan_confirm()
+            if phase_gate.authority(self.phase_owner) and edits is None:
+                raise AbortScan("plan confirmation denied")
+            if edits:
+                self._apply_plan_edits(plans, edits)
+                console.print("  [dim]プラン編集が適用されました。[/dim]")
+        elif phase_gate.authority(self.phase_owner):
+            if not await self._await_authority_cli_confirmation(kind="plan_review"):
+                raise AbortScan("plan confirmation denied")
 
     def _print_all_plans(self, plans: dict):
         """Print a summary table of all page attack plans."""
@@ -7452,6 +7512,8 @@ class ScanEngine:
             )
             await self.monitor.emit_crawl_review(pages_data)
             action = await self.monitor.wait_for_crawl_review()
+            if phase_gate.authority(self.phase_owner) and not action.get("approved"):
+                raise AbortScan(f"crawl confirmation denied ({action.get('reason_code') or 'approval_expired'})")
             command = (action.get("command") or "continue").lower()
 
             extra_urls = []
@@ -7530,6 +7592,105 @@ class ScanEngine:
                 raise AbortScan("crawl review cancelled")
 
             return current
+
+    async def _await_authority_cli_confirmation(
+        self, *, kind: str, timeout: float | None = None,
+        grant_remaining_seconds: float | None = None, session_remaining_seconds: float | None = None, input_fn=None,
+    ) -> bool:
+        """権限付き実行の CLI 確認待ち。EOF・中断・timeout は不承認（fail-closed）として確定する。"""
+        import contextlib as _ctxlib
+        from dataclasses import replace as _replace
+        import threading as _threading
+        from wscan import phase_contract as pc
+        import uuid as _uuid
+
+        owner = phase_gate.engine_owner(self)
+        if owner is None:
+            return True
+        conf = (
+            owner.open_boundary_confirmation(pc.Phase.EXPLORE, grant_remaining_seconds=grant_remaining_seconds,
+                                             session_remaining_seconds=session_remaining_seconds)
+            if kind == "crawl_review" else
+            owner.open_plan_confirmation(grant_remaining_seconds=grant_remaining_seconds,
+                                         session_remaining_seconds=session_remaining_seconds)
+        )
+        if isinstance(conf, pc.Rejection):
+            return False
+        cap = float(pc.DEFAULT_CONFIRMATION_TIMEOUT_SECONDS)
+        wait_sec = min(cap if timeout is None else min(cap, max(0.0, float(timeout))),
+                       max(0.0, conf.expires_at_utc - time.time()))
+        loop = asyncio.get_running_loop()
+        done_ev = asyncio.Event()
+        result_box: dict = {}
+        timed_out = [False]
+        def _read_stdin_line(prompt: str) -> str:
+            # Python 3.12 では daemon thread が sys.stdin の BufferedReader ロックを握ったまま
+            # 終了すると _enter_buffered_busy で SIGABRT する。OS の生 fd (os.read) で 1 byte ずつ
+            # 読めば POSIX/Windows 共通で BufferedReader ロックを取らず安全に終了できる。
+            import os as _os
+            import sys as _sys
+            try:
+                fd = _sys.stdin.fileno()
+            except Exception:
+                return input(prompt)
+            if prompt:
+                with _ctxlib.suppress(Exception):
+                    _sys.stdout.write(prompt)
+                    _sys.stdout.flush()
+            buf = bytearray()
+            while not timed_out[0]:
+                chunk = _os.read(fd, 1)
+                if not chunk:
+                    if not buf:
+                        raise EOFError("stdin closed")
+                    break
+                if chunk == b"\n":
+                    break
+                if chunk != b"\r":
+                    buf.extend(chunk)
+            return buf.decode("utf-8", errors="replace")
+
+        reader = input_fn or _read_stdin_line
+
+        def _read_in_daemon() -> None:
+            try:
+                val = reader("  Confirm [y/N] → ")
+                if not timed_out[0]:
+                    result_box["answer"] = val
+            except BaseException as exc:
+                if not timed_out[0]:
+                    result_box["exc"] = exc
+            finally:
+                with _ctxlib.suppress(RuntimeError):
+                    loop.call_soon_threadsafe(done_ev.set)
+
+        _threading.Thread(target=_read_in_daemon, name="wscan-cli-confirm", daemon=True).start()
+        try:
+            await asyncio.wait_for(done_ev.wait(), timeout=wait_sec)
+        except asyncio.TimeoutError:
+            timed_out[0] = True
+            owner.expire_pending_confirmation(reason_code="approval_expired", force_timeout=True)
+            return False
+        if "exc" in result_box:
+            owner.expire_pending_confirmation(reason_code="approval_expired", disconnected=True)
+            return False
+        answer = result_box.get("answer")
+        approved = str(answer or "").strip().lower() in ("y", "yes")
+        extra = (dict(next_visit_id=f"visit-{_uuid.uuid4().hex[:12]}",
+                      exit_transition_id=f"tr-{_uuid.uuid4().hex[:12]}",
+                      enter_transition_id=f"tr-{_uuid.uuid4().hex[:12]}")
+                 if (approved and kind == "crawl_review") else {})
+        facts = _replace(owner._default_guard_facts(), decided_by="cli_operator", **extra)
+        res, _ = owner.apply_command(
+            pc.ControlCommand(
+                command_id=f"cli-{'confirm' if approved else 'refuse'}-{_uuid.uuid4().hex[:12]}",
+                identity=owner.identity, expected_revision=owner.revision,
+                kind=(pc.ControlCommandKind.CONFIRM_BOUNDARY if approved else pc.ControlCommandKind.REFUSE_BOUNDARY),
+                phase_visit_id=owner.execution_state.phase_visit_id, confirmation_id=conf.confirmation_id,
+            ),
+            guard_facts=facts,
+        )
+        return approved and not isinstance(res, pc.Rejection)
 
     # ── Post-authentication re-crawl ──────────────────────────────────────
 
@@ -10883,6 +11044,8 @@ class ScanEngine:
         pg.scan_budget_state = llm_budget.ScanBudgetState(budget) if budget else None
         if budget:
             pg.scan_budget_state.on_change = self._persist_llm_usage
+            if phase_gate.authority(getattr(self, "phase_owner", None)):
+                pg.scan_budget_state.on_blocked = self.phase_owner.record_llm_budget_exhausted
         pg.on_rate_wait = self._on_llm_rate_wait
         pg.on_budget_notice = self._on_llm_budget_notice
         pg.check_llm_abort = self._check_llm_abort

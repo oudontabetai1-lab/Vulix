@@ -291,6 +291,14 @@ class ControlCommandKind(str, Enum):
     CANCEL = "cancel"
     CONFIRM_BOUNDARY = "confirm_boundary"
     REFUSE_BOUNDARY = "refuse_boundary"
+    CONTINUE_WITH_DEPTH = "continue_with_depth"
+
+
+_ALLOWED_DEPTH_CONTINUATIONS: frozenset[tuple[Depth, Depth]] = frozenset({
+    (Depth.QUICK, Depth.ADAPTIVE),
+    (Depth.QUICK, Depth.FULL),
+    (Depth.ADAPTIVE, Depth.FULL),
+})
 
 
 class BoundaryPlanUpdateKind(str, Enum):
@@ -773,6 +781,19 @@ class BoundaryPlanUpdate:
 
 
 @dataclass(frozen=True)
+class ContinueWithDepthCommand:
+    """一時停止・待機中の無送信状態から、より深い実行深度へ継続する型付きコマンド。"""
+
+    command_id: str
+    identity: ExecutionIdentity
+    expected_revision: int
+    expected_plan_revision: int
+    phase_visit_id: str
+    target_depth: Depth
+    kind: ControlCommandKind = ControlCommandKind.CONTINUE_WITH_DEPTH
+
+
+@dataclass(frozen=True)
 class Receipt:
     """冪等コマンド受領・適用の永続レシート。"""
 
@@ -816,6 +837,18 @@ class ConfirmationRecord:
         object.__setattr__(
             self, "permitted_work_refs", _freeze_list_field(self.permitted_work_refs)
         )
+
+
+@dataclass(frozen=True)
+class PlanReviewApproval:
+    """Explore 送信前の計画確認承認（visit・plan_revision・depth へ永続束縛）。"""
+
+    phase_visit_id: str
+    plan_revision: int
+    depth: Depth
+    confirmation_id: str
+    decided_by: str
+    decision_revision: int
 
 
 @dataclass(frozen=True)
@@ -951,6 +984,20 @@ class ExecutionState:
     budget_ref: str
     coverage: CoverageView | None
     receipts: Mapping[str, Receipt] = field(default_factory=lambda: _EMPTY_MAPPING)
+    plan_review_approval: PlanReviewApproval | None = None
+
+    def is_plan_review_approved(self) -> bool:
+        """現在の (phase_visit_id, plan_revision, depth) に対する計画確認が完了しているか。"""
+        if not self.spec.plan_review_required:
+            return True
+        ap = self.plan_review_approval
+        return (
+            ap is not None
+            and self.phase == Phase.EXPLORE
+            and ap.phase_visit_id == self.phase_visit_id
+            and ap.plan_revision == self.plan_revision
+            and ap.depth == self.spec.depth
+        )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "phase_visits", _freeze_list_field(self.phase_visits))
@@ -1120,6 +1167,18 @@ class BoundaryReachedCommand:
 
 
 @dataclass(frozen=True)
+class OpenPlanConfirmationCommand:
+    """Explore 送信前の計画確認待ちを開始する型付きコマンド。"""
+
+    command_id: str
+    identity: ExecutionIdentity
+    expected_revision: int
+    phase_visit_id: str
+    confirmation_id: str
+    waiting_transition_id: str | None = None
+
+
+@dataclass(frozen=True)
 class ExpireConfirmationCommand:
     """保留中確認の期限切れ・再起動・切断・時計異常による失効コマンド。"""
 
@@ -1184,6 +1243,9 @@ class StateDelta:
     receipt: Receipt
     is_duplicate_replay: bool = False
     changed_fields: tuple[str, ...] = ()
+    next_spec: ExecutionSpec | None = None
+    next_plan_review_approval: PlanReviewApproval | None = None
+    update_plan_review_approval: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "updated_visits", _freeze_list_field(self.updated_visits))
@@ -2757,7 +2819,9 @@ def _parse_control_or_plan_command(
 ) -> (
     ControlCommand
     | BoundaryPlanUpdate
+    | ContinueWithDepthCommand
     | BoundaryReachedCommand
+    | OpenPlanConfirmationCommand
     | ExpireConfirmationCommand
     | CloseToFinalizeCommand
     | CompleteFinalizeCommand
@@ -2768,7 +2832,9 @@ def _parse_control_or_plan_command(
         (
             ControlCommand,
             BoundaryPlanUpdate,
+            ContinueWithDepthCommand,
             BoundaryReachedCommand,
+            OpenPlanConfirmationCommand,
             ExpireConfirmationCommand,
             CloseToFinalizeCommand,
             CompleteFinalizeCommand,
@@ -2789,10 +2855,24 @@ def _parse_control_or_plan_command(
         if isinstance(raw, ControlCommand):
             if not isinstance(raw.kind, ControlCommandKind):
                 return Rejection(reason_code="invalid_command", message="invalid ControlCommand kind")
+            if raw.kind == ControlCommandKind.CONTINUE_WITH_DEPTH:
+                return Rejection("invalid_command", "continue_with_depth requires ContinueWithDepthCommand")
             if raw.phase_visit_id is not None and not _is_valid_opaque_id(raw.phase_visit_id):
                 return Rejection(reason_code="invalid_command", message="invalid phase_visit_id")
             if raw.confirmation_id is not None and not _is_valid_opaque_id(raw.confirmation_id):
                 return Rejection(reason_code="invalid_command", message="invalid confirmation_id")
+            return replace(raw, identity=ident)
+        if isinstance(raw, ContinueWithDepthCommand):
+            if raw.kind != ControlCommandKind.CONTINUE_WITH_DEPTH:
+                return Rejection("invalid_command", "invalid ContinueWithDepthCommand kind")
+            if not _is_valid_opaque_id(raw.phase_visit_id):
+                return Rejection("invalid_command", "invalid phase_visit_id")
+            if not _is_strict_int(raw.expected_plan_revision) or raw.expected_plan_revision < 0:
+                return Rejection("invalid_command", "expected_plan_revision must be non-negative int",
+                                 details={"field": "expected_plan_revision"})
+            if not isinstance(raw.target_depth, Depth):
+                return Rejection("invalid_command", "target_depth must be a valid Depth",
+                                 details={"field": "target_depth"})
             return replace(raw, identity=ident)
         if isinstance(raw, BoundaryPlanUpdate):
             if raw.kind != BoundaryPlanUpdateKind.FINISH_CURRENT_PHASE_THEN_BOUNDARY:
@@ -2857,6 +2937,12 @@ def _parse_control_or_plan_command(
                 consumed_artifact_refs=consumed,
                 produced_artifact_refs=produced,
             )
+        if isinstance(raw, OpenPlanConfirmationCommand):
+            if not _is_valid_opaque_id(raw.phase_visit_id) or not _is_valid_opaque_id(raw.confirmation_id):
+                return Rejection("invalid_command", "invalid phase_visit_id or confirmation_id")
+            if raw.waiting_transition_id is not None and not _is_valid_opaque_id(raw.waiting_transition_id):
+                return Rejection("invalid_command", "invalid waiting_transition_id")
+            return replace(raw, identity=ident)
         if isinstance(raw, ExpireConfirmationCommand):
             if not _is_valid_opaque_id(raw.confirmation_id):
                 return Rejection(reason_code="invalid_command", message="invalid confirmation_id")
@@ -2991,6 +3077,35 @@ def _parse_control_or_plan_command(
             message="unknown command kind",
             details={"kind": str(raw_kind)},
         )
+    if parsed_ctrl_kind == ControlCommandKind.CONTINUE_WITH_DEPTH:
+        allowed_depth = frozenset({
+            "command_id", "identity", "expected_revision",
+            "expected_plan_revision", "phase_visit_id", "target_depth", "kind",
+        })
+        if extra_depth := _check_unknown_fields(raw, allowed_depth):
+            return Rejection("invalid_command", "unknown fields in ContinueWithDepthCommand",
+                             details={"unknown_fields": extra_depth})
+        if missing_depth := tuple(k for k in sorted(allowed_depth) if k not in raw):
+            return Rejection("invalid_command", "missing required fields in ContinueWithDepthCommand",
+                             details={"missing_fields": missing_depth})
+        ident = _validate_identity(raw["identity"])
+        if isinstance(ident, Rejection):
+            return ident
+        if not _is_valid_opaque_id(raw["command_id"]) or not _is_valid_opaque_id(raw["phase_visit_id"]):
+            return Rejection("invalid_command", "invalid opaque ID in ContinueWithDepthCommand")
+        if not _is_strict_int(raw["expected_revision"]) or raw["expected_revision"] < 0:
+            return Rejection("invalid_command", "expected_revision must be non-negative int")
+        if not _is_strict_int(raw["expected_plan_revision"]) or raw["expected_plan_revision"] < 0:
+            return Rejection("invalid_command", "expected_plan_revision must be non-negative int")
+        target_depth = _parse_enum(raw["target_depth"], Depth)
+        if target_depth is None:
+            return Rejection("invalid_command", "invalid target_depth in ContinueWithDepthCommand",
+                             details={"field": "target_depth"})
+        return ContinueWithDepthCommand(
+            command_id=raw["command_id"], identity=ident, expected_revision=raw["expected_revision"],
+            expected_plan_revision=raw["expected_plan_revision"],
+            phase_visit_id=raw["phase_visit_id"], target_depth=target_depth,
+        )
     allowed_ctrl = frozenset({
         "command_id",
         "identity",
@@ -3084,7 +3199,9 @@ def reduce_command(
     command: (
         ControlCommand
         | BoundaryPlanUpdate
+        | ContinueWithDepthCommand
         | BoundaryReachedCommand
+        | OpenPlanConfirmationCommand
         | ExpireConfirmationCommand
         | CloseToFinalizeCommand
         | CompleteFinalizeCommand
@@ -3259,6 +3376,69 @@ def reduce_command(
             appended_transitions=(),
             receipt=receipt,
             changed_fields=("plan_revision", "boundary_plan_update", "receipts"),
+        )
+
+    # ContinueWithDepthCommand（無送信の paused/waiting 状態からの深さ拡張）
+    if isinstance(cmd, ContinueWithDepthCommand):
+        if state.phase == Phase.FINALIZE:
+            return Rejection("invalid_transition", "finalize cannot accept continue_with_depth")
+        if cmd.expected_plan_revision != state.plan_revision:
+            return Rejection("stale_revision", "expected_plan_revision does not match current plan_revision",
+                             details={"expected": cmd.expected_plan_revision, "actual": state.plan_revision})
+        if cmd.phase_visit_id != state.phase_visit_id:
+            return Rejection("identity_mismatch", "ContinueWithDepthCommand must bind to the active phase_visit_id")
+        if state.control_intent is not None and state.control_intent.kind in (
+            ControlCommandKind.STOP_AT_SAFE_BOUNDARY, ControlCommandKind.CANCEL,
+        ):
+            return Rejection("invalid_transition", "immediate stop or cancel fence already active")
+        if state.status not in (Status.PAUSED, Status.WAITING_FOR_HUMAN, Status.WAITING_FOR_AGENT):
+            return Rejection("invalid_transition", "continue_with_depth requires paused or waiting quiescent status",
+                             details={"status": state.status.value})
+        if facts.in_flight_actions != 0:
+            return Rejection("invalid_transition", "continue_with_depth requires zero in-flight actions",
+                             details={"in_flight_actions": facts.in_flight_actions})
+        if state.pending_confirmation is not None and state.pending_confirmation.decision != ConfirmationDecision.APPROVED:
+            return Rejection("approval_required", "unresolved confirmation cannot be bypassed by continue_with_depth",
+                             details={"confirmation_id": state.pending_confirmation.confirmation_id})
+        if (state.spec.depth, cmd.target_depth) not in _ALLOWED_DEPTH_CONTINUATIONS:
+            return Rejection("invalid_transition", "continue_with_depth only permits quick->adaptive/full or adaptive->full",
+                             details={"current_depth": state.spec.depth.value, "target_depth": cmd.target_depth.value})
+        if not facts.scope_valid:
+            return Rejection("scope_changed", "scope is no longer valid")
+        if not facts.session_valid:
+            return Rejection("auth_revalidation_required", "session must be revalidated")
+        if not facts.grants_valid or not facts.policy_valid or not facts.explicit_approval_covers:
+            return Rejection("approval_required", "existing approval envelope does not cover expanded depth")
+        if not facts.artifacts_valid or not facts.prerequisites_current:
+            return Rejection("artifact_stale", "prerequisite artifacts are stale")
+        if not facts.budget_available:
+            return Rejection("budget_exhausted", "budget is exhausted")
+        if not facts.registered_capability:
+            return Rejection("unsupported_execution_contract", "target depth capability is not registered")
+        if cmd.target_depth in (Depth.QUICK, Depth.ADAPTIVE) and not facts.depth_bounds_finite_positive:
+            return Rejection("invalid_spec", "finite positive depth bounds are required for quick or adaptive depth")
+        if facts.transition_id is not None and not _is_valid_opaque_id(facts.transition_id):
+            return Rejection("invalid_command", "invalid transition_id")
+        transitions = (
+            (Transition(transition_id=facts.transition_id, identity=state.identity, committed_revision=next_rev,
+                        from_visit_id=state.phase_visit_id, to_visit_id=state.phase_visit_id,
+                        outcome=TransitionOutcome.RESUMED, reason_code="continue_with_depth",
+                        boundary_decision_ref=None, artifact_refs=()),)
+            if facts.transition_id is not None else ()
+        )
+        receipt = Receipt(command_id=cmd.command_id, identity=state.identity, admitted_revision=next_rev,
+                          applied_revision=next_rev, state=ReceiptState.APPLIED, reason_code=None,
+                          request_fingerprint=fingerprint)
+        return StateDelta(
+            expected_revision=state.revision, next_revision=next_rev,
+            next_plan_revision=state.plan_revision + 1, status=Status.RUNNING, reason_code=None,
+            phase=state.phase, phase_visit_id=state.phase_visit_id, admission_closed=False,
+            control_intent=None, boundary_plan_update=state.boundary_plan_update,
+            pending_confirmation=state.pending_confirmation, resume_cursor=state.resume_cursor,
+            updated_visits=(), appended_transitions=transitions, receipt=receipt,
+            changed_fields=("spec", "plan_revision", "status", "reason_code", "admission_closed",
+                            "control_intent", "phase_transitions", "receipts"),
+            next_spec=replace(state.spec, depth=cmd.target_depth),
         )
 
     # ------------------------------------------------------------------
@@ -3710,6 +3890,8 @@ def reduce_command(
             next_status = Status.WAITING_FOR_HUMAN
             next_admission_closed = True
             next_pending: ConfirmationRecord | None = approved_conf
+            next_plan_approval: PlanReviewApproval | None = None
+            update_plan_approval = False
 
             # next_visit_id が与えられた場合は承認・旧訪問終了・新訪問開始を原子的に確定する。
             if facts.next_visit_id is not None:
@@ -3791,6 +3973,25 @@ def reduce_command(
                 next_status = Status.RUNNING
                 next_admission_closed = False
                 next_pending = None
+            elif pending.from_phase == pending.to_phase == state.phase:
+                # 同一フェーズ内確認（例: Explore 送信前の計画確認）は承認で送信再開へ戻し、
+                # (phase_visit_id, plan_revision, depth) へ承認を永続束縛する。
+                next_status = Status.RUNNING
+                next_admission_closed = False
+                next_pending = None
+                updated_visits.append(
+                    replace(current_visit, outcome=PhaseVisitOutcome.ACTIVE, reason_code=None)
+                )
+                if state.phase == Phase.EXPLORE:
+                    next_plan_approval = PlanReviewApproval(
+                        phase_visit_id=state.phase_visit_id,
+                        plan_revision=state.plan_revision,
+                        depth=state.spec.depth,
+                        confirmation_id=pending.confirmation_id,
+                        decided_by=facts.decided_by,
+                        decision_revision=next_rev,
+                    )
+                    update_plan_approval = True
 
             receipt = Receipt(
                 command_id=cmd.command_id,
@@ -3827,8 +4028,70 @@ def reduce_command(
                     "phase_visits",
                     "phase_transitions",
                     "receipts",
+                    *(("plan_review_approval",) if update_plan_approval else ()),
                 ),
+                next_plan_review_approval=next_plan_approval,
+                update_plan_review_approval=update_plan_approval,
             )
+
+    # ------------------------------------------------------------------
+    # OpenPlanConfirmationCommand（Explore 送信前確認待ちの開始）
+    # ------------------------------------------------------------------
+    if isinstance(cmd, OpenPlanConfirmationCommand):
+        if state.phase != Phase.EXPLORE:
+            return Rejection("invalid_transition", "plan confirmation is only valid during explore phase",
+                             details={"phase": state.phase.value})
+        if cmd.phase_visit_id != state.phase_visit_id:
+            return Rejection("identity_mismatch", "OpenPlanConfirmationCommand must match active phase_visit_id")
+        if current_visit.outcome not in OPEN_VISIT_OUTCOMES:
+            return Rejection("invalid_transition", "cannot open plan confirmation on a closed visit")
+        if state.status != Status.RUNNING or state.admission_closed or state.control_intent is not None:
+            return Rejection("invalid_transition", "plan confirmation requires running unfenced state",
+                             details={"status": state.status.value})
+        if state.pending_confirmation is not None and state.pending_confirmation.decision != ConfirmationDecision.APPROVED:
+            return Rejection("invalid_transition", "existing pending, refused, or expired confirmation cannot be overwritten")
+        if facts.now_utc is None or not _is_finite_number(facts.now_utc):
+            return Rejection("invalid_command", "plan confirmation requires finite now_utc")
+        ttl = compute_capped_confirmation_ttl(
+            default_seconds=DEFAULT_CONFIRMATION_TIMEOUT_SECONDS,
+            grant_remaining_seconds=facts.grant_remaining_seconds,
+            session_remaining_seconds=facts.session_remaining_seconds,
+        )
+        if isinstance(ttl, Rejection):
+            return ttl
+        conf_record = ConfirmationRecord(
+            confirmation_id=cmd.confirmation_id, identity=state.identity,
+            phase_visit_id=current_visit.visit_id, from_phase=Phase.EXPLORE, to_phase=Phase.EXPLORE,
+            plan_revision=state.plan_revision, policy_revision=facts.policy_revision,
+            auth_context_id=facts.auth_context_id, scope_revision=facts.scope_revision,
+            permitted_work_refs=facts.permitted_work_refs, budget_revision=facts.budget_revision,
+            created_at_utc=float(facts.now_utc), expires_at_utc=float(facts.now_utc) + ttl,
+            monotonic_deadline=(float(facts.now_monotonic) + ttl if facts.now_monotonic is not None else None),
+            decision=ConfirmationDecision.PENDING,
+        )
+        waiting_visit = replace(current_visit, outcome=PhaseVisitOutcome.WAITING,
+                                reason_code="approval_required", boundary_decision_ref=cmd.confirmation_id)
+        waiting_trans = (
+            (Transition(transition_id=cmd.waiting_transition_id, identity=state.identity,
+                        committed_revision=next_rev, from_visit_id=current_visit.visit_id,
+                        to_visit_id=None, outcome=TransitionOutcome.WAITING,
+                        reason_code="approval_required", boundary_decision_ref=cmd.confirmation_id,
+                        artifact_refs=()),)
+            if cmd.waiting_transition_id is not None else ()
+        )
+        receipt = Receipt(command_id=cmd.command_id, identity=state.identity, admitted_revision=next_rev,
+                          applied_revision=next_rev, state=ReceiptState.APPLIED,
+                          reason_code="approval_required", request_fingerprint=fingerprint)
+        return StateDelta(
+            expected_revision=state.revision, next_revision=next_rev, next_plan_revision=state.plan_revision,
+            status=Status.WAITING_FOR_HUMAN, reason_code="approval_required",
+            phase=state.phase, phase_visit_id=state.phase_visit_id, admission_closed=True,
+            control_intent=state.control_intent, boundary_plan_update=state.boundary_plan_update,
+            pending_confirmation=conf_record, resume_cursor=state.resume_cursor,
+            updated_visits=(waiting_visit,), appended_transitions=waiting_trans, receipt=receipt,
+            changed_fields=("status", "reason_code", "admission_closed", "pending_confirmation",
+                            "phase_visits", "phase_transitions", "receipts"),
+        )
 
     # ------------------------------------------------------------------
     # BoundaryReachedCommand（フェーズ出口到達時の境界評価と原子的遷移）
@@ -4048,6 +4311,14 @@ def reduce_command(
 
         # CONFIRM 境界到達: ここで初めて上限 600 秒の確認プロンプトを生成する。
         if effective_action == BoundaryAction.CONFIRM and cmd.target_phase != Phase.FINALIZE:
+            if (
+                state.pending_confirmation is not None
+                and state.pending_confirmation.decision != ConfirmationDecision.APPROVED
+            ):
+                return Rejection(
+                    reason_code="invalid_transition",
+                    message="existing pending, refused, or expired confirmation cannot be overwritten",
+                )
             if not cmd.confirmation_id or not _is_valid_opaque_id(cmd.confirmation_id):
                 return Rejection(
                     reason_code="invalid_command",
@@ -4628,6 +4899,7 @@ def apply_state_delta(state: ExecutionState, delta: StateDelta) -> ExecutionStat
 
     return replace(
         state,
+        spec=(delta.next_spec if delta.next_spec is not None else state.spec),
         revision=delta.next_revision,
         plan_revision=delta.next_plan_revision,
         status=delta.status,
@@ -4642,6 +4914,11 @@ def apply_state_delta(state: ExecutionState, delta: StateDelta) -> ExecutionStat
         phase_visits=merged_visits,
         phase_transitions=merged_transitions,
         receipts=MappingProxyType(merged_receipts),
+        plan_review_approval=(
+            delta.next_plan_review_approval
+            if delta.update_plan_review_approval
+            else state.plan_review_approval
+        ),
     )
 
 
@@ -5613,9 +5890,11 @@ __all__ = [
     "StartIntent",
     "ControlCommand",
     "BoundaryPlanUpdate",
+    "ContinueWithDepthCommand",
     "Receipt",
     "CommandReceipt",
     "ConfirmationRecord",
+    "PlanReviewApproval",
     "ControlIntent",
     "BoundaryPlanDirective",
     "ResumeCursor",
@@ -5628,6 +5907,7 @@ __all__ = [
     "SourceEligibilityResult",
     "GuardFacts",
     "BoundaryReachedCommand",
+    "OpenPlanConfirmationCommand",
     "ExpireConfirmationCommand",
     "CloseToFinalizeCommand",
     "CompleteFinalizeCommand",

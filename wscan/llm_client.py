@@ -747,6 +747,11 @@ async def run_stream_attempts(
             if ra is None and bound.response is not None:
                 ra = _retry_after_seconds(bound.response)
             await asyncio.sleep(ra if ra is not None else backoff_seconds(attempt))
+            _pf = llm_gate.phase_fence.get()
+            if _pf is not None and _pf():
+                if bound is not None:
+                    bound.denied = "phase_fenced"
+                break
             attempt += 1
             kind = retry_kind(failure)
             bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
@@ -1246,6 +1251,10 @@ async def _complete_once(
             return _finish(None, status, attempt, failure)
         delay = retry_after if retry_after is not None else backoff_seconds(attempt)
         await asyncio.sleep(delay)
+        _pf = llm_gate.phase_fence.get()
+        if _pf is not None and _pf():
+            bound.denied = "phase_fenced"
+            return _finish(None, "denied", attempt)
         attempt += 1
         kind = retry_kind(failure)
         bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
