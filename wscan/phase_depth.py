@@ -89,11 +89,11 @@ async def observe_seed(engine, url: str):
             return None
         raise AbortScan(f"Seed blocked: {decision.reason_code}")
     scanner = engine.scanners.get("security_headers") or SecurityHeadersScanner(engine)
-    send_state = {"known": True, "tickets": []}
+    # 権限付きの GET は送信口だけを通る。配達した券が無ければ送信は 0。
+    send_state = {"tickets": []}
     token = phase_gate.seed_send_state.set(send_state)
     try:
         phase_gate.begin_step(engine)
-        send_state["known"] = False
         response = await scanner._get(url)
         raw = {"status": response.status_code, "headers": dict(response.headers),
                "body": response.text, "url": response.url,
@@ -107,8 +107,7 @@ async def observe_seed(engine, url: str):
                  if 200 <= raw["status"] < 300 else None)
         reason = "read_headers_gap" if rules is None or any(rules.values()) else "read_observed"
     except BaseException:
-        sent = any(t.dispatched for t in send_state["tickets"])
-        unknown = sent or not send_state["known"]
+        unknown = any(t.dispatched for t in send_state["tickets"])
         owner.settle_action(lid, outcome=pc.WorkState.UNKNOWN if unknown else pc.WorkState.PLANNED,
                             reason_code="read_outcome_unknown" if unknown else "read_not_sent")
         raise
@@ -154,6 +153,17 @@ async def run(engine) -> bool:
                 engine.wave_errors.append("phase_read_unobserved")
 
 
+def restart_available(state, intent: pc.StartIntent) -> bool:
+    """checkpoint は crawl/plan の本文を持たない。前の送信を再実行して補わない。"""
+    next_phase = (intent.rerun_phase if intent.kind == pc.StartIntentKind.PHASE_RERUN
+                  else state.resume_cursor.phase if state.resume_cursor is not None else intent.execution.start_phase)
+    restartable = (pc.Phase.PREPARE, pc.Phase.DISCOVER)
+    bounded_restart = (state.phase == pc.Phase.FINALIZE and state.spec.depth != pc.Depth.FULL
+                       and intent.execution.depth != pc.Depth.FULL)
+    return next_phase in restartable and (
+        intent.kind != pc.StartIntentKind.CHECKPOINT_RESUME or state.phase in restartable or bounded_restart)
+
+
 def open_continuation(engine, intent: pc.StartIntent, read_plan: ReadPlan | None = None):
     """新しい権限付き再開は必ず canonical lineage/lease 検査を通す。"""
     if getattr(engine, "phase_owner", None) is not None:
@@ -171,15 +181,7 @@ def open_continuation(engine, intent: pc.StartIntent, read_plan: ReadPlan | None
         state = execution_state_from_dict(source.execution)
     except Exception as exc:
         raise phase_gate.PhaseUnsupported(["artifact_corrupt"]) from exc
-    next_phase = (intent.rerun_phase if intent.kind == pc.StartIntentKind.PHASE_RERUN
-                  else state.resume_cursor.phase if state.resume_cursor is not None else intent.execution.start_phase)
-    restore_phase = state.phase
-    bounded_restart = (restore_phase == pc.Phase.FINALIZE and state.spec.depth != pc.Depth.FULL
-                       and intent.execution.depth != pc.Depth.FULL)
-    if (next_phase not in (pc.Phase.PREPARE, pc.Phase.DISCOVER)
-            or (intent.kind == pc.StartIntentKind.CHECKPOINT_RESUME
-                and restore_phase not in (pc.Phase.PREPARE, pc.Phase.DISCOVER) and not bounded_restart)):
-        # checkpoint は crawl/plan の本文を持たない。前の送信を再実行して補わない。
+    if not restart_available(state, intent):
         raise phase_gate.PhaseUnsupported(["continuation_artifact_unavailable"])
     # 指紋に有限計画も含める。継承した成果物の方針は書き換えない。
     if read_plan is not None:

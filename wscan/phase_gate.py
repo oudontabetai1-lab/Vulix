@@ -115,10 +115,7 @@ async def api_request(owner: Any, url: str, send: Any, *, timeout: float = 30):
     seconds = seconds if math.isfinite(seconds) and seconds > 0 else 30
     if not authority(owner):
         return await send(seconds * 1000)
-    # ここで取消が届いても seed が未送信と分かるよう、待つ前に券の追跡を始める。
     state = seed_send_state.get()
-    if state is not None:
-        state["known"] = True
     # 予約前に未配達の取消を届け、処理済みの取消履歴と区別する。
     await asyncio.sleep(0)
     caller = asyncio.current_task()

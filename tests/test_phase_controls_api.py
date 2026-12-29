@@ -22,12 +22,11 @@ WS = "/ws?token=fixture-token"  # /ws は Cookie か ?token= だけで認証す�
 
 
 def start_body():
-    return {"config": dict(CONFIG), "command_id": "start-test", "start_intent": {
-        "command_id": "start-test", "kind": "start", "config": dict(CONFIG),
-        "execution": {"schema_version": 1, "depth": "full", "start_phase": "prepare",
-                      "end_phase": "finalize", "boundaries": [
-                          {"after": p.value, "action": "auto"}
-                          for p in pc.SUPPORTED_BOUNDARY_PHASES]}}}
+    execution = {"schema_version": 1, "depth": "full", "start_phase": "prepare", "end_phase": "finalize",
+                 "boundaries": [{"after": p.value, "action": "auto"} for p in pc.SUPPORTED_BOUNDARY_PHASES]}
+    config = {**CONFIG, "execution": execution}
+    return {"config": config, "command_id": "start-test", "start_intent": {
+        "command_id": "start-test", "kind": "start", "config": dict(config), "execution": execution}}
 
 
 @pytest.fixture
@@ -427,7 +426,7 @@ def test_internal_start_validates_commits_then_dispatches_once_after_restart(tmp
     assert replay["receipt"] == first["receipt"] and replay["driver_dispatched"] is None
     assert events == ["validate", "driver", "validate"]
     assert len(list(tmp_path.glob("*/checkpoint.json"))) == 1
-    other = {**start_body()["start_intent"], "config": {**CONFIG, "checks": ["xss"]}}
+    other = {**start_body()["start_intent"], "config": {**start_body()["config"], "checks": ["xss"]}}
     _, (conflict, status) = typed(tmp_path, validate, driver, other)
     assert status == 409 and conflict["reason_code"] == "command_id_conflict"
 

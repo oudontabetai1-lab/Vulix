@@ -172,6 +172,7 @@ tests/test_phase_controls_confirm.py # fail-closed authority confirmation waits,
 tests/test_phase_controls_coverage.py # durable detector evidence to CoverageView wiring, Quick planned_depth_stop, unknown denominator null, per-visit outcome preservation, and depth expansion (tmp_path only; no browser, network, server, or scan)
 tests/test_phase_controls_accounting.py # LLM input_limit, category retry_limits pause during backoff, and scan_budget exhaustion wiring into phase_runtime (tmp_path and monkeypatched AsyncHTTPTransport only; no browser, network, server, or scan)
 tests/test_phase_controls_api.py # authenticated execution command API (HTTP/WS), strict envelopes, receipts, confirmation, storage faults and the closed typed start (tmp_path, TestClient/ASGI only; no browser, network, server, or scan)
+tests/test_phase_start_wiring.py # typed start settings, closed public gate, one start per command, resume refusal and canonical typed resume (tmp_path, TestClient and a CLI subprocess that refuses before sending; no browser, server, or scan)
 tests/test_setup_mode_matrix.py::test_payload_keys_follow_declared_applicable_modes # pure/Node setup payload mode matrix against settings_schema (no browser, server, or scan)
 tests/test_setup_mode_matrix.py::test_every_payload_key_is_declared # pure/Node setup payload declaration completeness check (no browser, server, or scan)
 tests/test_setup_mode_matrix.py::test_every_payload_key_is_read_by_serve # pure AST/Node check that serve reads every setup payload key (no browser, server, or scan)

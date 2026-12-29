@@ -166,11 +166,34 @@ def nonsecret_config(config: dict) -> tuple[dict, list[str]]:
     return clean, needs
 
 
+EXECUTION_REQUIRED = "execution_required: この検査は execution の指定なしでは再開できません。"
+
+
+def rejection_code(message: str) -> str:
+    return "execution_required" if message == EXECUTION_REQUIRED else "resume_rejected"
+
+
+def requires_execution(state) -> bool:
+    """権限付きの検査の checkpoint か。上限と確認を外した再開を許さない（形が壊れていても断る側）。"""
+    execution = getattr(state, "execution", None)
+    return bool(execution) and not (isinstance(execution, dict) and (
+        execution.get("recording_only") or execution.get("availability") == "unsupported"))
+
+
+def source_lineage(scan_dir: Optional[Path]) -> str:
+    """再開元の系譜 ID。読めなければ空。"""
+    state = cp.load_checkpoint(scan_dir) if scan_dir else None
+    identity = (getattr(state, "execution", None) or {}).get("identity")
+    return str(identity.get("lineage_id") or "") if isinstance(identity, dict) else ""
+
+
 def resume_info(scan_dir: Path, *, running: bool) -> dict:
     """``GET /api/v1/scans/{id}/resume`` の本体。"""
     state, blocked = open_source(scan_dir, running=running)
     if blocked:
         return {"resumable": False, "reason": blocked[1]}
+    if requires_execution(state):
+        return {"resumable": False, "reason": EXECUTION_REQUIRED}
     snapshot = read_snapshot(scan_dir)
     # 保存の時点で伏せてあるはずの URL も、返す前にもう一度同じ規則を通す。
     with _mask_scope(snapshot):
@@ -204,6 +227,8 @@ def request_error(scan_dir: Path, config: dict, checks: list[str], *,
         return blocked
     if config.get("agent_mode"):
         return 400, AGENT_MESSAGE
+    if "execution" not in config and requires_execution(state):
+        return 409, EXECUTION_REQUIRED
     if not checkpoint:
         return 400, "再開するには checkpoint（検査の進捗の保存）を有効にしてください。"
     # engine には前後の空白を除いた値が渡る。大文字小文字を区別しない FS もあるので実体で比べる。
@@ -244,6 +269,7 @@ def phase_source_ingress_check(
     auth_valid: bool = True,
     auth_required: bool = False,
     allow_waiting_for_auth_revalidation: bool = False,
+    capabilities=None,
 ):
     """Evaluate phase source ingress while preserving ordinary done -> 409 semantics.
 
@@ -255,7 +281,7 @@ def phase_source_ingress_check(
     from wscan import phase_contract as pc
     from wscan.phase_runtime import PhaseRunOwner
 
-    validated = pc.validate_start_intent(intent)
+    validated = pc.validate_start_intent(intent, capabilities=capabilities)
     if isinstance(validated, pc.Rejection):
         return None, (400, validated.reason_code, validated.message)
 
@@ -280,6 +306,7 @@ def phase_source_ingress_check(
         auth_required=auth_required,
         allow_waiting_for_auth_revalidation=allow_waiting_for_auth_revalidation,
         active_writer_conflict_override=True if running else None,
+        capabilities=capabilities,
     )
     if isinstance(elig, pc.Rejection):
         status_code = 409 if elig.reason_code in {
