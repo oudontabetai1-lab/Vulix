@@ -29,7 +29,7 @@
 
   function redactAuthorityUserinfo(url) {
     if (!url || !url.includes('@')) return url;
-    const authStartRe = /\bhttps?:\/\/|(?:^|[?&#;=,\s])\/\//gi;
+    const authStartRe = /\bhttps?:\/\/|(?:^|(?<=[?&#;=,\s]))\/\//gi;
     const endRootRe = /[/?#\s]/g;
     const endEmbProtoRelRe = /[/?#\s]|[&;](?=[^&;=/?#@\s]+=)/g;
     let out = '';
@@ -44,7 +44,7 @@
       }
       const prefixEnd = m.index + m[0].length;
       const matchedLower = m[0].toLowerCase();
-      const isProtoRelEmbedded = m.index > 0 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
+      const isProtoRelEmbedded = m.index > 1 && !matchedLower.endsWith('http://') && !matchedLower.endsWith('https://');
       const endRe = isProtoRelEmbedded ? endEmbProtoRelRe : endRootRe;
       endRe.lastIndex = prefixEnd;
       const endM = endRe.exec(url);
@@ -1558,12 +1558,12 @@
             card.appendChild(fVer);
           }
 
-          if (f.id) {
+          if (f.finding_ref) {
             const fLinkWrap = doc.createElement('div');
             fLinkWrap.classList.add('crawl-mt-6');
             const fLink = doc.createElement('a');
             fLink.className = 'crawl-finding-item-link';
-            fLink.href = buildFindingsLink(initialScanId, { findingId: f.id });
+            fLink.href = buildFindingsLink(initialScanId, { findingId: f.finding_ref });
             fLink.textContent = 'Findings で詳細を開く →';
             fLinkWrap.appendChild(fLink);
             card.appendChild(fLinkWrap);

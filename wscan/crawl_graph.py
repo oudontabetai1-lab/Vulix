@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import parse_qsl, urlsplit
 
 from wscan.request_logger import redact_text, redact_url
+from wscan.traffic_reader import assign_finding_refs
 from wscan.url_normalize import normalize_url_for_key
 from wscan.url_scope import is_sensitive_query_key
 
@@ -39,7 +40,7 @@ def generate_node_id(kind: str, url: str, identifier: str = "") -> str:
     return f"{effective_kind}_{digest}"
 
 
-def _build_finding_reference(f: Mapping[str, Any]) -> dict[str, Any]:
+def _build_finding_reference(f: Mapping[str, Any], finding_ref: str) -> dict[str, Any]:
     """Create a safe, read-only reference to an existing finding."""
     f_url = str(f.get("url") or "")
     f_field = str(f.get("field_name") or "")
@@ -50,6 +51,7 @@ def _build_finding_reference(f: Mapping[str, Any]) -> dict[str, Any]:
         f_id = f"{f_check}_{f_field}" if f_field else f_check
     return {
         "id": f_id,
+        "finding_ref": finding_ref,  # Findings 画面へのリンク用（id は表示用のまま）
         "check_type": f_check,
         "severity": f_sev,
         "verified": bool(f.get("verified", False)),
@@ -155,11 +157,12 @@ def project_crawl_graph(scan_data: Mapping[str, Any]) -> dict[str, Any]:
     nodes_by_id: dict[str, dict[str, Any]] = {}
     edges_set: set[tuple[str, str, str]] = set()
 
-    findings_list = [
-        f for f in (scan_data.get("findings") or [])
+    raw_findings = list(scan_data.get("findings") or [])
+    finding_refs = [
+        _build_finding_reference(f, ref)
+        for f, ref in zip(raw_findings, assign_finding_refs(raw_findings))
         if isinstance(f, Mapping)
     ]
-    finding_refs = [_build_finding_reference(f) for f in findings_list]
 
     # Index findings by normalized URL
     findings_by_norm_url: dict[str, list[dict[str, Any]]] = {}

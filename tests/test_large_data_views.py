@@ -1562,3 +1562,35 @@ def test_e2e_secret_collision_findings_selection_attach_filter_reload_and_legacy
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
+
+
+def test_finding_ui_links_use_the_findings_screen_ref():
+    """Knowledge・Crawl・資料カタログの参照が findings API の finding_ref と一致する。"""
+    from wscan.context_chat import ContextScope, list_attachable_catalog
+    from wscan.crawl_graph import project_crawl_graph
+    from wscan.knowledge_task_views import project_knowledge_view
+    from wscan.traffic_reader import attach_traffic_match_urls
+
+    same = {"url": "http://t.test/a", "field_name": "q", "check_type": "xss", "payload": "p"}
+    # 辞書でない要素は API 側の番号にも数えられる。2 件目は基準 ID が重複し -2 になる。
+    findings = [None, {}, dict(same), dict(same)]
+    refs = [f["finding_ref"] for f in attach_traffic_match_urls(findings) if f]
+    scan = {
+        "scan_id": "s", "findings": findings, "visited_urls": ["http://t.test/a"],
+        "agent_state": {"hypotheses": [{"hypothesis_id": "hyp_1", "url": "http://t.test/a"}]},
+    }
+
+    links = [
+        ref["ui_link"]
+        for entity in project_knowledge_view(scan)["entities"] if entity["kind"] == "finding"
+        for ref in entity["evidence_refs"] if ref["kind"] == "finding"
+    ]
+    linked = [link.split("finding=")[1].split("&")[0] for link in links if "finding=" in link]
+    assert sorted(linked) == sorted(refs)
+    # Finding 一覧に無い仮説は、開けない ID ではなく URL の絞り込みにする。
+    assert "#/findings?scan=s&url=http%3A%2F%2Ft.test%2Fa" in links
+
+    nodes = project_crawl_graph(scan)["nodes"]
+    assert {f["finding_ref"] for n in nodes for f in n["findings"]} == set(refs) - {refs[0]}
+    catalog = list_attachable_catalog(ContextScope("default", "s"), scan)
+    assert [item["item_id"] for item in catalog["findings"]] == refs

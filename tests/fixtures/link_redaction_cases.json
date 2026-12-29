@@ -163,5 +163,30 @@
     "id": "embedded_proto_rel_userinfo_with_semicolon_non_kv",
     "input": "/a?n=//u:MARKER;z@x.test/",
     "expected": "/a?n=//<redacted>@x.test/"
+  },
+  {
+    "id": "delimiter_taken_by_previous_authority_amp",
+    "input": "?next=http://h.test&r=//u:MARKER@x.test/",
+    "expected": "?next=http://h.test&r=//<redacted>@x.test/"
+  },
+  {
+    "id": "delimiter_taken_by_previous_authority_semicolon",
+    "input": "?next=http://h.test;//u:MARKER@x.test/",
+    "expected": "?next=http://h.test;//<redacted>@x.test/"
+  },
+  {
+    "id": "delimiter_taken_by_previous_authority_comma",
+    "input": "/p?next=//h.test,//u:MARKER@x.test/",
+    "expected": "/p?next=//h.test,//<redacted>@x.test/"
+  },
+  {
+    "id": "leading_delimiter_keeps_root_rule",
+    "input": "?//u:pa&a=MARKER@x.test/",
+    "expected": "?//<redacted>@x.test/"
+  },
+  {
+    "id": "http_after_non_ascii",
+    "input": "?n=あhttp://u:MARKER@x.test/",
+    "expected": "?n=あhttp://<redacted>@x.test/"
   }
 ]

@@ -1271,3 +1271,42 @@ def test_app_state_gate_synthetic_scenarios_responsive_and_a11y(e2e_harness: UIH
             e2e_harness.assert_no_errors(page)
         finally:
             page.close()
+
+
+def test_finding_links_without_id_open_the_same_finding(ui_harness: UIHarness):
+    """id の無い Finding を Crawl と Knowledge から開くと、同じ Finding が開く。"""
+    require_browser()
+    scan_id = "20261027_000000"
+    base_url = "http://links.internal.local"
+    scan_dir = ui_harness.output_dir / scan_id
+    scan_dir.mkdir(parents=True)
+    findings = [
+        {"check_type": "xss", "severity": "high", "url": f"{base_url}/{path}", "field_name": "q",
+         "payload": path, "evidence": f"marker-{path}"}
+        for path in ("a", "b")
+    ]
+    (scan_dir / "evidence.json").write_text(json.dumps({
+        "target": base_url, "status": "done", "findings": findings,
+        "visited_urls": [f["url"] for f in findings],
+    }), encoding="utf-8")
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1440])
+    app = f"{ui_harness.server_url}/app"
+
+    def open_and_check(href: str, marker: str):
+        page.goto(app + href)
+        page.wait_for_function(
+            "m => document.querySelector('#findingsDetailContent')?.textContent?.includes(m)", arg=marker
+        )
+
+    try:
+        page.goto(f"{app}#/crawl?scan={scan_id}&url={base_url}/b")
+        link = page.locator(".crawl-finding-item-link").first
+        open_and_check(link.get_attribute("href"), "marker-b")
+
+        page.goto(f"{app}#/crawl?scan={scan_id}&mode=knowledge")
+        page.get_by_text("xss: q").nth(1).click()
+        link = page.locator(".kt-detail-pane a[href^='#/findings']").first
+        open_and_check(link.get_attribute("href"), "marker-b")
+        ui_harness.assert_no_errors(page)
+    finally:
+        page.close()
