@@ -647,6 +647,13 @@ def _index_scan_catalog(
                 continue
             fid = canonical_finding_id(raw_f, idx)
             dedup = _finding_dedup_key(raw_f)
+            raw_u = str(raw_f.get("url") or "")
+            redacted_dedup = ""
+            if raw_u:
+                from wscan.traffic_reader import _redact_link_url_params
+                redacted_u = _redact_link_url_params(url_scope.redact_url(raw_u))
+                if redacted_u != raw_u:
+                    redacted_dedup = _finding_dedup_key({**raw_f, "url": redacted_u})
             rec = {"id": fid, "finding": raw_f, "index": idx, "dedup": dedup}
             findings_list.append(rec)
             for alias in (
@@ -654,6 +661,7 @@ def _index_scan_catalog(
                 str(raw_f.get("id") or ""),
                 str(raw_f.get("finding_id") or ""),
                 dedup,
+                redacted_dedup,
                 f"finding_{idx}",
             ):
                 if alias:

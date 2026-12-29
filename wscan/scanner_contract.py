@@ -340,6 +340,38 @@ _CELL_STYLE = {
 }
 
 
+# scanner 契約の日本語 reason 原文 -> i18n キー（既存の translate_or 経由で英訳。未訳は ja へフォールバック）。
+_CAPABILITY_REASON_KEYS: dict[str, str] = {
+    "API spec 由来 JSON body 特化": "report.matrix.reason.api_spec_json_only",
+    "DOM XSS の carrier 別 dispatcher は未接続": "report.matrix.reason.dom_xss_dispatcher_unwired",
+    "DOM 実行を伴う JSON body 経路は未接続": "report.matrix.reason.dom_xss_json_unwired",
+    "GraphQL endpoint 特化": "report.matrix.reason.graphql_endpoint_only",
+    "HTTP request framing header 特化": "report.matrix.reason.http_framing_header_only",
+    "Host header 注入特化": "report.matrix.reason.host_header_only",
+    "JSON body の検出は未対応": "report.matrix.reason.json_body_unsupported",
+    "TLS 通信路の設定を観測しパラメータ注入をしない": "report.matrix.reason.tls_observation_only",
+    "WS message 特化": "report.matrix.reason.ws_message_only",
+    "XXE は XML document 特化": "report.matrix.reason.xxe_xml_only",
+    "cache header/path probe 以外は注入しない": "report.matrix.reason.cache_header_path_only",
+    "carrier 別 dispatcher は未接続": "report.matrix.reason.carrier_dispatcher_unwired",
+    "cookie を解析するが注入しない": "report.matrix.reason.cookie_analyze_only",
+    "file upload は multipart 特化": "report.matrix.reason.file_upload_multipart_only",
+    "identity 切替の認証 cookie を持ち回るが cookie 値へ payload 注入はしない": "report.matrix.reason.privesc_cookie_carry_only",
+    "mail header injection の carrier 別 dispatcher は未接続": "report.matrix.reason.mail_header_dispatcher_unwired",
+    "page/response 解析でありパラメータ注入をしない": "report.matrix.reason.page_response_analysis_only",
+    "prototype pollution の現行 probe 対象外": "report.matrix.reason.prototype_pollution_out_of_scope",
+    "query/variables は graphql carrier で表現。transport は JSON だが汎用 JSON body 値注入ではない": "report.matrix.reason.graphql_json_not_generic",
+    "raw path probe は未接続": "report.matrix.reason.raw_path_probe_unwired",
+    "redirect param 特化": "report.matrix.reason.redirect_param_only",
+    "stored XSS の carrier 別 dispatcher は未接続": "report.matrix.reason.stored_xss_dispatcher_unwired",
+    "オリジンの HTTP メソッド設定を観測しパラメータ注入をしない": "report.matrix.reason.http_methods_observation_only",
+    "レスポンスバナー解析でありパラメータ注入をしない": "report.matrix.reason.response_banner_analysis_only",
+    "既知の候補パス探索は endpoint 検出のみで findings を生まない。path carrier への注入検査ではない": "report.matrix.reason.graphql_path_discovery_only",
+    "注入対象は GraphQL operation/variables＝graphql carrier で表現。URL query へは注入しない": "report.matrix.reason.graphql_query_carrier_only",
+    "観測リソース由来の read-only GET 検査でパラメータ注入をしない": "report.matrix.reason.directory_artifacts_readonly_get",
+}
+
+
 def render_capability_matrix_html(matrix: dict, lang: str = "ja") -> str:
     """capability matrix（build_capability_matrix の出力）を HTML 断片へ整形（純粋）。
 
@@ -349,7 +381,7 @@ def render_capability_matrix_html(matrix: dict, lang: str = "ja") -> str:
     JSON dict だけから生成し再計算しない。scanner_contract 内で self.escape に依存しないよう
     stdlib html.escape を使う（純粋・テスト容易）。
     """
-    from .i18n import translator
+    from .i18n import translate_or, translator
     t = translator(lang)
     scanners = matrix.get("scanners", {}) or {}
     carriers = list(matrix.get("carriers", []) or [])
@@ -376,6 +408,9 @@ def render_capability_matrix_html(matrix: dict, lang: str = "ja") -> str:
             reason = cell.get("reason", "") or ""
             title = f"{cell.get('state', '')}; value_kinds={vks}; transports={trs}"
             if reason:
+                reason_key = _CAPABILITY_REASON_KEYS.get(reason)
+                if reason_key:
+                    reason = translate_or(reason_key, lang, reason)
                 title += f"; reason={reason}"
             tds.append(
                 f'<td title="{esc(title)}" '

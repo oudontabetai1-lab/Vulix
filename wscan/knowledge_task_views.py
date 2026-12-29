@@ -34,9 +34,21 @@ from wscan.crawl_graph import (
 from wscan.exploration_planner import exploration_item_id, sanitize_exploration_target
 from wscan.request_logger import is_sensitive_header, redact_text, redact_url
 from wscan.schema_versioning import DEFAULT_SCHEMA_REGISTRY, SchemaMigrator
-from wscan.traffic_reader import project_traffic_entry, read_traffic_log, traffic_match_url
+from wscan.traffic_reader import (
+    _redact_link_url_params,
+    project_traffic_entry,
+    read_traffic_log,
+    traffic_match_url,
+)
 from wscan.url_normalize import normalize_url_for_key
 from wscan.url_scope import is_sensitive_query_key
+
+
+def _redact_link_url(url: str) -> str:
+    """画面リンク・エンティティ表示用に URL の資格情報・機微クエリを画面と同一規則で伏せる。"""
+    if not url:
+        return ""
+    return _redact_link_url_params(redact_url(url))
 
 KNOWLEDGE_VIEW_SCHEMA_ID = "vulix.knowledge_view"
 TASK_VIEW_SCHEMA_ID = "vulix.task_view"
@@ -308,7 +320,7 @@ def _make_evidence_ref(
     ref_version: str = "",
     label: str = "",
 ) -> dict[str, Any]:
-    safe_url = redact_url(url) if url else ""
+    safe_url = _redact_link_url(url) if url else ""
     link_kind = kind if kind in {"finding", "traffic", "crawl", "knowledge", "task"} else "knowledge"
     return {
         "kind": kind,
@@ -556,8 +568,8 @@ def project_knowledge_view(scan_data: Mapping[str, Any]) -> dict[str, Any]:
         evidence_refs: list[dict[str, Any]] | None = None,
         metadata: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
-        safe_url = redact_url(url) if url else ""
-        safe_label = redact_url(label) if str(label).startswith(("http://", "https://")) else redact_text(str(label))
+        safe_url = _redact_link_url(url) if url else ""
+        safe_label = _redact_link_url(label) if str(label).startswith(("http://", "https://", "//", "/")) else redact_text(str(label))
         prov = normalize_provenance(provenance)
         insp = normalize_inspection_status(inspection_status)
         ent = {

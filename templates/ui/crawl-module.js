@@ -21,8 +21,8 @@
 
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
-    if (!str || !/^https?:\/\//i.test(str)) return str;
-    const url = str.replace(/\b(https?:\/\/)[^\s/?#@]+@/gi, '$1<redacted>@');
+    if (!str || (!/^https?:\/\//i.test(str) && !str.startsWith('/'))) return str;
+    const url = str.replace(/(^|[^\w+.\-])((?:https?:)?\/\/)[^\s/?#@]+@/gi, '$1$2<redacted>@');
     const cut = url.search(/[?#]/);
     let before = cut === -1 ? url : url.slice(0, cut);
     let tail = cut === -1 ? '' : url.slice(cut);

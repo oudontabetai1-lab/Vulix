@@ -1359,3 +1359,94 @@ def test_e2e_findings_traffic_crawl_roundtrip_hides_link_secrets(ui_harness: UIH
         ui_harness.assert_no_errors(page)
     finally:
         page.close()
+
+
+def test_knowledge_ui_link_and_finding_key_redact_session_token_and_relative_urls():
+    """Knowledge の ui_link・Findings の id なしキー・相対/プロトコル相対リンクが秘密値を漏らさない。"""
+    import subprocess
+    from wscan.knowledge_task_views import _make_evidence_ref
+    from wscan.context_chat import ContextScope, resolve_context
+
+    markers = ("MARKER_SESS_123", "MARKER_TOK_456", "MARKER_PASS_789", "MARKER_SID_999")
+    samples = [
+        "http://example.test/page?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok",
+        "/submit?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok",
+        "http://user:MARKER_PASS_789@example.test/login?sid=MARKER_SID_999&q=ok",
+        "//user:MARKER_PASS_789@example.test/redir?session=MARKER_SESS_123&q=ok",
+    ]
+    for raw in samples:
+        ev = _make_evidence_ref("traffic", "ev1", "scan1", url=raw, method="GET")
+        for m in markers:
+            assert m not in ev["url"], ev
+            assert m not in ev["ui_link"], ev
+        assert "q=ok" in ev["url"]
+
+    # Node で findings-module.js と crawl-module.js の実関数を直接検証（修正を外すと失敗）。
+    node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const fCtx = { window: {}, document: {}, URL, URLSearchParams, console };
+fCtx.window = fCtx;
+vm.runInNewContext(fs.readFileSync('templates/ui/findings-module.js', 'utf8'), fCtx);
+const F = fCtx.VulixFindingsModule;
+
+const rawFinding = {
+  url: 'http://example.test/page?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok',
+  field_name: 'q',
+  check_type: 'xss',
+  evidence_type: 'dom',
+  payload: '<svg>',
+};
+const fid = F.getFindingId(rawFinding, 0);
+const hash = F.buildFindingHash('scan1', fid, {});
+const matched = F.findFindingById([rawFinding], fid);
+
+const cCtx = { window: {}, document: {}, URL, URLSearchParams, console };
+cCtx.window = cCtx;
+vm.runInNewContext(fs.readFileSync('templates/ui/crawl-module.js', 'utf8'), cCtx);
+const C = cCtx.VulixCrawlModule;
+
+console.log(JSON.stringify({
+  fid,
+  hash,
+  matched: matched === rawFinding,
+  fRel: F.buildFindingHash('scan1', 'f1', { url: '/submit?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok' }),
+  fProtoRel: F.buildFindingHash('scan1', 'f1', { url: '//user:MARKER_PASS_789@example.test/redir?session=MARKER_SESS_123&q=ok' }),
+  cRel: C.redactLinkUrl('/submit?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok'),
+  cProtoRel: C.redactLinkUrl('//user:MARKER_PASS_789@example.test/redir?session=MARKER_SESS_123&q=ok'),
+}));
+"""
+    proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+    res = json.loads(proc.stdout)
+    assert res["matched"] is True
+    for key in ("fid", "hash", "fRel", "fProtoRel", "cRel", "cProtoRel"):
+        for m in markers:
+            assert m not in res[key], (key, res[key])
+    assert "%2Fsubmit%3Fsession%3D%3Credacted%3E%26token%3D%3Credacted%3E%26q%3Dok" in res["fRel"]
+    assert res["cRel"] == "/submit?session=<redacted>&token=<redacted>&q=ok"
+    assert "%2F%2F%3Credacted%3E%40example.test%2Fredir%3Fsession%3D%3Credacted%3E%26q%3Dok" in res["fProtoRel"]
+    assert res["cProtoRel"] == "//<redacted>@example.test/redir?session=<redacted>&q=ok"
+
+    # 伏せた findingKey でも context_chat の添付が解決する（行き先を壊さない）。
+    scan_data = {
+        "scan_id": "scan1",
+        "context": {"assessment_id": "a1", "scan_id": "scan1", "project_id": "default"},
+        "findings": [
+            {
+                "url": "http://example.test/page?session=MARKER_SESS_123&token=MARKER_TOK_456&q=ok",
+                "field_name": "q",
+                "check_type": "xss",
+                "evidence_type": "dom",
+                "payload": "<svg>",
+                "severity": "high",
+            }
+        ],
+    }
+    resolved = resolve_context(
+        scope=ContextScope(assessment_id="a1", scan_id="scan1"),
+        selected_items=[{"kind": "finding", "item_id": res["fid"], "scan_id": "scan1", "assessment_id": "a1"}],
+        scan_data=scan_data,
+    )
+    assert len(resolved.items) == 1
+    assert resolved.items[0].missing is False
+    assert resolved.items[0].evidence_id.startswith("ev:finding:")

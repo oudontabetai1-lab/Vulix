@@ -67,7 +67,28 @@
   function redactLinkUrl(raw) {
     const str = String(raw || '').trim();
     if (!str) return '';
-    return /^https?:\/\//i.test(str) ? redactDisplayUrl(str) : str;
+    if (/^https?:\/\//i.test(str)) return redactDisplayUrl(str);
+    if (!str.startsWith('/')) return str;
+    // 相対 URL（/path?session=...）やスキーム省略（//user:pass@host/...）も同一規則で機微値だけ伏せる。
+    const url = str.replace(/(^|[^\w+.\-])((?:https?:)?\/\/)[^\s/?#@]+@/gi, '$1$2<redacted>@');
+    const cut = url.search(/[?#]/);
+    let before = cut === -1 ? url : url.slice(0, cut);
+    let tail = cut === -1 ? '' : url.slice(cut);
+    const maskParam = function (match, sep, k) {
+      let decoded = k;
+      try { decoded = decodeURIComponent(k); } catch (_) {}
+      if (SENSITIVE_KEY_REGEX.test(k) || SENSITIVE_KEY_REGEX.test(decoded)) {
+        return sep + k + '=<redacted>';
+      }
+      return match;
+    };
+    if (before.includes(';') || before.includes('&')) {
+      before = before.replace(/([;&])([^;&=/?#\s]+)=([^;&/\s]*)/g, maskParam);
+    }
+    if (tail) {
+      tail = tail.replace(/([?&#;])([^&=?#;\s]+)=([^&#;\s]*)/g, maskParam);
+    }
+    return before + tail;
   }
 
   function redactDisplayText(raw) {
@@ -103,7 +124,7 @@
   function findingKey(d) {
     if (!d || typeof d !== 'object') return '';
     const base = [
-      d.url || '',
+      redactLinkUrl(d.url || ''),
       d.field_name || '',
       d.check_type || '',
       d.evidence_type || '',

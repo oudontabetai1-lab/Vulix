@@ -273,3 +273,62 @@ def test_en_coverage_reasons_translated_or_fall_back_to_japanese(tmp_path, monke
     monkeypatch.delitem(i18n._MESSAGES["en"], "coverage.reason.prereq.api_spec")
     en2 = ReportGenerator(tmp_path, lang="en")._build_coverage_html(coverage)
     assert _PREREQUISITE_REASONS["api_spec"] in en2
+
+
+def test_capability_matrix_reason_tooltips_translated_in_en_and_ja_byte_identical():
+    import re
+    from wscan.scanner_contract import (
+        _CAPABILITY_REASON_KEYS,
+        build_capability_matrix,
+        render_capability_matrix_html,
+    )
+    from wscan.scanners import SCANNERS
+
+    contracts = {name: cls.CONTRACT for name, cls in SCANNERS.items() if getattr(cls, "CONTRACT", None) is not None}
+    matrix = build_capability_matrix(contracts)
+
+    # 全スキャナの日本語 reason に英訳が揃っていることを保証（新規 reason の訳漏れを検知）。
+    en_keys = set(i18n.available_keys("en"))
+    missing = []
+    for check, row in sorted(matrix.get("scanners", {}).items()):
+        for carrier, cell in (row.get("carriers") or {}).items():
+            reason = cell.get("reason") or ""
+            if reason and any(ord(ch) > 127 for ch in reason):
+                key = _CAPABILITY_REASON_KEYS.get(reason)
+                if not key or key not in en_keys:
+                    missing.append((check, carrier, reason))
+    assert missing == [], f"Untranslated capability matrix reasons: {missing}"
+
+    en_html = render_capability_matrix_html(matrix, lang="en")
+    titles = re.findall(r'title="([^"]*)"', en_html)
+    assert titles
+    for title in titles:
+        assert not re.search(r"[\u3040-\u30ff\u4e00-\u9fff]", title), f"Japanese left in en tooltip: {title}"
+    assert "Page/response analysis without parameter injection" in en_html
+
+    # 日本語出力は ja 原文そのまま（未指定と明示 ja も一致）。
+    ja_default = render_capability_matrix_html(matrix)
+    ja_explicit = render_capability_matrix_html(matrix, lang="ja")
+    assert ja_default == ja_explicit
+    assert "page/response 解析でありパラメータ注入をしない" in ja_default
+    assert "Page/response analysis without parameter injection" not in ja_default
+
+    # 未訳の未知 reason は en でも日本語フォールバックで欠落させない。
+    custom = {
+        "carriers": ["query"],
+        "scanners": {
+            "custom_check": {
+                "state_change": "none",
+                "carriers": {
+                    "query": {
+                        "state": "unsupported",
+                        "symbol": "U",
+                        "value_kinds": [],
+                        "transports": [],
+                        "reason": "未訳のカスタム理由",
+                    }
+                },
+            }
+        },
+    }
+    assert "reason=未訳のカスタム理由" in render_capability_matrix_html(custom, lang="en")

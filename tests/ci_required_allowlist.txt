@@ -179,3 +179,23 @@ tests/test_setup_capability_check_enumeration.py::test_mode_switching_preserves_
 tests/test_setup_capability_check_enumeration.py::test_multilayer_check_id_set_equality_gate # pure/Node multilayer check ID equality across app and legacy UI (no browser, server, or scan)
 tests/test_setup_capability_check_enumeration.py::test_legacy_ui_zero_checks_rejection_and_agent_allowance # pure/Node legacy dashboard zero-checks rejection and agent allowance (no browser, server, or scan)
 tests/test_setup_capability_check_enumeration.py::test_app_role_models_report_parity # pure/Node /app role_models report field parity (no browser, server, or scan)
+tests/test_storage_ports.py # pure FileBackend storage port unit/regression tests (tmp_path only; no browser, server, or scan)
+tests/test_ui_ops_config_transfer.py # UIHarness headless config import/export and auto-setup tests (loopback only, no scan)
+tests/test_report_i18n.py::test_language_normalization # pure report i18n language normalization
+tests/test_report_i18n.py::test_catalog_fallback_and_parameters # pure report i18n catalog lookup and fallback
+tests/test_report_i18n.py::test_templates_default_and_both_languages # pure report HTML template rendering in ja/en (tmp_path only)
+tests/test_report_i18n.py::test_default_output_is_byte_identical_to_pre_i18n_baseline # pure ja byte-identity regression
+tests/test_report_i18n.py::test_explicit_ja_matches_baseline # pure explicit ja baseline check
+tests/test_report_i18n.py::test_english_audit_script_literals_are_translated # pure en audit script literal check
+tests/test_report_i18n.py::test_js_str_keeps_non_ascii_and_cannot_break_out # pure JS string escaping check
+tests/test_report_i18n.py::test_untranslated_keys_fall_back_to_japanese # pure untranslated key fallback check
+tests/test_report_i18n.py::test_empty_developer_and_language_override # pure empty developer report language override
+tests/test_report_i18n.py::test_engine_renders_all_templates_in_selected_language # pure engine report rendering without browser/server
+tests/test_report_i18n.py::test_sarif_translates_rules_only_and_preserves_default # pure SARIF rule i18n regression
+tests/test_report_i18n.py::test_config_and_cli_defaults # pure report_lang config/CLI default resolution
+tests/test_report_i18n.py::test_scan_cli_passes_language_to_engine # pure scan CLI report_lang wiring with fake engine
+tests/test_report_i18n.py::test_agent_cli_passes_language # pure agent CLI report_lang wiring with fake engine
+tests/test_report_i18n.py::test_batch_cli_passes_language # pure batch CLI report_lang wiring with fake runner
+tests/test_report_i18n.py::test_en_remediation_keeps_specific_ja_guidance_over_generic_family # pure remediation ja/en fallback check
+tests/test_report_i18n.py::test_en_coverage_reasons_translated_or_fall_back_to_japanese # pure coverage reason ja/en fallback check
+tests/test_report_i18n.py::test_capability_matrix_reason_tooltips_translated_in_en_and_ja_byte_identical # pure capability matrix tooltip i18n completeness and ja byte-identity check

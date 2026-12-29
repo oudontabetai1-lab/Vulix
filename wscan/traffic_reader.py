@@ -60,6 +60,7 @@ _RE_LINK_SENSITIVE_KEY = re.compile(
 )
 _RE_LINK_TAIL_SPLIT = re.compile(r"[?#]")
 _RE_LINK_USERINFO = re.compile(r"\b(https?://)[^\s/?#@]+@", re.IGNORECASE)
+_RE_PROTO_REL_USERINFO = re.compile(r"^(//)[^\s/?#@]+@")
 _RE_LINK_PATH_PARAM = re.compile(r"([;&])([^;&=/?#\s]+)=([^;&/\s]*)")
 _RE_LINK_TAIL_PARAM = re.compile(r"([?&#;])([^&=?#;\s]+)=([^&#;\s]*)")
 
@@ -376,6 +377,7 @@ def _redact_link_url_params(url: str) -> str:
     if not url:
         return url
     url = _RE_LINK_USERINFO.sub(r"\1<redacted>@", url)
+    url = _RE_PROTO_REL_USERINFO.sub(r"\1<redacted>@", url)
     split_m = _RE_LINK_TAIL_SPLIT.search(url)
     before = url[:split_m.start()] if split_m else url
     tail = url[split_m.start():] if split_m else ""
