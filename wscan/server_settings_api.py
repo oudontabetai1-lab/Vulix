@@ -26,6 +26,7 @@ def _error(message: str, status: int = 400) -> JSONResponse:
 
 def server_settings_router(server) -> APIRouter:
     router = APIRouter(prefix="/api/v1/settings/server")
+    testing = False
 
     def not_serve() -> JSONResponse | None:
         # scan / agent のダッシュボードは設定ファイルの指定を持たず、保存値も検査へ効かない。
@@ -101,6 +102,34 @@ def server_settings_router(server) -> APIRouter:
     @router.get("")
     async def get_settings():
         return not_serve() or JSONResponse(describe())
+
+    @router.post("/test/{service}")
+    async def test_intel(service: str, request: Request):
+        nonlocal testing
+        if refused := not_serve():
+            return refused
+        if service not in ("nvd", "osv", "eol"):
+            return _error("接続テストの種類が不正です。")
+        if testing:
+            return JSONResponse({"result": "busy"}, status_code=409)
+        testing = True
+        try:
+            from wscan import component_intel
+            saved = rules.load(server.stored_server())
+            configured = server.server_configured
+            url_key = f"component_intel.{service}_base_url"
+            # 通常の設定 API と同じ URL 検査と解決・キーの宛先束縛を使う。
+            url = rules.parse(url_key, rules.resolve(url_key, configured, os.environ, saved)["value"])
+            timeout = rules.resolve("component_intel.timeout", configured, os.environ, saved)["value"]
+            key, reason = rules.nvd_key(configured, os.environ, saved) if service == "nvd" else ("", "")
+            result = await component_intel.test_connection(service, base_url=url, timeout=min(timeout, 3.0), api_key=key)
+            server._audit("server_intel_test", server._client_ip(request), f"service={service} result={result}")
+            return JSONResponse({"result": result, "key_withheld": bool(reason)})
+        except Exception:
+            server._audit("server_intel_test", server._client_ip(request), f"service={service} result=unreachable")
+            return JSONResponse({"result": "unreachable"})
+        finally:
+            testing = False
 
     @router.post("")
     async def save_settings(request: Request):

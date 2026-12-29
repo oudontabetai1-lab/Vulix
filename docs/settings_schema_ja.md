@@ -10,6 +10,25 @@ serve が `main._load_config` から作る `default_scan_cfg` の設定キーに
 通常/Agent/Hybrid の実フォーム送信キーを加えた宣言である。
 `capability_matrix_html` は設定ではないため対象外。
 サーバー管理用 retention やサーバー設定（`wscan/server_settings.py`）など、YAML 全キーの一覧は `WIRING` / `SOURCES` / `SETTINGS_PAGE` / `NOT_ON_SCREEN` で管理され、読取専用 Setup schema 応答には含まれません。
+
+LLM 接続の入力上限 `input_limit` と種類別再試行 `retry_limits` は、接続の作成・更新 API
+（`/api/v1/settings/llm/connections`）と Settings の LLM「詳細」で指定します。
+接続の優先順位と revision は既存の接続設定と同じで、要求/CLI > env > YAML > 保存 > 内蔵です。
+未指定なら既存の入力判定・再試行を維持し、解除は `null` です。
+`input_limit` は確認済み context window を拡張しません。Agent は文字入力のみ見積もり、
+画像は固定 token 見積りを加算し、未知の型は理由付きで拒否します。Agent の種類別 retry は未対応で、合計回数のみ有効です。
+
+serve のサーバー設定には NVD / OSV / endoflife.date の個別接続テストがあります。
+`POST /api/v1/settings/server/test/{nvd|osv|eol}` は保存済み・運用者指定の宛先を使い、
+固定の公開問い合わせ（nginx 1.18.0 / npm jquery 3.7.1 / python の公開一覧）だけを送ります。
+検査対象の情報・画面の未保存値は使いません。設定 API と同じ認証・Host・Origin 制限と監査を通り、
+キーの宛先束縛は `server_settings.nvd_key` が正本です。キーや応答本文は表示・監査しません。
+既存の環境 proxy / TLS を使い、リダイレクトを追わず、最大 3 秒、サーバーごとに同時 1 件です。
+応答の `result` は `success` / `auth_failed` / `rate_limited` / `unreachable`、実行中は 409 `busy` です。
+これは疎通確認で、サービスの正確性や検出結果の保証ではありません。
+
+Experimental の Laya は CLI triage の shadow 評価専用で、serve の検査には接続されていません。
+Rust core の設定対象実装もありません。操作しても効かないスイッチは表示しません。
 完全性テストは初期値構築式と、DOM stub 上で実行した3モードの送信関数を照合する。
 
 `toggles` 内は `toggles.headless` のようなドット区切りキー。

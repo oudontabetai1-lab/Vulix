@@ -28,7 +28,7 @@ class AgentBudgetExhausted(BaseException):
     """browser-use の通常の Exception/retry を抜け、スキャナだけで回収する。"""
 
 
-def estimate_input(args, kwargs, provider="") -> int:
+def input_parts(args, kwargs, *, strict=False):
     """画像だけ固定値に置き換え、メッセージ・tool/schema の本文を byte で数える。"""
     images = 0
 
@@ -45,9 +45,16 @@ def estimate_input(args, kwargs, provider="") -> int:
             return {key: clean(item) for key, item in value.items()}
         if isinstance(value, (list, tuple)):
             return [clean(item) for item in value]
+        if strict and value is not None and not isinstance(value, (str, int, float, bool)):
+            raise TypeError("unknown_input")
         return value
 
     text = json.dumps(clean([args, kwargs]), ensure_ascii=False, default=str)
+    return text, images
+
+
+def estimate_input(args, kwargs, provider="") -> int:
+    text, images = input_parts(args, kwargs)
     return llm_budget.estimate_input_tokens(text) + images * (CLAUDE_IMAGE_INPUT_TOKENS if provider == "claude" else IMAGE_INPUT_TOKENS)
 
 

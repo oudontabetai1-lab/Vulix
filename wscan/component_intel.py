@@ -56,6 +56,54 @@ _NVD_SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "moderate": 2, "low": 1,
 DEFAULT_TIMEOUT = 8.0
 
 
+async def test_connection(service: str, *, base_url: str, timeout: float = 3.0,
+                          api_key: str = "", client=None) -> str:
+    """固定の公開問い合わせを既存の経路で送る。本文・例外・キーは結果へ載せない。"""
+    import asyncio
+    if service not in ("eol", "osv", "nvd"):
+        raise ValueError("unknown_service")
+    timeout = min(timeout, 3.0)
+    status = None
+
+    def inspect(response):
+        nonlocal status
+        status = response.status_code
+        if status == 200:
+            data = response.json()
+            if service == "eol" and (not isinstance(data, list) or not data or not all(isinstance(row, dict) and {"cycle", "eol"} <= row.keys() for row in data)):
+                raise ValueError("invalid_eol")
+            if service == "osv" and (not isinstance(data, dict) or (data != {} and not isinstance(data.get("vulns"), list))):
+                raise ValueError("invalid_osv")
+        return response
+
+    class ProbeClient:
+        async def get(self, *args, **kwargs):
+            return inspect(await client.get(*args, **kwargs, follow_redirects=False))
+
+        async def post(self, *args, **kwargs):
+            return inspect(await client.post(*args, **kwargs, follow_redirects=False))
+
+    if client is None:
+        # 通常の component_intel と同じ環境 proxy / TLS を使う。転送先へのキー送信はしない。
+        async with httpx.AsyncClient(timeout=timeout, follow_redirects=False) as owned:
+            return await test_connection(service, base_url=base_url, timeout=timeout, api_key=api_key, client=owned)
+    try:
+        async with asyncio.timeout(timeout):
+            probe = ProbeClient()
+            if service == "eol":
+                result = await fetch_product_cycles("python", base_url=base_url, timeout=timeout, client=probe)
+            elif service == "osv":
+                result = await lookup_osv("npm", "jquery", "3.7.1", base_url=base_url, timeout=timeout, client=probe)
+            else:
+                result = await lookup_nvd("nginx", "1.18.0", base_url=base_url, timeout=timeout,
+                                          api_key=api_key, results_per_page=1, client=probe)
+        return "success" if status == 200 and result is not None else "unreachable"
+    except Exception:
+        if status in (401, 403):
+            return "auth_failed"
+        return "rate_limited" if status == 429 else "unreachable"
+
+
 @dataclass(frozen=True)
 class Component:
     """検出した 1 コンポーネント（製品名+バージョン+開示元）。"""

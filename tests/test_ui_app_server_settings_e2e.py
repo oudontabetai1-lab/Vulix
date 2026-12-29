@@ -13,7 +13,7 @@ from wscan import server_settings as rules
 URL = "/api/v1/settings/server"
 
 
-@pytest.mark.parametrize("width", [1440, 768])
+@pytest.mark.parametrize("width", [1440, 1280, 768])
 def test_card_saves_confirms_and_shows_fixed_values(tmp_path, monkeypatch, width):
     require_browser()
     refresh_images = os.environ.get("WSCAN_REFRESH_DOCS_IMAGES") == "1"  # _isolate が WSCAN_* を消す前に読む
@@ -92,6 +92,22 @@ def test_card_saves_confirms_and_shows_fixed_values(tmp_path, monkeypatch, width
             assert await page.locator("#server-nvd_api_key").input_value() == ""
             assert "dummy-nvd-key" not in await page.content()
             assert "dummy-nvd-key" not in (await client.get(URL)).text
+
+            # 実際の外部 API は呼ばず、画面の操作・状態・二重送信抑止を検証する。
+            tests = []
+            async def test_reply(route):
+                tests.append(route.request.url.rsplit('/', 1)[-1])
+                await asyncio.sleep(0.1)
+                await route.fulfill(json={"result": "rate_limited", "key_withheld": False})
+            await page.route('**/api/v1/settings/server/test/*', test_reply)
+            for service, label in [('nvd', 'NVD'), ('osv', 'OSV'), ('eol', 'endoflife.date')]:
+                button = page.get_by_role('button', name=f'{label} 接続テスト', exact=True)
+                await button.focus()
+                await button.press('Enter')
+                await says('レート制限')
+                assert tests[-1] == service
+            assert len(tests) == 3
+            assert not await page.evaluate('document.documentElement.scrollWidth > innerWidth')
 
             # 削除: 固定の指定まで広がるので確認する。
             answers.append(True)

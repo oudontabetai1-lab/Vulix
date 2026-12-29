@@ -307,6 +307,7 @@ def test_audit_write_read_roundtrip_all_actions(tmp_path: Path, monkeypatch):
         "mfa_email_settings_test": ("ok=True", "ok=True"),
         "server_settings_update": ("keys=ws_queue_limit", "keys=ws_queue_limit"),
         "server_settings_delete": ("keys=ws_queue_limit", "keys=ws_queue_limit"),
+        "server_intel_test": ("service=osv result=success", "service=osv result=success"),
         "llm_connection_create": ("id=conn_1", "id=conn_1"),
         "llm_connection_update": ("id=conn_1", "id=conn_1"),
         "llm_connection_delete": ("id=conn_1", "id=conn_1"),

@@ -220,6 +220,10 @@
       const details = element(doc, 'details'); details.appendChild(element(doc, 'summary', '詳細'));
       const timeout = field(doc, details, 'timeout 秒', c?.timeout ?? '', 'number', { min: 1, max: 600, step: 'any' });
       const retries = field(doc, details, '再試行', c?.max_retries ?? '', 'number', { min: 0, max: 10, step: 1 });
+      const inputLimit = field(doc, details, '入力上限（見積 token・空欄は従来どおり）', c?.input_limit ?? '', 'number', { min: 1, step: 1 });
+      const retryKinds = [['rate_limit', '429 レート制限の再試行'], ['server_error', '5xx・過負荷の再試行'], ['connection_error', '接続・タイムアウトの再試行']];
+      const retryInputs = retryKinds.map(([key, label]) => [key, field(doc, details, label, c?.retry_limits?.[key] ?? '', 'number', { min: 0, max: 10, step: 1 })]);
+      details.appendChild(element(doc, 'p', '空欄の種類どうしの再試行合計を、合計の再試行回数と比べます。Agent では合計回数だけが効きます。入力上限は確認済み context window を広げません。Agent の画像は固定 token 見積りで数え、未知の型は送信しません。', 'ui-note'));
       const maxOutput = field(doc, details, '最大出力 token', c?.max_output ?? '', 'number', { min: 1, step: 1 });
       const concurrency = field(doc, details, '同時実行', c?.concurrency ?? '', 'number', { min: 1, max: 64, step: 1 });
       const rpm = field(doc, details, 'RPM', c?.rpm ?? '', 'number', { min: 0, step: 1 });
@@ -249,6 +253,9 @@
           budget: budgetTokens.value === '' && budgetCost.value === '' ? null : { tokens: budgetTokens.value === '' ? null : Number(budgetTokens.value), cost_usd: budgetCost.value === '' ? null : Number(budgetCost.value) } };
         if (priceIn.value !== '') payload.price = { input: Number(priceIn.value), output: Number(priceOut.value) };
         else if (c?.price) payload.price = null;
+        payload.input_limit = inputLimit.value === '' ? null : Number(inputLimit.value);
+        const retryLimits = Object.fromEntries(retryInputs.filter(([, input]) => input.value !== '').map(([key, input]) => [key, Number(input.value)]));
+        payload.retry_limits = Object.keys(retryLimits).length ? retryLimits : null;
         if (key.value) payload.api_key = key.value;
         const parsedHeaders = {};
         hdrs.value.split('\n').forEach((line) => { const at = line.indexOf(':'); if (at > 0) parsedHeaders[line.slice(0, at).trim()] = line.slice(at + 1).trim(); });

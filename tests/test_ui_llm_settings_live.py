@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,37 @@ def live():
 
 def tab(card, name):
     card.locator('.llm-settings-tabs button').filter(has_text=name).click()
+
+
+@pytest.mark.parametrize('width', [1440, 1280, 768])
+def test_input_ceiling_and_category_retry_form(live, width):
+    _, page, card, path, _, _ = live
+    page.set_viewport_size({'width': width, 'height': 900})
+    card.get_by_role('button', name='編集', exact=True).click()
+    editor = card.locator('.llm-connection-editor')
+    editor.locator('summary').click()
+    editor.get_by_label('入力上限（見積 token・空欄は従来どおり）', exact=True).fill('8000')
+    editor.get_by_label('429 レート制限の再試行', exact=True).fill('0')
+    editor.get_by_label('5xx・過負荷の再試行', exact=True).fill('3')
+    editor.get_by_label('接続・タイムアウトの再試行', exact=True).fill('1')
+    expect(editor.get_by_text('Agent では合計回数だけが効きます。', exact=False)).to_be_visible()
+    assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
+    with page.expect_response(lambda r: r.url.endswith('/connections/demo') and r.request.method == 'PUT' and not r.request.post_data_json.get('check')):
+        editor.get_by_role('button', name='保存', exact=True).focus()
+        editor.get_by_role('button', name='保存', exact=True).press('Enter')
+    expect(editor).to_have_count(0)
+    stored = json.loads(path.read_text())['llm']['connections'][0]
+    assert stored['input_limit'] == 8000
+    assert stored['retry_limits'] == dict(rate_limit=0, server_error=3, connection_error=1)
+    card.get_by_role('button', name='編集', exact=True).click()
+    editor = card.locator('.llm-connection-editor')
+    editor.locator('summary').click()
+    expect(editor.get_by_label('入力上限（見積 token・空欄は従来どおり）', exact=True)).to_have_value('8000')
+    expect(editor.get_by_label('429 レート制限の再試行', exact=True)).to_have_value('0')
+    if width == 1440 and os.environ.get('WSCAN_REFRESH_DOCS_IMAGES') == '1':
+        editor.get_by_label('宛先 URL', exact=True).fill('https://api.example.invalid/v1')
+        editor.get_by_label('名前', exact=True).fill('Demo connection')
+        editor.screenshot(path=str(Path(__file__).resolve().parents[1] / 'docs/images/settings-llm-controls.png'))
 
 
 def test_models_remain_and_form_survives_probe(live):

@@ -901,6 +901,10 @@ llm:
 
 - **検査の上限の優先順位**: 要求/CLI（`--llm-budget-tokens` / `--llm-budget-cost-usd`、`/api/v1/scan` の `llm_budget_tokens` / `llm_budget_cost_usd`）> 環境変数（`WSCAN_LLM_BUDGET_TOKENS` / `WSCAN_LLM_BUDGET_COST_USD`）> `llm.budget` > API で保存した値。`tokens` と `cost_usd` は別々に比べます。
 - **保存 API**: `POST /api/v1/settings/llm/limits` に `{"budget": {"tokens": 200000}, "revision": 0}` を送ります（解除は `"budget": null`、`revision` は `GET /api/v1/settings/llm` の `limits.revision`）。接続の `rpm` などは接続の作成・更新 API で指定します。上限の解除と引き上げには `warnings` が返ります。
+- **入力上限**: LLM 接続の「詳細」で `input_limit`（正の整数、見積 token）を指定できます。空欄は従来どおりです。入力は既存と同じ文字数÷4の切上げで見積もり、確認済み `context_window` の入力＋出力上限も独立に守ります。上限超過は切り詰めず `context_exceeded` として送信を止め、通常・Hybrid の決定論経路では既存の切り替え先を試します。Agent は実行中には切り替えません。Agent はメッセージと schema を JSON 化して同じ関数で見積もり、要素抽出・judge・会話圧縮にも適用します。画像は予算の予約と同じ固定値（Claude は 1 枚 5,000、OpenAI 互換と Ollama は 1 枚 50,000 token）で数えます。これより小さい `input_limit` では、画面の画像を含む Agent の要求は送れません。未知の型だけは `context_input_unmeasurable` で送信しません。上限のない接続の動作は変わりません。
+- **種類別の再試行**: 同じ「詳細」で `retry_limits` の `rate_limit`（429）、`server_error`（5xx・過負荷）、`connection_error`（接続・タイムアウト、408）を 0〜10 回で指定できます。空欄の種類どうしの再試行合計を `max_retries` と比べ、指定した種類は独立に数えます。Retry-After を尊重し、送信ごとに予算を予約します。通常と逐次表示に適用し、逐次表示は本文受信前だけ再試行します。逐次表示は、種類を 1 つも指定しないと 429 / 529 だけを再試行します。1 つでも指定すると、空欄の種類の一時障害（5xx・接続など）も `max_retries` まで再試行します（逐次表示全体の時間切れは `connection_error` を指定したときだけです）。拒否・恒久エラーは再試行しません。**Agent では合計回数（max_retries）だけが効きます。** 保存 API・YAML の `llm.connections` でも同じキーを指定でき、未指定の旧保存ファイルも読めます。
+
+![LLM input and retry controls](docs/images/settings-llm-controls.png)
 - **レート (`rpm` / `tpm`)**: 枠が空くまで待ってから送ります。ほかに使える切り替え先があるときは、5 秒を超える待ちなら切り替えます。無ければ空くまで待ちます（全部がレート待ちなら最も早く空く接続を待ちます）。待った時間は欄の時間予算と要求の timeout に数えません。1 要求の見積りだけで `tpm` を超える場合は、待たずにその送信を止め、必要な値を表示します（`tpm` を上げずに `--resume` しても進みません）。
 - **上限に達したとき**: 接続の上限なら切り替え先へ移り、検査の上限なら切り替えません（どちらも尽きれば `on_llm_exhausted` が働きます）。既定ペイロードと決定論の検査は続けます。LLM の結果が必要な単位は未完のまま残り、上限を上げて `--resume` すると実行します。レポートと実行結果の観測情報に、予算で未実施だった利用を出します。
 - **費用の上限と単価**: 費用の上限があるのに、使う可能性のある接続（切り替え先を含む）の `price` が無いと検査を始めません。loopback の Ollama は 0 として扱います。`price` の 0（無料）と未指定（不明）は区別します。
