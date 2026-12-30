@@ -9,10 +9,10 @@ import pytest
 
 from tests.test_phase_start_wiring import (  # noqa: F401  fixture
     TARGET, checkpoints, client, config, finish, interrupted_source, opened, output, post, server,
-    start_body,
+    resume_body, start_body, stopped_in_prepare,
 )
-from wscan import checkpoint as cp, phase_contract as pc, phase_depth, phase_gate
-from wscan.engine import ScanEngine
+from wscan import checkpoint as cp, output_masks, phase_contract as pc, phase_depth, phase_gate
+from wscan.engine import ScanEngine, _form_skip_ref, _skip_url_key
 from wscan.phase_settings import normalize_execution
 from wscan.scanners.base import BaseScanner
 
@@ -52,7 +52,7 @@ def approval(cfg):
     return normalize_execution(cfg).read_approval()
 
 
-def finished_source(server, output, *, limits=None, unknown=False):
+def finished_source(server, output, *, limits=None, unknown=False, skipped=None):
     """1 回読み終えて完了した Quick の検査。完了の印・検出・飛ばす指定を持つ。"""
     cfg = quick(limits)
     scan_id = post(server, start_body(cfg, read_approval=approval(cfg))).json()["scan_id"]
@@ -72,7 +72,7 @@ def finished_source(server, output, *, limits=None, unknown=False):
         assert owner.settle_action(lid, outcome=pc.WorkState.UNKNOWN)
     engine.checkpoint.completed_units.add("form::done")
     engine.checkpoint.payload_fingerprints = {"form::done": {"complete": True}}
-    engine._user_skips = {tuple(SKIPPED)}
+    engine._user_skips = {tuple(SKIPPED)} if skipped is None else skipped
     engine._save_checkpoint()
     engine._finish_phase_recording("done")
     owner.close()
@@ -145,6 +145,71 @@ def test_rerun_does_not_resend_unknown_work_and_says_so(opened, server, output, 
     engine = open_rerun(server)
     assert asyncio.run(phase_depth.run(engine)) is True
     assert reads == [TARGET] and "phase_unknown_outcome_skipped" in engine.wave_errors
+
+
+@pytest.mark.parametrize("phase", ["prepare", "discover"])
+@pytest.mark.parametrize("masked", [False, True], ids=["plain", "masked"])
+@pytest.mark.parametrize("kind", ["page", "url_param", "api", "form"])
+def test_rerun_keeps_saved_skips_effective_in_the_engine(opened, server, output, reads, phase, masked, kind):
+    """完了印を捨てても飛ばす指定は残す。伏せ字の登録が無い再実行でも実際の欄を照合する。"""
+    value = "dummy-private-segment" if masked else "public"
+
+    def url(segment):
+        return f"{TARGET}items/{segment}"
+
+    def form(segment):
+        return {"index": 0, "method": "POST", "action": url(segment),
+                "inputs": [{"name": "q", "type": "text"}]}
+
+    row = (_form_skip_ref(TARGET, form(value), "q") if kind == "form"
+           else (kind, _skip_url_key(url(value)), *(() if kind == "page" else ("q",))))
+    with output_masks.values_scope([value] if masked else []):
+        scan_id = finished_source(server, output, skipped={row})
+    source = output / scan_id
+    before = _digests(source)
+    if masked:
+        saved = (source / "checkpoint.json").read_text()
+        assert value not in saved and output_masks.MARK in saved
+    accepted = post(server, rerun_body(output, scan_id, phase))
+    assert accepted.status_code == 200, accepted.text
+    engine = open_rerun(server)
+    assert not engine.checkpoint.completed_units
+
+    def skipped(segment):
+        if kind == "form":
+            current = form(segment)
+            peers = [current] if segment == value else [form(value), {**current, "index": 1}]
+            return engine._form_field_skipped(TARGET, peers, peers[-1], "q")
+        lookup = "url_param" if kind == "page" else kind
+        return engine._is_user_skipped((lookup, _skip_url_key(url(segment)), "q"))
+
+    assert skipped(value)
+    # 保存後の伏せ字は曖昧な欄も保守的に飛ばす。フォームの送り先はすべて候補になる。
+    assert skipped("another") is masked
+    if kind == "form":
+        current = form(value)
+        assert not engine._form_field_skipped(TARGET, [current], current, "keep")
+    else:
+        assert not skipped("another/edit")
+    assert _digests(source) == before
+
+
+@pytest.mark.parametrize("phase", ["prepare", "discover"])
+def test_an_interrupted_resumable_source_can_be_redone(opened, server, output, phase):
+    scan_id = stopped_in_prepare(server, output)
+    endpoint = f"/api/v1/scans/{scan_id}/execution"
+    view = client(server).get(endpoint).json()["operator"]
+    assert view["resumable"] and phase in view["rerun_phases"]
+    before = _digests(output / scan_id)
+    accepted = post(server, rerun_body(output, scan_id, phase))
+    assert accepted.status_code == 200, accepted.text
+    engine = open_rerun(server)
+    assert engine.phase_owner.execution_state.phase.value == phase
+    assert _digests(output / scan_id) == before
+    # 新しい検査が同じ系譜の書き手になるので、元の検査からは再開できなくなる。
+    finish(server)
+    refused = post(server, resume_body(output, scan_id, "resume-original"))
+    assert (refused.status_code, refused.json()["reason_code"]) == (409, "stale_executable_source")
 
 
 @pytest.mark.parametrize("phase", ["explore", "validate", "finalize"])

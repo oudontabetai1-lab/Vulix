@@ -532,7 +532,8 @@ def test_rerun_fixes_the_range_shows_the_rest_and_sends_nothing_until_start():
     result = node(_START_PAGE + r"""
 const budget = (used) => ({ target_requests: { limit: 20, used }, active_seconds: { limit: 90, used: 1 },
   work_steps: { limit: 40, used: 2 }, concurrency: { limit: 1, used: 0 } });
-async function open(used) {
+async function open(used, language = 'ja') {
+  doc.documentElement.lang = language;
   const posted = [];
   global.fetch = async (url, init) => {
     if (init?.method === 'POST') {
@@ -557,13 +558,15 @@ async function open(used) {
   state.sent = posted.slice(1).map((b) => [b.start_intent.kind, b.start_intent.rerun_phase, b.start_intent.source.revision]);
   return state;
 }
-(async () => { console.log(JSON.stringify([await open(5), await open(20)])); process.exit(0); })();
+(async () => { console.log(JSON.stringify([await open(5), await open(20), await open(5, 'en')])); process.exit(0); })();
 """)
-    ready, exhausted = result
+    ready, exhausted, english = result
     assert ready["posted"] == 0 and ready["active"] and ready["blocked"]  # 承認するまで始められない
     assert ready["fixed"] == [["quick", True], ["discover", True], ["discover", True]]
     assert ready["limitsLocked"]
     assert "要求数 15" in ready["summary"] and "承認" in ready["summary"]
+    assert "元の検査からは再開できなくなります（記録と結果は残ります）" in ready["summary"]
+    assert "the original scan can no longer be resumed (its records and results are kept)" in english["summary"]
     assert ready["sent"] == [["phase_rerun", "discover", 7]]
     assert exhausted["blocked"] and "使い切" in exhausted["status"] and exhausted["sent"] == []
 

@@ -277,8 +277,8 @@
       summary.replaceChildren(...[say(`対象: ${payload.url || '未入力'}`, `Target: ${payload.url || 'not set'}`), resend,
         say(`残りの上限: ${left}`, `Remaining: ${left}`),
         finite ? say(`必要な承認: 下の読み取り先の承認。${gates}`, `Approval needed: the read list below. ${gates}`) : gates,
-        say('前の検査の記録・レポート・検出は変えません。結果は新しい検査に保存します。使った上限は引き継ぎ、前の検査の完了の印では飛ばしません（飛ばすと指定した欄は飛ばします）。',
-          'The earlier scan is not changed; results are saved as a new scan. Used budget carries over, finished marks do not (skipped fields stay skipped).')]
+        say('前の検査の記録・レポート・検出は変えません。結果は新しい検査に保存します。使った上限は引き継ぎ、前の検査の完了の印では飛ばしません（飛ばすと指定した欄は飛ばします）。やり直すと、元の検査からは再開できなくなります（記録と結果は残ります）。',
+          'The earlier scan is not changed; results are saved as a new scan. Used budget carries over, finished marks do not (skipped fields stay skipped). Once you redo it, the original scan can no longer be resumed (its records and results are kept).')]
         .map((text) => el(doc, 'li', { text })));
     }
 
