@@ -5,6 +5,8 @@
 """
 import asyncio
 import collections
+import contextlib
+import itertools
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -1144,15 +1146,12 @@ def user_row(kind, value):
             "form": _form_skip_ref(LIST, user_form(value), "q")}[kind]
 
 
-@pytest.mark.parametrize("kind", ["page", "url_param", "api", "form"])
+@pytest.mark.parametrize("kind", ["page", "url_param", "api"])
 def test_a_masked_skip_spreads_only_after_resume_and_only_within_one_segment(tmp_path, kind):
     """同じ実行では伏せた形の一致だけ。読み込んだ指定は、伏せた所を区切りをまたがない値と読む。"""
     values = (HIDE_A, "x/edit", "other")
-    forms = [user_form(value, index) for index, value in enumerate(values)]
 
     def skipped(engine):
-        if kind == "form":
-            return [engine._form_field_skipped(LIST, forms, form, "q") for form in forms]
         looked_up = "url_param" if kind == "page" else kind
         return [engine._is_user_skipped((looked_up, _skip_url_key(users(value)), "q")) for value in values]
 
@@ -1163,10 +1162,7 @@ def test_a_masked_skip_spreads_only_after_resume_and_only_within_one_segment(tmp
         engine._save_checkpoint()
         engine = make_engine(tmp_path, resume=True, review=False)
         assert skipped(engine) == [True, False, True]
-        if kind == "form":
-            engine._note_user_skip(LIST, "q", "form", 2)
-        else:
-            engine._note_user_skip(users("other"), "q", "url_param")
+        engine._note_user_skip(users("other"), "q", "url_param")
         assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"
 
 
@@ -1217,24 +1213,61 @@ def test_skips_follow_a_secret_also_registered_for_redaction(tmp_path, kind, sec
     engine._save_checkpoint()
     with url_scope.secret_scope(), output_masks.values_scope([secret] if masked else []):
         url_scope.register_secret_values([("test_value", secret)])
-        assert skipped(engine) == [True, False]   # 実行の途中で登録が増えた
+        expected = [True, kind == "form"]   # 伏せた送り先のフォームは、同じ欄名をまとめて飛ばす
+        assert skipped(engine) == expected   # 実行の途中で登録が増えた
         for _ in range(2):   # 再開し、保存し直しても伏せ字は入れ子にならない
             engine = make_engine(tmp_path, resume=True, review=False)
-            assert skipped(engine) == [True, False]
+            assert skipped(engine) == expected
             assert engine._user_skips == {user_row(kind, secret)}
             engine._save_checkpoint()
 
 
-@pytest.mark.parametrize("save, resume, sibling", [
-    ([HIDE_A], [HIDE_A], "other"), ([HIDE_A], [], "other"), ([HIDE_A, HIDE_B], [HIDE_A, HIDE_B], HIDE_B)])
-def test_a_sibling_with_the_old_content_does_not_take_over_a_masked_form_skip(tmp_path, save, resume, sibling):
-    """止めたフォームの中身が変わり、隣が元の中身でも、止めたフォームは外さない。"""
+def nested_form(value, path="item?i=0", name="q", **extra):
+    return {"method": "POST", "action": f"{users(value)}/{path}", "inputs": [{"name": name, "type": "text"}], **extra}
+
+
+@contextlib.contextmanager
+def saved_then(tmp_path, save, resume, form):
+    """*form* を飛ばして保存し、*resume* の登録で再開した engine と登録の範囲（None なら同じ実行のまま）。"""
     with output_masks.values_scope(save):
         engine = make_engine(tmp_path, review=False)
-        engine._user_skips = {user_row("form", HIDE_A)}
+        engine._user_skips = {_form_skip_ref(LIST, form, "q")}
         engine._save_checkpoint()
+        if resume is None:
+            yield engine
+            return
     url_scope.clear_secret_values()
-    forms = [{**user_form(HIDE_A), "labels": "changed"}, user_form(sibling, 1)]
     with output_masks.values_scope(resume):
-        engine = make_engine(tmp_path, resume=True, review=False)
-        assert [engine._form_field_skipped(LIST, forms, form, "q") for form in forms] == [True, True]
+        yield make_engine(tmp_path, resume=True, review=False)
+
+
+@pytest.mark.parametrize("save, resume", [
+    ([HIDE_A], None), ([HIDE_A], [HIDE_A]), ([HIDE_A], []), ([HIDE_A], [HIDE_B]), ([], [HIDE_A]),
+    ([HIDE_A, HIDE_B], None), ([HIDE_A, HIDE_B], [HIDE_A, HIDE_B])])
+def test_a_masked_destination_never_releases_the_chosen_field(tmp_path, save, resume):
+    """止めたフォームの送り先・中身・並びと隣のフォームをどう変えても、止めた欄は飛ぶ。"""
+    paths, contents = ["item?i=0", "item?i=1", "item/1", "v2/item"], [{}, {"labels": "changed"}]
+    chosen = [nested_form(HIDE_A, path, **extra) for path, extra in itertools.product(paths, contents)]
+    chosen.append({**nested_form(HIDE_A), "action": "http://fixture.test/moved"})   # 秘密の無い送り先へ移った
+    siblings = [None] + [nested_form(value, path, **extra) for value, path, extra
+                         in itertools.product([HIDE_B, "x/y", "other"], paths, contents)]
+    with saved_then(tmp_path, save, resume, nested_form(HIDE_A)) as engine:
+        for form, sibling, first in itertools.product(chosen, siblings, (True, False)):
+            forms = [form] if sibling is None else [form, sibling] if first else [sibling, form]
+            assert engine._form_field_skipped(LIST, forms, form, "q"), (form, sibling, first)
+
+
+@pytest.mark.parametrize("resume", [None, [HIDE_A], []])
+def test_a_masked_destination_keeps_to_its_page_field_and_method(tmp_path, resume):
+    with saved_then(tmp_path, [HIDE_A], resume, nested_form(HIDE_A)) as engine:
+        other = nested_form("other", name="r")
+        both = {**nested_form("other"), "inputs": [{"name": "q", "type": "text"}, {"name": "r", "type": "text"}]}
+        get = {**nested_form(HIDE_A), "method": "GET"}
+        assert not engine._form_field_skipped(LIST, [other], other, "r")
+        assert not engine._form_field_skipped(LIST, [both], both, "r")
+        assert not engine._form_field_skipped(LIST, [get], get, "q")
+        assert not engine._form_field_skipped(f"{LIST}/next", [both], both, "q")
+        assert engine._form_field_skipped(LIST, [both], both, "q")
+        assert [reason for _, reason in _match_form_skips(engine._user_skips, LIST, [both], both, "q")] == ["ambiguous"]
+        engine._note_user_skip(LIST, "q", "form", 0)
+        assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"

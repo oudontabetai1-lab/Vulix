@@ -549,7 +549,8 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str, 
     ページのどこにも無ければ、数字だけ違う送り先も加える（位置で番号が付く場合）。元の path の
     ものが無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
     （止めたフォームへ送らないことを優先する）。利用者が「検査してよい」とした欄には、完全に一致する
-    指定だけを当てる。*loaded*（checkpoint から読んだ伏せ字入りの指定）は、伏せた所を任意の文字列と読む。
+    指定だけを当てる。指定の送り先が伏せ字を含むときは送り先と中身から推測せず、この欄を持つ同じ method の
+    フォームすべて。*loaded*（checkpoint から読んだ伏せ字入りの指定）は、ページと欄名の伏せた所を任意の文字列と読む。
     """
     ref = _form_skip_ref(page_url, form, name)
     pairs = [(peer, other) for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
@@ -565,21 +566,18 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str, 
             continue
         wild = saved in loaded
 
-        def same(i, current):
-            return saved[i] == current or (wild and _covers(saved[i], current, url=i != 5))
+        def same(i):
+            return saved[i] == ref[i] or (wild and _covers(saved[i], ref[i], url=i == 1))
 
-        if not (same(1, ref[1]) and same(5, ref[5])):
+        if not (same(1) and same(5)):
             continue
-        hit = [p for p in peers if p[4] == saved[4] and same(3, p[3])]
-        if _masked_skip(saved):
-            # 伏せた形では隣を止めた本人と取り違える。同じ伏せた送り先は中身が違っても含め、
-            # 指定そのままのフォームが無ければ片方の一致もすべて含める。
-            hit = [p for p in peers if p in hit or p[3] == saved[3]
-                   or (saved not in peers and (p[4] == saved[4] or same(3, p[3])))]
+        masked = _masked_skip((saved[3],))
+        # 伏せた送り先は別のフォームと見分けられない
+        hit = peers if masked else [p for p in peers if p[3:5] == saved[3:5]]
         if not hit:
-            hit = [p for p in peers if p[4] == saved[4] or same(3, p[3])]
+            hit = [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
             if hit and not any(p[4] == saved[4] for p in peers):
-                # 伏せた送り先は番号が消えるので、伏せる前の形でも比べる
+                # 今の送り先が伏せられると番号が消えるので、伏せる前の形でも比べる
                 hit += [p for p, other in pairs if any(_digits_only_differ(url, saved[3]) for url in (
                     p[3], _live_url_key(urljoin(page_url, other.get("action") or page_url))))]
             near = [p for p in peers if path(p[3]) == path(saved[3])]
@@ -588,7 +586,7 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str, 
             hit = hit or peers
         allow = ("allow", *ref, saved[3], saved[4])
         if ref in hit and (saved == ref or allow not in skips or _masked_skip(saved) or _masked_skip(allow)):
-            reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
+            reason = "ambiguous" if masked or len(hit) > 1 else "" if hit[0] == saved else "changed"
             matches.append((saved, reason))
     return matches
 
