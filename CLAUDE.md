@@ -203,6 +203,12 @@ process が落ちた検査は、commit lock の内側で writer lock を実際�
 lock は head を書いた owner と同じ file（保存ごとに inode を記録）でなければ断る（出力先のコピー・復元後は続けられない）。
 権限の記録と head pointer のシステム生成の欄（ID・digest・列挙値）は伏せず、全文置換も当てない
 （`phase_runtime._STRUCTURAL_KEYS`。execution に欄を足すときはここを確かめる）。
+フェーズからのやり直し（`phase_rerun`）は準備・巡回だけ（`phase_depth.RERUN_PHASES`）。巡回結果と計画の本文を
+保存していないので、攻撃・検証は `continuation_artifact_unavailable`。完了した検査も元にでき、関門は通常の
+再開と同じ。使用数・結果不明の作業・利用者が飛ばした欄は引き継ぎ、完了の印と検出は引き継がない（元の検査は
+書き換えない）。画面は `/resume?rerun=1` で設定を戻し、利用者が開始ボタンを押すまで何も送らない。開始
+フェーズより前の「確認する」「区切りで止める」は断り、権限付きで終点が巡回の検査は認証前のログイン画面の
+攻撃を省いてログインと巡回を行う。
 
 一時停止・区切り停止・取消は同じ run / owner なら古い revision でも現在の状態に適用する（未来の revision は拒否）。
 他の操作は完全一致を求め、同じ command ID の再送は先に照合する。一時停止は中止ではない（`AbortScan` を投げず fence で待つ）。要求は保留せず**送る前に断り**（`PhaseInterrupted`）、

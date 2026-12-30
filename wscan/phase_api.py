@@ -128,8 +128,11 @@ def resumable(state) -> bool:
     """保存済みの状態から、型付きの続きを始められる区切りがあるか（送信前の検査は開始の時に行う）。"""
     intent = SimpleNamespace(kind=pc.StartIntentKind.CHECKPOINT_RESUME, execution=state.spec, rerun_phase=None)
     return bool(state.status != pc.Status.COMPLETED and phase_depth.restart_available(state, intent)
-                and state.artifact_refs
-                and all(a.policy_revision != "policy-v1" for a in state.artifact_refs))
+                and _reached_engine(state))
+
+
+def _reached_engine(state) -> bool:
+    return bool(state.artifact_refs) and all(a.policy_revision != "policy-v1" for a in state.artifact_refs)
 
 
 def operator_view(state, owner=None, pages: int | None = None) -> dict:
@@ -165,6 +168,7 @@ def operator_view(state, owner=None, pages: int | None = None) -> dict:
                    for key in dict.fromkeys((*_DIMENSIONS, *budget.limits, *budget.used))},
         "confirmation": confirmation, "commands": _commands(owner, state) if owner else [],
         "resumable": resumable(state),
+        "rerun_phases": [p.value for p in phase_depth.RERUN_PHASES] if _reached_engine(state) else [],
         "source": {"scan_id": state.identity.scan_id, "run_id": state.identity.run_id,
                    "revision": state.revision, "phase_visit_id": state.phase_visit_id}}
 

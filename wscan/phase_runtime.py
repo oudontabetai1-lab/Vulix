@@ -2666,12 +2666,15 @@ class PhaseRunOwner:
                 new_visits, new_transitions = reconciled_visits_res
 
                 # Inherit cumulative budget, completed work refs, and unknown work refs ONCE from latest head.
+                # やり直し（phase_rerun）は完了の印を引き継がない（済みとして黙って飛ばさない）。
+                rerun = validated.kind == pc.StartIntentKind.PHASE_RERUN
                 head_budget = elig.inherited_budget or head_state.budget_ref
                 used, reserved = dict(head_budget.used), dict(head_budget.reserved)
                 # 並行数は現在値。送ったか不明な予約（reserved）は戻さない。
                 used["concurrency"] = reserved["concurrency"] = 0
                 inherited_budget = replace(head_budget, used=used, reserved=reserved, as_of_revision=1)
-                inherited_work_refs = tuple(head_state.work_refs)
+                inherited_work_refs = tuple(w for w in head_state.work_refs
+                                            if not (rerun and w.state == pc.WorkState.COMPLETE))
                 inherited_artifacts = tuple(elig.reused_artifact_refs or head_state.artifact_refs)
                 next_plan_rev = head_state.plan_revision + 1
                 coverage = _compute_initial_coverage(
@@ -2721,7 +2724,7 @@ class PhaseRunOwner:
                         phase_visit_id=next_visit_id,
                         pending_work_ref_ids=(
                             head_state.resume_cursor.pending_work_ref_ids
-                            if head_state.resume_cursor is not None
+                            if head_state.resume_cursor is not None and not rerun
                             else ()
                         ),
                     ),
@@ -2737,14 +2740,18 @@ class PhaseRunOwner:
                 )
 
                 # Carry forward canonical checkpoint state (including frozen V1 test_values!) from head.
-                dest_cp = cp.CheckpointState.from_dict(copy.deepcopy(head_cp.to_dict()))
+                # やり直しは使用数・飛ばす指定・正常値だけを持ち越し、進捗と検出は新しい検査で作る。
+                dest_cp = (cp.CheckpointState(user_skipped=copy.deepcopy(head_cp.user_skipped),
+                                              llm_usage=copy.deepcopy(head_cp.llm_usage))
+                           if rerun else cp.CheckpointState.from_dict(copy.deepcopy(head_cp.to_dict())))
                 dest_cp.target_url = output_masks.mask(target_url)
                 dest_cp.checks = list(checks)
                 if test_value_runtime is not None and hasattr(test_value_runtime, "snapshot"):
                     dest_cp.test_values = test_value_runtime.snapshot()
                 elif head_cp.test_values is not None:
                     dest_cp.test_values = copy.deepcopy(head_cp.test_values)
-                dest_adapter = copy.deepcopy(head_cp.adapter_state) if isinstance(head_cp.adapter_state, dict) else {}
+                dest_adapter = (copy.deepcopy(head_cp.adapter_state)
+                                if not rerun and isinstance(head_cp.adapter_state, dict) else {})
 
                 owner = cls(
                     output_base=base,

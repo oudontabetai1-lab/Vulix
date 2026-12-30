@@ -8257,6 +8257,8 @@ class ScanEngine:
         if phase_gate.engine_owner(self) is not None:
             # capture は Discover、送信を伴う検査の直前が最初の出口。
             from .phase_contract import BoundaryAction, Phase
+            if self.phase_owner.execution_state.spec.end_phase == Phase.DISCOVER:
+                return  # ここで区切りを渡すと終点に達し、ログインと巡回もせずに終わる。
             if (self.interactive_crawl_review or self.phase_owner.execution_state.spec.boundary_for(Phase.DISCOVER)
                     == BoundaryAction.CONFIRM):
                 if self.monitor:

@@ -452,6 +452,7 @@ tests/test_phase_runtime_loopback.py::test_stale_in_memory_owner_cannot_bypass_o
 tests/test_agent_real_page_e2e.py # starts a loopback HTTP server and a real browser-use BrowserSession; skipped without browser-use; run in the related Agent suite
 tests/test_feature_manifest.py::test_requirement_names_handle_extras_and_spelling # requirement fixture contains uvicorn[standard] text and is conservatively classified server/app
 tests/test_phase_start_wiring_e2e.py # WSCAN_E2E=1 opt-in real serve execution loop, loopback HTTP target and Chromium; focused local acceptance
+tests/test_phase_rerun_e2e.py # WSCAN_E2E=1 opt-in real serve, screen and Chromium against a loopback HTTP target; focused local acceptance
 tests/test_phase_send_boundary.py::test_an_unapproved_destination_does_not_get_through_the_relay # starts loopback asyncio TCP server and local relay (SERVER_PATTERN -> server/app in ci_test_selection)
 tests/test_phase_crash_recovery.py::test_crashed_run_does_not_resend_to_a_loopback_receiver # starts a loopback HTTP receiver to count requests after a killed process is continued; run in focused phase runtime integration checks
 tests/test_phase_controls_screen_e2e.py # WSCAN_E2E=1 opt-in real serve loop, real engine, loopback HTTP target and Chromium driving the dashboard; focused local acceptance

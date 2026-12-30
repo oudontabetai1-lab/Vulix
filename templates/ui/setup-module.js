@@ -2459,6 +2459,7 @@
     const transfer = global.VulixConfigTransfer?.create({
       document: doc, root, schema, api: options.api, setup: setupExport,
       getMode: () => currentMode, applyMode: (mode) => applyMode(mode),
+      onResume: () => execution?.refresh(),
     });
     if (transfer) header.insertBefore(transfer.element, urlRow.nextSibling);
 
@@ -4246,9 +4247,11 @@
           const payload = buildScanPayload(currentMode, { document: doc });
           return transfer ? transfer.decorate(payload) : payload;
         },
+        getRerun: () => transfer?.rerunPhase?.() || '',
         onChange: () => syncStartButtonState(),
         onAccepted: (scanId) => {
           transfer?.scanAccepted();
+          execution.refresh(); // やり直しの固定を解く
           clearStartError();
           navigateOnAccepted(`#/monitor?scan=${encodeURIComponent(scanId)}`, scanId);
         },

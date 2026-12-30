@@ -509,3 +509,69 @@ def test_screen_code_keeps_ids_out_of_storage_and_markup():
         assert forbidden not in source
     for page in ("templates/app.html", "templates/dashboard.html"):
         assert "/ui/phase-controls-module.js" in (ROOT / page).read_text(encoding="utf-8")
+
+
+# ── フェーズからのやり直し ───────────────────────────────
+
+
+def test_rerun_is_offered_only_for_finished_or_stored_runs():
+    result = node(_FAKE_PAGE + r"""
+const panel = m.createMonitorPanel(doc, () => 's');
+const view = (extra) => ({ identity: { scan_id: 's', run_id: 'r' }, live: true, depth: 'full', status: 'running',
+  boundaries: {}, visits: {}, budget: {}, commands: [], confirmation: null, rerun_phases: ['prepare', 'discover'], ...extra });
+const box = find(panel.element, 'phaseRerun');
+const shown = [view({}), view({ status: 'partial' }), view({ live: false }), view({ status: 'partial', rerun_phases: [] })]
+  .map((v) => { panel.show(v); return !box.hidden; });
+panel.show(view({ status: 'completed' }));
+console.log(JSON.stringify([shown, find(panel.element, 'phaseRerun-discover').attrs.href]));
+""")
+    assert result == [[False, True, True, False], "/app#/setup?resume=s&rerun=discover"]
+
+
+def test_rerun_fixes_the_range_shows_the_rest_and_sends_nothing_until_start():
+    result = node(_START_PAGE + r"""
+const budget = (used) => ({ target_requests: { limit: 20, used }, active_seconds: { limit: 90, used: 1 },
+  work_steps: { limit: 40, used: 2 }, concurrency: { limit: 1, used: 0 } });
+async function open(used) {
+  const posted = [];
+  global.fetch = async (url, init) => {
+    if (init?.method === 'POST') {
+      posted.push(JSON.parse(init.body));
+      return reply(200, url.endsWith('/check') ? { read_targets: ['u'], read_approval: 't' } : { scan_id: 'n' });
+    }
+    return reply(200, { operator: { depth: 'quick', resumable: false, rerun_phases: ['prepare', 'discover'],
+      budget: budget(used), source: { scan_id: 'old', run_id: 'r', revision: 7, phase_visit_id: 'v' } } });
+  };
+  const payload = { url: 'http://127.0.0.1/', checks: ['security_headers'], llm: 'none', resume_scan_id: 'old' };
+  const sec = m.createStartSection({ document: doc, capability, getPayload: () => payload, onChange() {},
+    onAccepted() {}, getRerun: () => 'discover' });
+  const at = (id) => find(sec.element, id);
+  sec.refresh(); await tick();
+  const state = { posted: posted.length, active: sec.active(), blocked: sec.blocked(),
+    fixed: ['cfgExecDepth', 'cfgExecStart', 'cfgExecEnd'].map((id) => [at(id).value, at(id).disabled]),
+    limitsLocked: at('cfgExecMax-target_requests').disabled,
+    summary: at('cfgExecSummary').children.map((n) => n.textContent).join('\n'), status: at('cfgExecStatus').textContent };
+  at('cfgExecPreview').click(); await tick();
+  at('cfgExecApprove').checked = true; sec.refresh();
+  await sec.submit(); await tick();
+  state.sent = posted.slice(1).map((b) => [b.start_intent.kind, b.start_intent.rerun_phase, b.start_intent.source.revision]);
+  return state;
+}
+(async () => { console.log(JSON.stringify([await open(5), await open(20)])); process.exit(0); })();
+""")
+    ready, exhausted = result
+    assert ready["posted"] == 0 and ready["active"] and ready["blocked"]  # 承認するまで始められない
+    assert ready["fixed"] == [["quick", True], ["discover", True], ["discover", True]]
+    assert ready["limitsLocked"]
+    assert "要求数 15" in ready["summary"] and "承認" in ready["summary"]
+    assert ready["sent"] == [["phase_rerun", "discover", 7]]
+    assert exhausted["blocked"] and "使い切" in exhausted["status"] and exhausted["sent"] == []
+
+
+@pytest.mark.parametrize("after,action", [("prepare", "confirm"), ("prepare", "stop")])
+def test_boundaries_before_the_rerun_phase_are_refused(after, action):
+    config = settings(**{action: [after]})
+    config["execution"].update(start_phase="discover", end_phase="discover")
+    refused = normalize_execution(config)
+    assert refused.reason_code == "confirm_boundary_unsupported"
+    assert refused.details["field"] == f"boundaries.{after}"

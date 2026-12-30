@@ -89,7 +89,10 @@ async def _observe_seed_once(engine, owner, url: str):
                                   side_effect_class=pc.SideEffectClass.OBSERVATION_ONLY),
         persist_intent=True, reject_completed=True)
     if not decision.allowed:
-        if decision.reason_code in ("work_already_completed", "unknown_outcome_blocks_auto_replay"):
+        if decision.reason_code == "unknown_outcome_blocks_auto_replay":
+            engine.wave_errors.append("phase_unknown_outcome_skipped")  # 黙って飛ばさない
+            return None
+        if decision.reason_code == "work_already_completed":
             return None
         raise AbortScan(f"Seed blocked: {decision.reason_code}")
     scanner = engine.scanners.get("security_headers") or SecurityHeadersScanner(engine)
@@ -157,11 +160,15 @@ async def run(engine) -> bool:
                 engine.wave_errors.append("phase_read_unobserved")
 
 
+# checkpoint は crawl/plan の本文を持たないので、続き・やり直しを始められるのはこの 2 つだけ。
+RERUN_PHASES = (pc.Phase.PREPARE, pc.Phase.DISCOVER)
+
+
 def restart_available(state, intent: pc.StartIntent) -> bool:
     """checkpoint は crawl/plan の本文を持たない。前の送信を再実行して補わない。"""
     next_phase = (intent.rerun_phase if intent.kind == pc.StartIntentKind.PHASE_RERUN
                   else state.resume_cursor.phase if state.resume_cursor is not None else intent.execution.start_phase)
-    restartable = (pc.Phase.PREPARE, pc.Phase.DISCOVER)
+    restartable = RERUN_PHASES
     bounded_restart = (state.phase == pc.Phase.FINALIZE and state.spec.depth != pc.Depth.FULL
                        and intent.execution.depth != pc.Depth.FULL)
     return next_phase in restartable and (
@@ -205,7 +212,7 @@ def open_continuation(engine, intent: pc.StartIntent, read_plan: ReadPlan | None
         new_scan_dir=engine.output_dir, target_url=engine.target_url, checks=engine.checks,
         intent=intent, policy_current=current, capabilities=caps, controller=engine.controller,
         test_value_runtime=engine.test_value_runtime,
-        supported_resume_phases=frozenset({pc.Phase.PREPARE, pc.Phase.DISCOVER}))
+        supported_resume_phases=frozenset(RERUN_PHASES))
     if owner is None:
         raise phase_gate.PhaseUnsupported([receipt.reason_code])
     if read_plan is not None:

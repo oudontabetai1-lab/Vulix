@@ -93,6 +93,9 @@ def _unhonored_confirm(config: Mapping, spec: pc.ExecutionSpec) -> str:
     stopped_after = min((pc.PHASE_INDEX[r.after] for r in spec.boundaries
                          if r.action == pc.BoundaryAction.STOP), default=end)
     for rule in spec.boundaries:
+        # 開始フェーズより前の区切りは通らない（フェーズからのやり直し）。
+        if rule.action != pc.BoundaryAction.AUTO and pc.PHASE_INDEX[rule.after] < pc.PHASE_INDEX[spec.start_phase]:
+            return f"boundaries.{rule.after.value}"
         if rule.action == pc.BoundaryAction.CONFIRM and (
                 rule.after not in confirm_phases(spec.depth, spec.end_phase)
                 or pc.PHASE_INDEX[rule.after] > stopped_after):

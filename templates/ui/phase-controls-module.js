@@ -64,6 +64,8 @@
     'continue_with_depth:full': ['全網羅で深く続ける', 'Continue as Full'],
   };
   const LIMITS = ['target_requests', 'active_seconds', 'work_steps', 'concurrency'];
+  const RERUN_PHASES = ['prepare', 'discover'];
+  const TERMINAL = ['completed', 'partial', 'canceled', 'failed'];
   // 送信を減らす操作だけは、実行中に revision が進んで断られたら取り直して送り直す。
   const LEGACY = ['interventionBar', 'crawlReviewOverlay', 'planModalOverlay', 'manualPayloadPanel'];
 
@@ -133,7 +135,7 @@
 
   /** 深さ・状態・止まった理由。書き手のいない未終了の記録は、実行中と見せない。 */
   function statusText(view, en) {
-    const gone = !view.live && !['completed', 'partial', 'canceled', 'failed'].includes(view.status);
+    const gone = !view.live && !TERMINAL.includes(view.status);
     const state = gone ? (en ? `Not running (last recorded: ${label(view.status, en)})` : `実行していません（最後の記録: ${label(view.status, en)}）`) : label(view.status, en);
     const cause = view.cause ? `（${label(view.cause, en)}）` : '';
     const why = view.reason_code ? ` — ${label(view.reason_code, en)}${cause}` : '';
@@ -179,19 +181,24 @@
 .phase-box button:disabled{opacity:.55;cursor:default}
 .phase-box ul{margin:4px 0;padding-left:20px}
 .phase-box [aria-current=step]{font-weight:700;color:var(--accent)}
+.phase-box a{color:var(--accent)}
 .phase-confirm{border:2px solid var(--accent);border-radius:8px;padding:8px 10px;margin:6px 0}
 .phase-monitor{margin:6px 10px;max-height:45vh;overflow:auto;flex-shrink:0}
 .phase-sr{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 `;
 
   // ─── Setup: 深さ・フェーズ・上限・読み取り先の承認 ──────────────────
-  function createStartSection({ document: doc, capability, getPayload, onChange, onAccepted }) {
+  function createStartSection({ document: doc, capability, getPayload, onChange, onAccepted, getRerun = () => '' }) {
     const en = english(doc);
     const say = (ja, e) => (en ? e : ja);
     let approval = null; // { key, token }
     let pending = null; // 応答不明の開始要求 { key, body }
     let busy = false;
     let shown = ''; // 欄の状態が変わらない再描画で、サーバーの拒否理由を消さない。
+    let mode = ''; // やり直すフェーズ（空なら新規か続き）
+    let entered = ''; // mode と元の検査の組
+    let origin = null; // やり直しの元の検査の投影
+    let originError = '';
 
     const select = (id, values, initial) => {
       const node = el(doc, 'select', { id }, ...values.map(([value, text]) => el(doc, 'option', { value, text })));
@@ -229,6 +236,10 @@
     const config = () => withExecution(capability, form(), getPayload());
 
     function reason() {
+      if (mode && !origin) return originError || say('元の検査の記録を読み込んでいます。', 'Loading the source scan.');
+      if (mode && Object.entries(origin.budget).some(([k, b]) => k !== 'concurrency' && b.limit != null && b.used >= b.limit)) {
+        return say('上限を使い切っているため、やり直せません。', 'The limit is used up, so this scan cannot be redone.');
+      }
       if (!depth.value) return '';
       const current = config();
       const blocked = blockReason(capability, form(), current, en);
@@ -253,11 +264,52 @@
       const bounds = LIMITS.map((k) => `${label(k, en)} ${current.limits[k] || say('上限なし', 'unlimited')}`).join(' / ');
       summary.replaceChildren(...[say(`対象: ${payload.url || '未入力'}`, `Target: ${payload.url || 'not set'}`), skipped, say(`上限: ${bounds}`, `Limits: ${bounds}`), gates]
         .map((text) => el(doc, 'li', { text })));
+      if (!mode || !origin) return;
+      const resend = mode === 'prepare' ? say('準備の区切りだけをやり直します。対象へは何も送りません。', 'Only Prepare is redone. Nothing is sent to the target.')
+        : finite ? say('巡回だけをやり直します。承認した読み取り先を GET で送り直し、応答ヘッダを検査します。', 'Only Discover is redone: the approved URLs are read with GET again and their headers checked.')
+          : say('巡回だけをやり直します（ログイン URL があればログインも行います）。攻撃と検証は行いません。', 'Only Discover is redone (with login if a login URL is set). No attacks or validation.');
+      const left = LIMITS.map((k) => {
+        const b = origin.budget[k] || {};
+        const rest = b.limit == null ? say('上限なし', 'unlimited') : b.used == null ? say('不明', 'unknown')
+          : k === 'concurrency' ? known(b.limit) : known(Math.max(0, b.limit - b.used));
+        return `${label(k, en)} ${rest}`;
+      }).join(' / ');
+      summary.replaceChildren(...[say(`対象: ${payload.url || '未入力'}`, `Target: ${payload.url || 'not set'}`), resend,
+        say(`残りの上限: ${left}`, `Remaining: ${left}`),
+        finite ? say(`必要な承認: 下の読み取り先の承認。${gates}`, `Approval needed: the read list below. ${gates}`) : gates,
+        say('前の検査の記録・レポート・検出は変えません。結果は新しい検査に保存します。使った上限は引き継ぎ、前の検査の完了の印では飛ばしません（飛ばすと指定した欄は飛ばします）。',
+          'The earlier scan is not changed; results are saved as a new scan. Used budget carries over, finished marks do not (skipped fields stay skipped).')]
+        .map((text) => el(doc, 'li', { text })));
+    }
+
+    /** やり直しの指定が変わったら、範囲を固定して元の記録を読む。始めるのは開始ボタンだけ。 */
+    function enterRerun(next) {
+      mode = next;
+      origin = approval = pending = null;
+      originError = '';
+      agree.checked = false;
+      targets.replaceChildren();
+      start.value = mode || 'prepare';
+      end.value = mode || 'finalize';
+      depth.value = '';
+      for (const [phase, node] of Object.entries(boundaries)) {
+        if (mode && phase !== mode) node.value = 'auto';
+        node.disabled = Boolean(mode) && phase !== mode;
+      }
+      depth.disabled = start.disabled = end.disabled = Boolean(mode);
+      for (const node of Object.values(limits)) node.disabled = Boolean(mode);  // 上限は元の検査から引き継ぐ
+      if (mode) loadSource().then((loaded) => { originError = loaded.error || ''; refresh(); });
     }
 
     function refresh() {
+      const rerun = getRerun();
+      const wanted = rerun && `${rerun}:${getPayload().resume_scan_id}`;
+      if (wanted !== entered) {
+        entered = wanted;
+        enterRerun(rerun);
+      }
       const finite = Boolean(depth.value) && depth.value !== 'full';
-      body.hidden = !depth.value;
+      body.hidden = !(depth.value || mode);
       boundaryBox.hidden = false;
       for (const [phase, node] of Object.entries(boundaries)) {
         for (const option of node.children) {
@@ -273,7 +325,7 @@
       preview.hidden = !finite;
       targets.hidden = agreeRow.hidden = !(finite && approval);
       if (depth.value) renderSummary();
-      const next = depth.value ? JSON.stringify([config(), reason()]) : '';
+      const next = depth.value || mode ? JSON.stringify([config(), reason()]) : '';
       if (next !== shown) {
         shown = next;
         setText(status, reason());
@@ -284,11 +336,15 @@
     /** 再開は元の検査の上限を引き継ぐ。続けられないなら理由を返す。 */
     async function loadSource() {
       const id = getPayload().resume_scan_id;
+      const rerun = mode;
       if (!id) return { source: null };
       const res = await request(`/api/v1/scans/${encodeURIComponent(id)}/execution`);
       const view = res.data.operator;
-      if (!view || !view.resumable) return { error: say('この検査は続きから始められません。', 'This scan cannot be continued.') };
+      if (rerun && !view?.rerun_phases?.includes(rerun)) return { error: say('この検査はフェーズからやり直せません。', 'This scan cannot be redone from a phase.') };
+      if (!rerun && !view?.resumable) return { error: say('この検査は続きから始められません。', 'This scan cannot be continued.') };
       for (const key of LIMITS) if (view.budget[key]?.limit != null) limits[key].value = String(view.budget[key].limit);
+      // 読み取りの方針は深さに結び付くので、やり直しは元の深さのまま。
+      if (rerun && rerun === mode && id === getPayload().resume_scan_id) { origin = view; depth.value = view.depth; }
       return { source: view.source };
     }
 
@@ -359,15 +415,15 @@
       const cancelled = () => { busy = false; onChange(); };
       const start = (confirmed) => {
         const id = newId();
-        const intent = { command_id: id, kind: loaded.source ? 'checkpoint_resume' : 'start', config: confirmed, execution: confirmed.execution,
-          ...(loaded.source ? { source: loaded.source } : {}) };
+        const intent = { command_id: id, kind: mode ? 'phase_rerun' : loaded.source ? 'checkpoint_resume' : 'start', config: confirmed, execution: confirmed.execution,
+          ...(mode ? { rerun_phase: mode } : {}), ...(loaded.source ? { source: loaded.source } : {}) };
         return send(key, { config: confirmed, command_id: id, start_intent: intent, ...(token ? { read_approval: token } : {}) });
       };
       if (!global.VulixConfirmRisk.checkScan(current, start, cancelled)) cancelled();
     }
 
     refresh();
-    return { element, refresh, submit, active: () => Boolean(depth.value), blocked: () => busy || Boolean(reason()) };
+    return { element, refresh, submit, active: () => Boolean(depth.value || mode), blocked: () => busy || Boolean(reason()) };
   }
 
   // ─── Monitor: 進捗・確認・操作 ───────────────────────────────
@@ -391,8 +447,15 @@
     const kinds = ['pause', 'resume', 'stop_at_safe_boundary', 'finish_current_phase_then_boundary', 'cancel', 'continue_with_depth:adaptive', 'continue_with_depth:full'];
     const buttons = Object.fromEntries(kinds.map((kind) => [kind, button(kind)]));
     const log = el(doc, 'ul', { id: 'phaseCommandLog', 'aria-live': 'polite' });
+    // 押しても始めない。範囲・残りの上限・承認を見せる開始画面へ移るだけ。
+    const rerunLinks = Object.fromEntries(RERUN_PHASES.map((phase) => [phase,
+      el(doc, 'a', { id: `phaseRerun-${phase}`, text: label(phase, en) })]));
+    const rerunBox = el(doc, 'div', { class: 'phase-row', id: 'phaseRerun', role: 'group', 'aria-label': say('フェーズからやり直す', 'Redo from a phase') },
+      el(doc, 'span', { text: say('このフェーズからやり直す（選んだフェーズだけを実行します）:', 'Redo from this phase (only that phase runs):') }),
+      ...Object.values(rerunLinks),
+      el(doc, 'span', { text: say('攻撃・検証は、巡回結果と計画を保存していないためやり直せません。', 'Explore and Validate cannot be redone because crawl results and plans are not stored.') }));
     const element = el(doc, 'section', { class: 'phase-box phase-monitor', id: 'phaseControlsPanel', 'aria-label': say('実行の進捗と操作', 'Execution progress and controls') },
-      el(doc, 'style', { text: STYLE }), status, phases, budget, announce, confirmBox, el(doc, 'div', { class: 'phase-row' }, ...Object.values(buttons)), log);
+      el(doc, 'style', { text: STYLE }), status, phases, budget, announce, confirmBox, el(doc, 'div', { class: 'phase-row' }, ...Object.values(buttons)), rerunBox, log);
     element.hidden = true;
 
     function toggleLegacy(authority) {
@@ -437,6 +500,13 @@
         setText(remaining, say(`期限まで ${c.remaining_seconds} 秒`, `${c.remaining_seconds}s left`));
       }
       for (const kind of kinds) buttons[kind].hidden = !view.commands.includes(kind);
+      const rerunnable = !view.live || TERMINAL.includes(view.status) ? view.rerun_phases || [] : [];
+      rerunBox.hidden = !rerunnable.length;
+      const app = element.ownerDocument?.defaultView?.location.pathname === '/app' ? '' : '/app';
+      for (const [phase, node] of Object.entries(rerunLinks)) {
+        node.hidden = !rerunnable.includes(phase);
+        node.setAttribute('href', `${app}#/setup?resume=${encodeURIComponent(view.identity.scan_id)}&rerun=${phase}`);
+      }
       renderLog();
     }
 

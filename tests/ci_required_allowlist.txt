@@ -309,4 +309,5 @@ tests/test_feature_manifest.py::test_base_requirements_exclude_opentelemetry_rel
 tests/test_phase_controls_ui.py # execution settings screen and read projection: capability declaration, server-allowed commands, confirmation facts, pure screen rules (tmp_path, TestClient and node only; no browser, network, server, or scan)
 tests/test_payload_catalog_selection.py # pure start-time selection snapshot and candidate merge contracts; no browser, network, server, or scan
 tests/test_unverified_catalog_findings.py # pure Finding certainty hold, checkpoint round trip and HTML/SARIF display for unverified catalog values; no browser, network, server, or scan
+tests/test_phase_rerun.py # redo from a chosen phase: source bytes unchanged, no resend of unknown work, budget and approval refusals (tmp_path and TestClient; no browser, network or scan)
 tests/test_phase_boundary_wait.py # driver boundary confirmation waits and zero sends while waiting (tmp_path and MockTransport only; no browser, network, server, or scan)
