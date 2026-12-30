@@ -453,6 +453,153 @@ def compatibility(entry, point, scanner, *, registry=None, evidence=None, source
     return result(assessed.status, assessed.reason_code)
 
 
+def _resolve_source(ref, sources):
+    """固定した出どころの値を返す。内容が変わっていれば最新へ読み替えず None。"""
+    raw = sources.get((ref["source"], ref["path"]))
+    if type(raw) is not bytes or _digest(raw) != ref["digest"]:
+        return None
+    try:
+        values = yaml.safe_load(raw)[ref["key"]]
+        value = values[ref["ordinal"]] if type(values) is list else None
+    except (yaml.YAMLError, UnicodeError, RecursionError, LookupError, TypeError):
+        return None
+    return value if type(value) is str else None
+
+
+def freeze_selection(current, selection, *, revision, sources, builtin, is_secret):
+    """開始時に 1 回作る写し。選択が空なら None（保存済みの active_selection は使わない）。
+
+    sources は {(source, path): YAML の bytes}、builtin は {check: 内蔵の候補列}。
+    """
+    if not selection:
+        return None
+    valid = validate(current)
+    _integer(revision, 0)
+    validate({**valid, "active_selection": selection})
+    by_ref = {(e["id"], e["version"]): e for e in valid["entries"]}
+    latest = {}
+    for entry in valid["entries"]:
+        if entry["version"] >= latest.get(entry["id"], entry)["version"]:
+            latest[entry["id"]] = entry
+    groups = {g["id"]: g for g in valid["sets"]}
+    frozen = {}
+    for check, set_id in selection.items():
+        if check not in STANDARD_CHECKS:
+            _fail("unsupported_set_source")
+        items, omitted, seen = [], {}, set()
+        for ref in groups[set_id]["refs"]:
+            entry = by_ref[ref["entry_id"], ref["version"]]
+            value = reason = None
+            # 版を固定した集合は無効化の前の版を指し続けるので、最新版も確かめる。
+            if not (entry["enabled"] and latest[entry["id"]]["enabled"]):
+                reason = "disabled"
+            elif "secret_ref" in entry:
+                reason = "secret_ref"
+            elif "transport" in entry["conditions"]:
+                reason = "transport_condition"
+            else:
+                value = entry["literal"] if "literal" in entry else _resolve_source(entry["source_ref"], sources)
+                if value is None:
+                    reason = "source_unavailable"
+                elif is_secret(value):
+                    reason = "secret"
+                elif value in seen:
+                    reason = "duplicate"
+            if reason:
+                omitted[reason] = omitted.get(reason, 0) + 1
+                continue
+            seen.add(value)
+            items.append({"entry": entry, "value": value, "builtin": value in builtin.get(check, ())})
+        mode = groups[set_id]["mode"]
+        if mode == "replace" and not items:
+            _fail("no_sendable_value")
+        frozen[check] = {"set_id": set_id, "mode": mode, "items": items, "omitted": omitted}
+    snapshot = {"version": 1, "revision": revision, "sets": frozen}
+    snapshot["digest"] = _digest(_bytes(snapshot))
+    return validate_selection(snapshot)
+
+
+def validate_selection(raw):
+    """保存した写しの検証。壊れていれば空にせず理由つきで断る。返り値は独立したコピー。"""
+    _tree(raw)
+    if len(_bytes(raw)) > MAX_BYTES:
+        _fail("snapshot_limit")
+    _object(raw, ("version", "revision", "sets", "digest"))
+    if type(raw["version"]) is not int or raw["version"] != 1:
+        _fail("snapshot_version")
+    if raw["digest"] != _digest(_bytes({k: v for k, v in raw.items() if k != "digest"})):
+        _fail("snapshot_digest")
+    _integer(raw["revision"], 0)
+    if type(raw["sets"]) is not dict or not raw["sets"]:
+        _fail("invalid_selection")
+    for check, group in raw["sets"].items():
+        if check not in STANDARD_CHECKS:
+            _fail("unsupported_set_source")
+        _object(group, ("set_id", "mode", "items", "omitted"))
+        _symbol(group["set_id"])
+        if group["mode"] not in ("append", "replace"):
+            _fail("invalid_mode")
+        for item in _list(group["items"], MAX_REFS):
+            _object(item, ("entry", "value", "builtin"))
+            _entry(item["entry"])
+            if item["entry"]["check"] != check:
+                _fail("check_mismatch")
+            _text(item["value"], MAX_VALUE_BYTES)
+            if type(item["builtin"]) is not bool:
+                _fail("invalid_scalar")
+        if group["mode"] == "replace" and not group["items"]:
+            _fail("no_sendable_value")
+        if type(group["omitted"]) is not dict:
+            _fail("invalid_object")
+        for count in group["omitted"].values():
+            _integer(count)
+    return copy.deepcopy(raw)
+
+
+def merge_selection(candidates, group, *, point, contract, cap, unsent):
+    """1 欄分の候補列と、足せなかった件数を返す。group は検証済みの写しの sets[check]。
+
+    append は candidates の順を変えず後ろに足す。unsent は送信済みを除く関数で、
+    足した後の列全体に掛ける（回収中でなければ恒等関数）。cap は 0 で無制限。
+    """
+    values = [] if group["mode"] == "replace" else list(candidates)
+    seen, added, omitted = set(values), set(), {}
+
+    def omit(reason, count=1):
+        if count:
+            omitted[reason] = omitted.get(reason, 0) + count
+
+    for item in group["items"]:
+        status = compatibility(item["entry"], point, contract, source_available=True)["status"]
+        if status in ("unsupported", "inapplicable", "unavailable"):
+            omit(status)
+        elif item["value"] in seen:
+            omit("duplicate")
+        else:
+            seen.add(item["value"])
+            added.add(item["value"])
+            values.append(item["value"])
+    values = unsent(values)
+    if cap > 0:
+        omit("cap", sum(value in added for value in values[cap:]))
+        values = values[:cap]
+    return values, omitted
+
+
+def provenance(snapshot, check, payload):
+    """Finding に付ける未確証の印。写しに無い値と内蔵と同じ値は None。
+
+    適用を確かめられる契約と証拠は検査側にまだ無いので、利用者の値は常に unknown。
+    """
+    group = snapshot["sets"].get(check, {}) if snapshot else {}
+    for item in group.get("items", ()):
+        if item["value"] == payload and not item["builtin"]:
+            return {"compatibility": "unknown", "entry_id": item["entry"]["id"],
+                    "version": item["entry"]["version"], "set_id": group["set_id"],
+                    "revision": snapshot["revision"]}
+    return None
+
+
 def _input(raw):
     if type(raw) is bytes:
         if len(raw) > MAX_BYTES:

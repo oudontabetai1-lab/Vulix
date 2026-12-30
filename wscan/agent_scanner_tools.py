@@ -1353,6 +1353,8 @@ class AgentScannerTools:
             verification_inconclusive = False
             for finding in findings:
                 verification = await asyncio.wait_for(scanner.verify_finding(finding), timeout=180)
+                if verification is True and "payload_catalog" in (getattr(finding, "evidence_details", None) or {}):
+                    verification = None  # 互換性不明の検査値は再現しても確証に数えない
                 if verification is True:
                     verified.append(finding)
                 elif verification is None:

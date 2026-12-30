@@ -1473,7 +1473,8 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         if state == "reproduced":
             v_label = "reproduced"
         elif state == "assumed":
-            v_label = "assumed (not re-verified)"
+            # 互換性不明の印は再現確認の後でも assumed に抑えるので「未再検証」と言わない。
+            v_label = "assumed (unconfirmed)" if "payload_catalog" in details else "assumed (not re-verified)"
         elif state == "unreproduced":
             v_label = "not reproduced"
         elif state == "skipped":
@@ -1497,7 +1498,9 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
             cells.append(("Prompt Injection Signals", labels))
         if discarded_count:
             cells.append(("Discarded Injection Signal Values", discarded_count))
-        reserved = {"injection_signals", "injection_signals_discarded_count"}
+        if "payload_catalog" in details:
+            cells.append(("Value Compatibility", "unknown (unconfirmed)"))
+        reserved = {"injection_signals", "injection_signals_discarded_count", "payload_catalog"}
         for key, value in [(k, v) for k, v in details.items() if k not in reserved][:8]:
             cells.append((str(key).replace("_", " ").title(), value))
 
@@ -2068,7 +2071,8 @@ document.querySelectorAll('.plan-payloads-toggle').forEach(btn => {{
         state = finding.verification_state
         assumed = (
             f'<span class="badge-assumed">{self._t("report.badge.assumed")}</span>'
-            if state == "assumed" else ""
+            if state == "assumed"
+            and "payload_catalog" not in (getattr(finding, "evidence_details", None) or {}) else ""
         )
         note = self._escape(finding.verification_note)
         return assumed + (

@@ -232,6 +232,23 @@ def test_queue_deduplicates_and_verified_scanner_uses_latest_handoff_without_sec
     asyncio.run(scenario())
 
 
+def test_unverified_catalog_value_is_not_counted_as_verified(tmp_path):
+    async def scenario():
+        harness = _harness(tmp_path)
+        finding = SimpleNamespace(
+            check_type="xss", severity="high", url="https://target.test/search?q=1",
+            field_name="q", payload="symbol", evidence="symbol",
+            evidence_details={"payload_catalog": {"compatibility": "unknown"}},
+        )
+        scanner = _AgentScanner([{"name": "session", "value": "current-cookie-value", "domain": "target.test"}])
+        tools = AgentScannerTools(
+            scanner, harness, engine_factory=lambda check, handoff: _FakeEngine(check, handoff, finding=finding))
+        point_id = tools.add_point(InjectionPoint.for_url_param("https://target.test/search?q=1", "q"))
+        result = await tools.run_scanner_work(tools.schedule_scanner(point_id, "xss")["work_id"])
+        assert (result["status"], result["verified_count"]) == ("inconclusive", 0)
+    asyncio.run(scenario())
+
+
 def test_injection_point_hash_collision_is_rejected(tmp_path, monkeypatch):
     monkeypatch.setattr(AgentScannerTools, "_point_id", staticmethod(lambda _point: "same-point-id"))
     tools = AgentScannerTools(_AgentScanner([]), _harness(tmp_path))
