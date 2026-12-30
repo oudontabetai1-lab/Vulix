@@ -1,6 +1,7 @@
 """Synthetic checkpoint serialization only; no scanner, browser or network execution."""
 from copy import deepcopy
 import json
+from urllib.parse import quote
 
 import pytest
 
@@ -267,3 +268,25 @@ def test_units_of_secret_urls_are_redone_and_never_shared(tmp_path, url):
             assert not loaded.is_done(target, "q", 0, "sqli")
             assert key not in loaded.payload_fingerprints
     assert "DumUnitVal" not in (tmp_path / "checkpoint.json").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("secret", [
+    f"Dum{output_masks.MARK}Val", f"{output_masks.MARK}Tail1", f"Head1{output_masks.MARK}",   # 伏せ字を含む
+    "redacted", "dact",                                                                        # 伏せ字の一部
+    "__QQzz", "zzQQ__", f"pa ss{output_masks.MARK}wd", "DumPlain01"])                          # 端が重なる・encode
+def test_skip_identity_hides_what_mask_hides_and_is_stable(tmp_path, secret):
+    mark, forms = output_masks.MARK, (secret, quote(secret, safe=""))
+    texts = [*(f"https://h.test/{form}?v={form}" for form in forms),
+             f"f_{secret}", f"{mark}{secret}{mark}", secret * 2]
+    with output_masks.values_scope([secret]):
+        for text in texts:
+            once = output_masks.mask_identity(text)
+            assert output_masks.mask_identity(once) == once, text
+            if secret not in mark:
+                assert not [form for form in forms if form in once and form not in output_masks.mask(text)], text
+        output_masks.add_output_dir(tmp_path)
+        cp.save_checkpoint(tmp_path, cp.CheckpointState(
+            user_skipped=[["url_param", text, f"f_{secret}"] for text in texts]))
+    written = (tmp_path / "checkpoint.json").read_text(encoding="utf-8")   # 範囲を抜ける掃き出しの後
+    if secret not in mark:
+        assert not [form for form in forms if form in written]

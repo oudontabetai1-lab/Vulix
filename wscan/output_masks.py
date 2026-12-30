@@ -334,8 +334,15 @@ def mask(text):
 
 
 def mask_identity(text: str) -> str:
-    """飛ばした欄の照合・保存に使う形。何度掛けても変わらない（伏せ字の内側は伏せ直さない）。"""
-    return MARK.join(map(mask, text.split(MARK)))
+    """飛ばした欄の照合・保存に使う形。``mask`` が隠す値は隠し、何度掛けても変わらない。"""
+    def outside_marks(replace):   # 既にある伏せ字の内側に収まる一致は、置き換えない
+        return lambda m: (m[0] if m.string.find(MARK, max(m.end(2) - len(MARK), 0), m.start(2) + len(MARK)) >= 0
+                          else replace(m))
+
+    rules = tuple((rule, outside_marks(replace)) for rule, replace in current_rules())
+    once = url_scope.apply_url_masks(text, rules)
+    # 置き換えが新しい一致を作る（値が伏せ字の端と重なる）など形が定まらないときは、全体を伏せる。
+    return once if url_scope.apply_url_masks(once, rules) == once else MARK
 
 
 def _mask_tree(value, *, tuples=False):
@@ -504,6 +511,11 @@ def _checkpoint_schema(scanners, builtins):
     })
     root.update(dict.fromkeys(_UNIT_KEY_LISTS, [_CHECKPOINT_UNIT]))
     return root
+
+
+def mask_skip_row(row) -> tuple:
+    """飛ばした欄の指定 1 行を、今の規則で保存する形にそろえる。"""
+    return tuple(_mask_checkpoint(row, _CHECKPOINT_SKIP))
 
 
 def masked_json(data: dict) -> str:
