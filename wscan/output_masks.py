@@ -345,9 +345,13 @@ def mask_identity(text: str) -> str:
     return once if url_scope.apply_url_masks(once, rules) == once else MARK
 
 
+# 未確証の印がある場所を示す欄名。欄名の一部が秘密と重なって伏せると、読み戻した検出が確証になる。
+_MARK_KEYS = frozenset({"evidence_details", "payload_catalog"})
+
+
 def _mask_tree(value, *, tuples=False):
     if isinstance(value, dict):
-        return {mask(k): _mask_tree(v, tuples=tuples) for k, v in value.items()}
+        return {k if k in _MARK_KEYS else mask(k): _mask_tree(v, tuples=tuples) for k, v in value.items()}
     if isinstance(value, list) or (tuples and isinstance(value, tuple)):
         return [_mask_tree(v, tuples=tuples) for v in value]
     return mask(value)

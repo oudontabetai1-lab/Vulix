@@ -17,6 +17,7 @@ from wscan import output_masks, payload_catalog as catalog, state_paths
 from wscan.engine import ScanEngine
 from wscan.injection_point import InjectionPoint
 from wscan.scanners import SCANNERS
+from wscan.scanners.base import Finding
 
 URL = "http://fixture.test/"
 CHECKS = ["sqli", "xss", "os", "path_traversal"]
@@ -135,14 +136,14 @@ def test_nothing_changes_without_a_selection(tmp_path, monkeypatch, check):
     saved["selection"] = {}
     runs = []
     for index, selected in enumerate((None, saved)):
-        engine, _, browser = make(tmp_path / str(index), check, selected=selected, hits={"built-2"})
+        engine, _, browser = make(tmp_path / str(index), check, selected=selected, hits={"built-1"})
         scan(engine)
         state = json.loads((tmp_path / str(index) / "checkpoint.json").read_text())
         assert "payload_catalog" not in state and not notes(engine)
         assert marks(engine) == [None]
         runs.append((browser.sends, sorted(state["completed_units"])))
     assert runs[0] == runs[1]
-    assert column(browser) == BUILTIN  # 最初の検出で打ち切り、後段も今どおり省く
+    assert column(browser) == BUILTIN[:1]  # 最初の検出で打ち切り、後段も今どおり省く
 
 
 @pytest.mark.parametrize("hits", [{"user-hit"}, {"user-hit", "user-later"}], ids=["one", "both"])
@@ -397,6 +398,26 @@ def test_url_masking_of_the_checkpoint_keeps_the_copy_readable(tmp_path):
         engine._save_checkpoint()
         loaded = cp.load_checkpoint(tmp_path)
         assert catalog.validate_selection(loaded.payload_catalog) == engine.payload_catalog_snapshot
+
+
+# "evidence" / "details" は権限付きの保存で evidence_details の欄名ごと伏せていた。
+@pytest.mark.parametrize("authority", [False, True], ids=["plain", "authority"])
+@pytest.mark.parametrize("secret", ["catalog", "load", "details", "evidence"])
+def test_a_secret_overlapping_a_field_name_keeps_the_mark(secret, authority):
+    finding = Finding(check_type="sqli", severity="high", url=URL, field_name="q", payload="v", evidence="e",
+                      evidence_type="error",
+                      evidence_details={"payload_catalog": {"entry_id": f"my-{secret}"}})
+    state = cp.CheckpointState(target_url=URL, checks=["sqli"])
+    state.add_finding(finding.to_dict())
+    if authority:
+        state.execution = {"recording_only": False}
+    with output_masks.scope(secret_values=(secret,)):
+        text = output_masks.masked_json(state.to_dict())
+    saved = cp.CheckpointState.from_dict(json.loads(text)).findings[0]
+    restored = Finding.from_dict(saved)
+    restored.apply_verification("reproduced")
+    assert not restored.verified
+    assert secret not in restored.evidence_details["payload_catalog"]["entry_id"]  # 値は伏せる
 
 
 @pytest.mark.parametrize("check", CHECKS)
