@@ -111,9 +111,6 @@ def test_run_reports_unimplemented_checks_and_saves_output(monkeypatch, tmp_path
         chromium = Chromium()
         async def __aenter__(self): return self
         async def __aexit__(self, *_): pass
-        def __await__(self):
-            async def ready(): return self
-            return ready().__await__()
 
     import sys
     from types import ModuleType
@@ -150,9 +147,6 @@ def _mock_preflight_deps(monkeypatch):
         chromium = Chromium()
         async def __aenter__(self): return self
         async def __aexit__(self, *_): pass
-        def __await__(self):
-            async def ready(): return self
-            return ready().__await__()
 
     from types import ModuleType
     module = ModuleType("playwright.async_api")
@@ -588,3 +582,16 @@ def test_real_httpx_client_proxy_applied_with_credentials_and_no_proxy_env(monke
     client = httpx.Client(proxy=proxy, trust_env=False)
     assert proxy_applied(client, "http://target.example/path", proxy) is True
     assert proxy_applied(client, "http://127.0.0.1:8000/path", "http://127.0.0.1:8080") is True
+
+
+def test_preflight_playwright_check_uses_context_manager_not_await(monkeypatch, tmp_path):
+    """本物の PlaywrightContextManager は await できない。
+
+    フェイクも __await__ を持たないので、`async with await async_playwright()` に戻すと
+    playwright 行が fail になってこのテストが落ちる。
+    """
+    _mock_preflight_deps(monkeypatch)
+    report = asyncio.run(run_preflight("http://target.example", output_dir=tmp_path, checks=[]))
+    row = next(r for r in report["checks"] if r["id"] == "playwright")
+    assert row["status"] == "pass", row
+    assert row["reason_code"] == "available"

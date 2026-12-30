@@ -449,7 +449,7 @@ async def run_preflight(
 
     try:
         from playwright.async_api import async_playwright
-        async with await async_playwright() as p:
+        async with async_playwright() as p:
             browser = await p.chromium.launch(headless=True, proxy=_playwright_proxy_options(proxy))
             await browser.close()
         rows.append(_check("playwright", "pass", "available", "Playwright Chromium launched successfully."))

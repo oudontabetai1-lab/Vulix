@@ -662,6 +662,10 @@ body {
 }
 .pm-btn.confirm { background: var(--success); color: #161826; }
 .pm-btn.confirm:hover { opacity: 0.9; }
+/* プラン確認が停止ボタンを覆っても、ここから中断できる。 */
+.pm-btn.pm-abort { background: transparent; color: var(--state-failed); border: 1px solid var(--status-fail-border); }
+.plan-modal-footer { flex-wrap: wrap; }
+.plan-modal-header .pm-stage-note { color: var(--warning, var(--text)); font-weight: 600; }
 /* Plan table inside modal */
 .pm-page-card {
   background: var(--surface2);
@@ -678,8 +682,11 @@ body {
 }
 .pm-page-url { font-family: monospace; color: var(--accent); word-break: break-all; }
 .pm-page-purpose { color: var(--text-muted); font-size: 0.75rem; margin-top: 2px; }
+/* 200% 拡大などで幅が足りないときは表だけを横スクロールさせ、見出しを 1 文字ずつ折らない。 */
+.pm-fields-scroll { overflow-x: auto; }
 .pm-fields-table { width: 100%; border-collapse: collapse; font-size: 0.78rem; }
 .pm-fields-table th {
+  white-space: nowrap;
   text-align: left;
   padding: 6px 10px;
   background: var(--surface);
@@ -1543,7 +1550,7 @@ body { padding-left: 212px; }
     <div style="margin-bottom:12px">
       <div style="font-size:0.72rem;color:var(--text-muted);font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:6px">✨ AI設定生成 (LLM設定タブでプロバイダーを選択後に使用)</div>
       <div style="display:flex;gap:8px;align-items:center">
-        <input type="text" id="cfgNlpDesc"
+        <input type="text" id="cfgNlpDesc" aria-label="AI設定生成: 対象サイトの説明"
           placeholder="例: DjangoのECサイト。ログイン後のカート・決済ページのXSSとSQLiを深さ3でheadlessで検査して"
           style="flex:1;padding:8px 10px;border-radius:6px;border:1px solid var(--border);background:var(--surface2);color:var(--text);font-size:0.85rem">
         <button onclick="runAutoConfig()" id="btnAutoConfig"
@@ -1586,7 +1593,7 @@ body { padding-left: 212px; }
     <div>
       <div style="font-size:0.72rem;color:var(--text-muted);font-weight:600;text-transform:uppercase;letter-spacing:0.03em;margin-bottom:6px">Target URL</div>
       <div class="cfg-url-row">
-        <input type="text" id="cfgInputUrl" placeholder="https://example.com" autocomplete="url" spellcheck="false">
+        <input type="text" id="cfgInputUrl" aria-label="Target URL" placeholder="https://example.com" autocomplete="url" spellcheck="false">
       </div>
     </div>
 
@@ -1609,43 +1616,43 @@ body { padding-left: 212px; }
       <div id="cfgTab-basic" class="cfg-panel active">
         <div class="cfg-grid">
           <div class="cfg-field">
-            <label>クロール深度 (Depth)</label>
+            <label for="cfgDepth">クロール深度 (Depth)</label>
             <input type="number" id="cfgDepth" value="2" min="1" max="10">
           </div>
           <div class="cfg-field">
-            <label>タイムアウト (秒・HTTP/ページ)</label>
+            <label for="cfgTimeoutInput">タイムアウト (秒・HTTP/ページ)</label>
             <input type="number" id="cfgTimeoutInput" value="30" min="5" max="300">
           </div>
           <div class="cfg-field">
-            <label>LLM タイムアウト (秒・1回)</label>
+            <label for="cfgLlmTimeoutInput">LLM タイムアウト (秒・1回)</label>
             <input type="number" id="cfgLlmTimeoutInput" value="30" min="1" max="600">
           </div>
           <div class="cfg-field">
-            <label>LLM streaming タイムアウト (秒・planner/変異)</label>
+            <label for="cfgLlmStreamTimeoutInput">LLM streaming タイムアウト (秒・planner/変異)</label>
             <input type="number" id="cfgLlmStreamTimeoutInput" value="90" min="1" max="600">
           </div>
           <div class="cfg-field">
-            <label>最大フォーム数/ページ</label>
+            <label for="cfgMaxForms">最大フォーム数/ページ</label>
             <input type="number" id="cfgMaxForms" value="50" min="1" max="500">
           </div>
           <div class="cfg-field">
-            <label>並列ワーカー数</label>
+            <label for="cfgConcurrency">並列ワーカー数</label>
             <input type="number" id="cfgConcurrency" value="1" min="1" max="8">
           </div>
           <div class="cfg-field">
-            <label>ペイロード上限/フィールド (0=無制限)</label>
+            <label for="cfgMaxPayloads">ペイロード上限/フィールド (0=無制限)</label>
             <input type="number" id="cfgMaxPayloads" value="0" min="0" max="200">
           </div>
           <div class="cfg-field">
-            <label>リクエスト間隔 (秒)</label>
+            <label for="cfgDelay">リクエスト間隔 (秒)</label>
             <input type="number" id="cfgDelay" value="0.5" min="0" max="60" step="0.1">
           </div>
           <div class="cfg-field">
-            <label>ページ遷移リトライ</label>
+            <label for="cfgNavigationRetries">ページ遷移リトライ</label>
             <input type="number" id="cfgNavigationRetries" value="2" min="0" max="10">
           </div>
           <div class="cfg-field">
-            <label>ダッシュボードポート</label>
+            <label for="cfgPortDisp">ダッシュボードポート</label>
             <input type="number" id="cfgPortDisp" value="8765" readonly style="opacity:0.5;cursor:not-allowed">
           </div>
           <div class="cfg-field">
@@ -1656,39 +1663,39 @@ body { padding-left: 212px; }
             </select>
           </div>
           <div class="cfg-field">
-            <label>プロキシ URL</label>
+            <label for="cfgProxy">プロキシ URL</label>
             <input type="text" id="cfgProxy" placeholder="http://127.0.0.1:8080">
           </div>
           <div class="cfg-field">
-            <label>クライアント証明書 (PEM)</label>
+            <label for="cfgTlsClientCert">クライアント証明書 (PEM)</label>
             <input type="text" id="cfgTlsClientCert" placeholder="アップロードするか、output/ 内のパスを入力">
-            <input type="file" id="upTlsClientCert" accept=".crt,.pem,.cer" style="font-size:0.75rem">
+            <input type="file" id="upTlsClientCert" aria-label="クライアント証明書 (PEM)をファイルから選ぶ" accept=".crt,.pem,.cer" style="font-size:0.75rem">
             <span id="upTlsClientCertStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
           </div>
           <div class="cfg-field">
-            <label>クライアント秘密鍵 (PEM)</label>
+            <label for="cfgTlsClientKey">クライアント秘密鍵 (PEM)</label>
             <input type="text" id="cfgTlsClientKey" placeholder="アップロードするか、output/ 内のパスを入力">
-            <input type="file" id="upTlsClientKey" accept=".key,.pem" style="font-size:0.75rem">
+            <input type="file" id="upTlsClientKey" aria-label="クライアント秘密鍵 (PEM)をファイルから選ぶ" accept=".key,.pem" style="font-size:0.75rem">
             <span id="upTlsClientKeyStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
           </div>
           <div class="cfg-field">
-            <label>クライアント証明書 (PFX/PKCS#12)</label>
+            <label for="cfgTlsClientPfx">クライアント証明書 (PFX/PKCS#12)</label>
             <input type="text" id="cfgTlsClientPfx" placeholder="アップロードするか、output/ 内のパスを入力">
-            <input type="file" id="upTlsClientPfx" accept=".p12,.pfx" style="font-size:0.75rem">
+            <input type="file" id="upTlsClientPfx" aria-label="クライアント証明書 (PFX/PKCS#12)をファイルから選ぶ" accept=".p12,.pfx" style="font-size:0.75rem">
             <span id="upTlsClientPfxStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
           </div>
           <div class="cfg-field">
-            <label>証明書パスフレーズ</label>
+            <label for="cfgTlsClientCertPassword">証明書パスフレーズ</label>
             <input type="password" id="cfgTlsClientCertPassword" placeholder="必要な場合のみ">
           </div>
           <div class="cfg-field">
-            <label>CA証明書バンドル</label>
+            <label for="cfgTlsCaCert">CA証明書バンドル</label>
             <input type="text" id="cfgTlsCaCert" placeholder="アップロードするか、output/ 内のパスを入力">
-            <input type="file" id="upTlsCaCert" accept=".pem,.crt,.cer" style="font-size:0.75rem">
+            <input type="file" id="upTlsCaCert" aria-label="CA証明書バンドルをファイルから選ぶ" accept=".pem,.crt,.cer" style="font-size:0.75rem">
             <span id="upTlsCaCertStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
           </div>
           <div class="cfg-field">
-            <label>サーバ側の保存先パス (空=自動)</label>
+            <label for="cfgOutputDir">サーバ側の保存先パス (空=自動)</label>
             <input type="text" id="cfgOutputDir" placeholder="空欄を推奨（指定は output/ 内のみ）">
             <div style="font-size:0.72rem;color:var(--text-muted);margin-top:4px">出力先のためアップロード対象ではありません。</div>
           </div>
@@ -1700,11 +1707,11 @@ body { padding-left: 212px; }
         </div>
         <div class="cfg-grid">
           <div class="cfg-field">
-            <label>検査可能時間帯 (allowed)</label>
+            <label for="cfgAllowedHours">検査可能時間帯 (allowed)</label>
             <textarea id="cfgAllowedHours" rows="2" placeholder="Sat,Sun 00:00-24:00"></textarea>
           </div>
           <div class="cfg-field">
-            <label>検査停止時間帯 (forbidden)</label>
+            <label for="cfgForbiddenHours">検査停止時間帯 (forbidden)</label>
             <textarea id="cfgForbiddenHours" rows="2" placeholder="Mon-Fri 09:00-18:00"></textarea>
           </div>
         </div>
@@ -1767,43 +1774,43 @@ body { padding-left: 212px; }
         <div class="cfg-section-title">ログイン自動化</div>
         <div class="cfg-grid">
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>ログインページ URL</label>
+            <label for="cfgLoginUrl">ログインページ URL</label>
             <input type="text" id="cfgLoginUrl" placeholder="https://example.com/login">
           </div>
           <div class="cfg-field">
-            <label>ユーザー名フィールド名</label>
+            <label for="cfgLoginUserField">ユーザー名フィールド名</label>
             <input type="text" id="cfgLoginUserField" value="username">
           </div>
           <div class="cfg-field">
-            <label>パスワードフィールド名</label>
+            <label for="cfgLoginPassField">パスワードフィールド名</label>
             <input type="text" id="cfgLoginPassField" value="password">
           </div>
           <div class="cfg-field">
-            <label>ユーザー名</label>
+            <label for="cfgAuthUser">ユーザー名</label>
             <input type="text" id="cfgAuthUser" placeholder="admin">
           </div>
           <div class="cfg-field">
-            <label>パスワード</label>
+            <label for="cfgAuthPass">パスワード</label>
             <input type="password" id="cfgAuthPass" placeholder="••••••••">
           </div>
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>ログイン成功確認テキスト (URLまたはページ内)</label>
+            <label for="cfgLoginSuccess">ログイン成功確認テキスト (URLまたはページ内)</label>
             <input type="text" id="cfgLoginSuccess" placeholder="dashboard">
           </div>
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>ログイン中を示す文字列 (空欄なら上の確認テキストを使う)</label>
+            <label for="cfgLoggedInMarker">ログイン中を示す文字列 (空欄なら上の確認テキストを使う)</label>
             <input type="text" id="cfgLoggedInMarker">
           </div>
           <div class="cfg-field">
-            <label>Ollama URL</label>
+            <label for="cfgOllamaUrl">Ollama URL</label>
             <input type="text" id="cfgOllamaUrl" placeholder="http://localhost:11434">
           </div>
           <div class="cfg-field">
-            <label>学習データのファイル</label>
+            <label for="cfgLearningFile">学習データのファイル</label>
             <input type="text" id="cfgLearningFile" placeholder="空欄を推奨（指定は output/ 内のみ）">
           </div>
           <div class="cfg-field">
-            <label>ブラウザ状態ファイル (Agent / Hybrid)</label>
+            <label for="cfgStorageState">ブラウザ状態ファイル (Agent / Hybrid)</label>
             <input type="text" id="cfgStorageState" placeholder="output/ 内のパス">
           </div>
         </div>
@@ -1814,7 +1821,7 @@ body { padding-left: 212px; }
         </div>
         <div class="cfg-grid">
           <div class="cfg-field">
-            <label>MFA タイプ</label>
+            <label for="cfgMfaType">MFA タイプ</label>
             <select id="cfgMfaType">
               <option value="">無効</option>
               <option value="totp">TOTP (otpauth URI / QR / Base32)</option>
@@ -1822,7 +1829,7 @@ body { padding-left: 212px; }
             </select>
           </div>
           <div class="cfg-field">
-            <label>コード入力フィールド名（空欄なら自動検出）</label>
+            <label for="cfgMfaField">コード入力フィールド名（空欄なら自動検出）</label>
             <input type="text" id="cfgMfaField" placeholder="otp">
           </div>
           <div class="cfg-field" style="grid-column:1/-1">
@@ -1831,7 +1838,7 @@ body { padding-left: 212px; }
             <div style="font-size:0.72rem;color:var(--text-muted)">手動巡回の「OTP欄を指定」から画面上の入力欄を選べます。</div>
           </div>
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>MFA メールアドレス / アカウント名 (メール方式)</label>
+            <label for="cfgMfaEmailAccount">MFA メールアドレス / アカウント名 (メール方式)</label>
             <input type="text" id="cfgMfaEmailAccount" placeholder="例: ops@example.com（mcp-email-server に登録済みの account_name）">
             <div style="font-size:0.72rem;color:var(--text-muted);margin-top:4px">
               空欄なら環境変数 WSCAN_MFA_EMAIL_ACCOUNT を使用（既存設定をそのまま利用可）。
@@ -1849,29 +1856,29 @@ body { padding-left: 212px; }
             digits/period/algorithm は otpauth URI 指定時はURIの値が優先されます。
           </div>
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>otpauth URI</label>
+            <label for="cfgMfaTotpUri">otpauth URI</label>
             <input type="text" id="cfgMfaTotpUri" placeholder="otpauth://totp/Issuer:acct?secret=...&issuer=..." autocomplete="off">
           </div>
           <div class="cfg-grid">
             <div class="cfg-field">
-              <label>Base32シークレット</label>
+              <label for="cfgMfaTotpSecret">Base32シークレット</label>
               <input type="password" id="cfgMfaTotpSecret" placeholder="JBSWY3DPEHPK3PXP" autocomplete="off">
             </div>
             <div class="cfg-field">
-              <label>QR画像（選択すると読取・確認）</label>
+              <label for="cfgMfaTotpQr">QR画像（選択すると読取・確認）</label>
               <input type="text" id="cfgMfaTotpQr" placeholder="output/ 内の既存画像を使う場合だけ入力">
-              <input type="file" id="upMfaTotpQr" accept=".png,.jpg,.jpeg,.webp,.bmp,.gif" style="font-size:0.75rem">
+              <input type="file" id="upMfaTotpQr" aria-label="QR画像をファイルから選ぶ" accept=".png,.jpg,.jpeg,.webp,.bmp,.gif" style="font-size:0.75rem">
             </div>
             <div class="cfg-field">
-              <label>桁数</label>
+              <label for="cfgMfaTotpDigits">桁数</label>
               <input type="text" id="cfgMfaTotpDigits" placeholder="6">
             </div>
             <div class="cfg-field">
-              <label>周期(秒)</label>
+              <label for="cfgMfaTotpPeriod">周期(秒)</label>
               <input type="text" id="cfgMfaTotpPeriod" placeholder="30">
             </div>
             <div class="cfg-field">
-              <label>アルゴリズム</label>
+              <label for="cfgMfaTotpAlgorithm">アルゴリズム</label>
               <select id="cfgMfaTotpAlgorithm">
                 <option value="">既定(SHA1)</option>
                 <option value="SHA1">SHA1</option>
@@ -1891,27 +1898,27 @@ body { padding-left: 212px; }
           </div>
           <div class="cfg-grid">
             <div class="cfg-field">
-              <label>メールアドレス</label>
+              <label for="cfgMfaEmailAddress">メールアドレス</label>
               <input type="text" id="cfgMfaEmailAddress" placeholder="pentest@example.com">
             </div>
             <div class="cfg-field">
-              <label>IMAP ホスト</label>
+              <label for="cfgMfaEmailImapHost">IMAP ホスト</label>
               <input type="text" id="cfgMfaEmailImapHost" placeholder="imap.example.com">
             </div>
             <div class="cfg-field">
-              <label>IMAP ポート</label>
+              <label for="cfgMfaEmailImapPort">IMAP ポート</label>
               <input type="text" id="cfgMfaEmailImapPort" placeholder="993">
             </div>
             <div class="cfg-field">
-              <label>ログインユーザー名 (任意)</label>
+              <label for="cfgMfaEmailImapUser">ログインユーザー名 (任意)</label>
               <input type="text" id="cfgMfaEmailImapUser" placeholder="既定: メールアドレス">
             </div>
             <div class="cfg-field">
-              <label>パスワード</label>
+              <label for="cfgMfaEmailImapPassword">パスワード</label>
               <input type="password" id="cfgMfaEmailImapPassword" placeholder="アプリパスワード等" autocomplete="new-password">
             </div>
             <div class="cfg-field">
-              <label>SSL</label>
+              <label for="cfgMfaEmailImapSsl">SSL</label>
               <select id="cfgMfaEmailImapSsl">
                 <option value="">既定 (true)</option>
                 <option value="true">true</option>
@@ -1926,11 +1933,11 @@ body { padding-left: 212px; }
           crawl と全HTTPリクエストに付与されます。トークンは保存されず実行時のみ使用。
         </div>
         <div class="cfg-field">
-          <label>Bearerトークン</label>
+          <label for="cfgBearer">Bearerトークン</label>
           <input type="password" id="cfgBearer" placeholder="eyJraWQiO...（Authorization: Bearer に展開）" autocomplete="off">
         </div>
         <div class="cfg-field">
-          <label>カスタムヘッダ（1行1件 &quot;Name: Value&quot;）</label>
+          <label for="cfgHeaders">カスタムヘッダ（1行1件 &quot;Name: Value&quot;）</label>
           <textarea id="cfgHeaders" rows="3" placeholder="X-Api-Key: abc123&#10;X-Tenant: acme"></textarea>
           <div style="font-size:0.72rem;color:var(--text-muted);margin-top:4px">
             ここで Authorization を明示した場合は Bearerトークンより優先されます。
@@ -1939,7 +1946,7 @@ body { padding-left: 212px; }
         <!-- header_refresh_cmd はサーバ配備時のRCE面になるためUIへ露出せず、静的ヘッダで代替する。 -->
         <div class="cfg-section-title" style="margin-top:16px">Cookie</div>
         <div class="cfg-field">
-          <label>Cookie文字列 (session=xxx; token=yyy)</label>
+          <label for="cfgCookies">Cookie文字列 (session=xxx; token=yyy)</label>
           <input type="text" id="cfgCookies" placeholder="session=abc123; auth=xyz">
         </div>
         <div data-env-lock-row>
@@ -1950,7 +1957,7 @@ body { padding-left: 212px; }
         </div>
         <div class="cfg-section-title" style="margin-top:16px">低権限Cookie (権限昇格テスト用)</div>
         <div class="cfg-field">
-          <label>低権限セッションCookie (privescテストで使用)</label>
+          <label for="cfgLowPrivCookies">低権限セッションCookie (privescテストで使用)</label>
           <input type="text" id="cfgLowPrivCookies" placeholder="session=lowprivtoken; role=user">
         </div>
         <div class="cfg-section-title" style="margin-top:16px">マルチアカウント権限昇格</div>
@@ -1963,7 +1970,7 @@ body { padding-left: 212px; }
           <div class="cfg-toggle off" id="tog-auto_register" onclick="toggleCfg('auto_register')">アカウント自動登録</div>
         </div>
         <div class="cfg-field" style="margin-top:8px;max-width:160px">
-          <label>自動登録アカウント数</label>
+          <label for="cfgAutoRegisterCount">自動登録アカウント数</label>
           <input type="number" id="cfgAutoRegisterCount" value="2" min="1" max="10">
         </div>
       </div>
@@ -1972,7 +1979,7 @@ body { padding-left: 212px; }
       <div id="cfgTab-llm" class="cfg-panel">
         <div class="cfg-grid">
           <div class="cfg-field">
-            <label>LLMプロバイダー</label>
+            <label for="cfgLlm">LLMプロバイダー</label>
             <select id="cfgLlm" onchange="updateLlmModelField()">
               <option value="none">None (LLM無効)</option>
               <option value="ollama">Ollama (ローカル)</option>
@@ -1983,23 +1990,23 @@ body { padding-left: 212px; }
             </select>
           </div>
           <div class="cfg-field" id="cfgOllamaModelField">
-            <label>Ollamaモデル名</label>
+            <label for="cfgOllamaModel">Ollamaモデル名</label>
             <input type="text" id="cfgOllamaModel" value="llama3">
           </div>
           <div class="cfg-field" id="cfgOpenaiModelField" style="display:none">
-            <label>OpenAIモデル名</label>
+            <label for="cfgOpenaiModel">OpenAIモデル名</label>
             <input type="text" id="cfgOpenaiModel" value="gpt-4o-mini">
           </div>
           <div class="cfg-field" id="cfgGeminiModelField" style="display:none">
-            <label>Geminiモデル名</label>
+            <label for="cfgGeminiModel">Geminiモデル名</label>
             <input type="text" id="cfgGeminiModel" value="gemini-2.0-flash">
           </div>
           <div class="cfg-field" id="cfgClaudeModelField" style="display:none">
-            <label>Claudeモデル名</label>
+            <label for="cfgClaudeModel">Claudeモデル名</label>
             <input type="text" id="cfgClaudeModel" value="claude-haiku-4-5-20251001">
           </div>
           <div class="cfg-field" id="cfgLlmBaseUrlField" style="display:none">
-            <label>ベースURL (OpenAI互換)</label>
+            <label for="cfgLlmBaseUrl">ベースURL (OpenAI互換)</label>
             <input type="text" id="cfgLlmBaseUrl" placeholder="https://host/v1">
             <div class="cfg-field-hint">tsuzumi2 等の外部エンドポイント。APIキーは環境変数 WSCAN_LLM_API_KEY（または OPENAI_API_KEY）で渡してください。モデル名は上の「OpenAIモデル名」欄に入力（例: tsuzumi-2）。</div>
           </div>
@@ -2011,23 +2018,23 @@ body { padding-left: 212px; }
         </div>
         <div class="cfg-grid" id="cfgRoleModelsGrid">
           <div class="cfg-field">
-            <label>Planner (攻撃計画)</label>
+            <label for="cfgPlannerModel">Planner (攻撃計画)</label>
             <input type="text" id="cfgPlannerModel" placeholder="標準モデルを使用">
           </div>
           <div class="cfg-field">
-            <label>Payload (ペイロード生成)</label>
+            <label for="cfgPayloadModel">Payload (ペイロード生成)</label>
             <input type="text" id="cfgPayloadModel" placeholder="標準モデルを使用">
           </div>
           <div class="cfg-field">
-            <label>Adaptive (バイパス生成)</label>
+            <label for="cfgAdaptiveModel">Adaptive (バイパス生成)</label>
             <input type="text" id="cfgAdaptiveModel" placeholder="標準モデルを使用">
           </div>
           <div class="cfg-field">
-            <label>Triage (判定/整理)</label>
+            <label for="cfgTriageModel">Triage (判定/整理)</label>
             <input type="text" id="cfgTriageModel" placeholder="標準モデルを使用">
           </div>
           <div class="cfg-field">
-            <label>Report (レポート文章化)</label>
+            <label for="cfgReportModel">Report (レポート文章化)</label>
             <input type="text" id="cfgReportModel" placeholder="標準モデルを使用">
           </div>
         </div>
@@ -2077,7 +2084,7 @@ body { padding-left: 212px; }
         </div>
         <div class="cfg-field-hint" id="sasoriProviderStatus" style="margin-top:8px">Sasori Provider: unavailable (feature_disabled)</div>
         <div class="cfg-field" style="margin-top:16px;max-width:420px">
-          <label>状態変更プロファイル</label>
+          <label for="cfgStateProfile">状態変更プロファイル</label>
           <select id="cfgStateProfile">
             <option value="unrestricted">unrestricted（既定・従来どおり全送信）</option>
             <option value="controlled-write">controlled-write（破壊的な書込みを除外）</option>
@@ -2090,7 +2097,7 @@ body { padding-left: 212px; }
           <div class="cfg-toggle off" id="tog-ctf_mode" onclick="toggleCfg('ctf_mode')">CTFモード (フラグ自動検出)</div>
         </div>
         <div class="cfg-field" style="margin-top:10px;max-width:360px">
-          <label>CTFフラグ正規表現 (空欄=自動検出)</label>
+          <label for="cfgCtfFlagPattern">CTFフラグ正規表現 (空欄=自動検出)</label>
           <input type="text" id="cfgCtfFlagPattern" placeholder="HTB{[^}]+}">
         </div>
       </div>
@@ -2111,12 +2118,12 @@ body { padding-left: 212px; }
           </div>
           <div class="cfg-grid">
             <div class="cfg-field" style="grid-column:1/-1">
-              <label>検査対象URL（攻撃あり）</label>
+              <label for="cfgTargetUrls">検査対象URL（攻撃あり）</label>
               <textarea id="cfgTargetUrls" rows="4" placeholder="https://app.example.com&#10;https://admin.example.com"></textarea>
               <div class="cfg-field-hint">1行1URL、前方一致。ここに記載したURL配下のみ巡回・攻撃します。</div>
             </div>
             <div class="cfg-field" style="grid-column:1/-1">
-              <label>アクセスのみ許可URL（攻撃なし）</label>
+              <label for="cfgAccessUrls">アクセスのみ許可URL（攻撃なし）</label>
               <textarea id="cfgAccessUrls" rows="3" placeholder="https://login.example.com&#10;https://auth.example.com"></textarea>
               <div class="cfg-field-hint">ログインや外部認証など、巡回はするが攻撃ペイロードを送らないURLを指定します。</div>
             </div>
@@ -2136,7 +2143,7 @@ body { padding-left: 212px; }
           </div>
           <div class="cfg-grid">
             <div class="cfg-field" style="grid-column:1/-1">
-              <label>除外URL</label>
+              <label for="cfgExcludeUrls">除外URL</label>
               <textarea id="cfgExcludeUrls" rows="4" placeholder="/logout&#10;/delete&#10;/dontScan/*"></textarea>
               <div class="cfg-field-hint" id="cfgLockedExcludeUrls" hidden></div>
               <div class="cfg-field-hint">
@@ -2147,7 +2154,7 @@ body { padding-left: 212px; }
               </div>
             </div>
             <div class="cfg-field" style="grid-column:1/-1">
-              <label>除外フィールド名</label>
+              <label for="cfgExcludeFields">除外フィールド名</label>
               <input type="text" id="cfgExcludeFields" placeholder="csrf_token, __token, _method">
               <div class="cfg-field-hint" id="cfgLockedExcludeFields" hidden></div>
               <div class="cfg-field-hint">カンマ区切り。CSRFトークンなど改ざんすると遷移が壊れるフィールドを除外します。</div>
@@ -2168,9 +2175,9 @@ body { padding-left: 212px; }
           </div>
           <div class="cfg-grid">
             <div class="cfg-field" style="grid-column:1/-1">
-              <label>カスタムペイロードファイル</label>
+              <label for="cfgPayloadsFile">カスタムペイロードファイル</label>
               <input type="text" id="cfgPayloadsFile" placeholder="アップロードするか、output/ 内のパスを入力">
-              <input type="file" id="upPayloadsFile" accept=".yaml,.yml,.json,.txt" style="font-size:0.75rem">
+              <input type="file" id="upPayloadsFile" aria-label="カスタムペイロードファイルをファイルから選ぶ" accept=".yaml,.yml,.json,.txt" style="font-size:0.75rem">
               <span id="upPayloadsFileStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
               <div class="cfg-field-hint">空欄＝デフォルトのペイロード辞書を使用。</div>
             </div>
@@ -2190,9 +2197,9 @@ body { padding-left: 212px; }
           </div>
           <div class="cfg-grid">
             <div class="cfg-field" style="grid-column:1/-1">
-              <label>Proxy エクスポートファイル</label>
+              <label for="cfgProxyExportFile">Proxy エクスポートファイル</label>
               <input type="text" id="cfgProxyExportFile" placeholder="アップロードするか、output/ 内のパスを入力">
-              <input type="file" id="upProxyExportFile" accept=".json,.xml,.har" style="font-size:0.75rem">
+              <input type="file" id="upProxyExportFile" aria-label="Proxy エクスポートファイルをファイルから選ぶ" accept=".json,.xml,.har" style="font-size:0.75rem">
               <span id="upProxyExportFileStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
               <div class="cfg-field-hint">空欄＝使用しない。スコープ内のリクエストのみ抽出してシードに追加します。</div>
             </div>
@@ -2222,22 +2229,22 @@ body { padding-left: 212px; }
         </div>
         <div class="cfg-grid">
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>手動巡回JSON (スキャン取り込み用)</label>
+            <label for="cfgManualCrawlFile">手動巡回JSON (スキャン取り込み用)</label>
             <input type="text" id="cfgManualCrawlFile" placeholder="アップロードするか、output/ 内のパスを入力">
-            <input type="file" id="upManualCrawlFile" accept=".json" style="font-size:0.75rem">
+            <input type="file" id="upManualCrawlFile" aria-label="手動巡回JSONをファイルから選ぶ" accept=".json" style="font-size:0.75rem">
             <span id="upManualCrawlFileStatus" style="font-size:0.72rem;color:var(--text-muted)"></span>
           </div>
           <div class="cfg-field" style="grid-column:1/-1">
-            <label>開始URL (空欄の場合は Basic タブの Target URL を使用)</label>
+            <label for="manualCrawlStartUrl">開始URL (空欄の場合は Basic タブの Target URL を使用)</label>
             <input type="text" id="manualCrawlStartUrl" placeholder="https://example.com/login">
           </div>
           <div class="cfg-field">
-            <label>サーバ側の保存先パス</label>
+            <label for="manualCrawlOutput">サーバ側の保存先パス</label>
             <input type="text" id="manualCrawlOutput" value="output/flows/manual_crawl.json">
             <div style="font-size:0.72rem;color:var(--text-muted);margin-top:4px">リモート配備では空欄（自動）を推奨します。</div>
           </div>
           <div class="cfg-field">
-            <label>状態</label>
+            <label for="manualCrawlStatus">状態</label>
             <input type="text" id="manualCrawlStatus" value="未実行" readonly style="opacity:0.75;cursor:not-allowed">
           </div>
         </div>
@@ -2257,7 +2264,7 @@ body { padding-left: 212px; }
           保存しスキャンに使えます（改行・カンマ・空白区切り）。
         </div>
         <div class="cfg-field" style="grid-column:1/-1">
-          <textarea id="manualCrawlImportUrls" rows="5" placeholder="https://example.com/account
+          <textarea id="manualCrawlImportUrls" aria-label="巡回したURL（改行・カンマ・空白区切り）" rows="5" placeholder="https://example.com/account
 https://example.com/orders?id=12
 https://example.com/search?q=test" style="width:100%;font-family:monospace;font-size:0.78rem"></textarea>
         </div>
@@ -2275,7 +2282,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
           <button type="button" id="selectMfaField" onclick="armMfaFieldSelection()">OTP欄を指定</button>
           <button type="button" id="fillRemoteTotpBtn" onclick="fillRemoteTotp()">TOTPを再入力</button>
           <button onclick="startRemoteBrowser()" style="padding:7px 14px;background:var(--accent);color:#fff;border:none;border-radius:4px;cursor:pointer;font-size:0.82rem">遠隔ブラウザを起動</button>
-          <input type="text" id="remoteNavUrl" placeholder="https://example.com/page へ移動" style="flex:1;min-width:200px">
+          <input type="text" id="remoteNavUrl" aria-label="遠隔ブラウザの移動先 URL" placeholder="https://example.com/page へ移動" style="flex:1;min-width:200px">
           <button type="button" class="history-btn" title="共通ワークスペース内で、選択 URL に一致する保存済み画面の証跡を添付します" onclick="attachRemoteToAdvisor()">Advisor へ添付（読取専用）</button>
           <button onclick="remoteNavigate()" style="padding:7px 12px;background:var(--surface2);color:var(--text);border:1px solid var(--border);border-radius:4px;cursor:pointer;font-size:0.82rem">移動</button>
         </div>
@@ -2295,7 +2302,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
 
         <div class="cfg-grid">
           <div class="cfg-field">
-            <label>LLM プロバイダー</label>
+            <label for="agentLlm">LLM プロバイダー</label>
             <select id="agentLlm" onchange="updateAgentModelPlaceholder()">
               <option value="claude">Claude (Anthropic) — 推奨</option>
               <option value="openai">OpenAI</option>
@@ -2303,11 +2310,11 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
             </select>
           </div>
           <div class="cfg-field">
-            <label>モデル名 (空=デフォルト)</label>
+            <label for="agentModel">モデル名 (空=デフォルト)</label>
             <input type="text" id="agentModel" placeholder="claude-sonnet-4-5-20250929">
           </div>
           <div class="cfg-field">
-            <label>最大ステップ数</label>
+            <label for="agentMaxSteps">最大ステップ数</label>
             <label for="agentVision">画像入力（Agent / Hybrid）</label>
             <select id="agentVision" onchange="document.getElementById('hybridVision').value=this.value"><option value="auto">自動</option><option value="on">有効</option><option value="off">無効（DOM のみ）</option></select>
             <input type="number" id="agentMaxSteps" value="100" min="5" max="500">
@@ -2321,11 +2328,11 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
             <select id="agentExecutionProfile" title="agent: 従来の Agent 検査 / exploration_only: スコープ内の読み取り探索のみ（検査なし） / advisor: ローカル証跡の助言のみ（通信なし）。exploration_only と advisor は「探索専用/Advisor 権限境界」トグルが有効なときだけ起動でき、無効なら理由コード付きで拒否されます"><option value="agent">agent（既定）</option><option value="exploration_only">exploration_only（探索のみ・検査なし）</option><option value="advisor">advisor（ローカル証跡の助言のみ）</option></select>
           </div>
           <div class="cfg-field">
-            <label>Ollama URL</label>
+            <label for="agentOllamaUrl">Ollama URL</label>
             <input type="text" id="agentOllamaUrl" value="http://localhost:11434" placeholder="http://localhost:11434">
           </div>
           <div class="cfg-field">
-            <label>LLM タイムアウト (秒・Agent)</label>
+            <label for="agentLlmTimeout">LLM タイムアウト (秒・Agent)</label>
             <input type="number" id="agentLlmTimeout" value="30" min="1" max="600" title="Agent Browser の LLM 呼び出し上限秒（HTTP/ページ読み込みではありません）">
           </div>
         </div>
@@ -2346,15 +2353,15 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
         <div class="cfg-section-title">認証 (エージェントがログインページを操作)</div>
         <div class="cfg-grid" style="margin-bottom:14px">
           <div class="cfg-field">
-            <label>ログイン URL</label>
+            <label for="agentLoginUrl">ログイン URL</label>
             <input type="text" id="agentLoginUrl" placeholder="https://example.com/login">
           </div>
           <div class="cfg-field">
-            <label>ユーザー名</label>
+            <label for="agentAuthUser">ユーザー名</label>
             <input type="text" id="agentAuthUser" placeholder="admin">
           </div>
           <div class="cfg-field">
-            <label>パスワード</label>
+            <label for="agentAuthPass">パスワード</label>
             <input type="password" id="agentAuthPass" placeholder="">
           </div>
         </div>
@@ -2381,7 +2388,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
         <div class="cfg-section-title">Agent偵察設定</div>
         <div class="cfg-grid" style="margin-bottom:14px">
           <div class="cfg-field">
-            <label>LLM プロバイダー (偵察用)</label>
+            <label for="hybridLlm">LLM プロバイダー (偵察用)</label>
             <select id="hybridLlm">
               <option value="claude">Claude (Anthropic) — 推奨</option>
               <option value="openai">OpenAI</option>
@@ -2389,17 +2396,17 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
             </select>
           </div>
           <div class="cfg-field">
-            <label>モデル名 (空=デフォルト)</label>
+            <label for="hybridModel">モデル名 (空=デフォルト)</label>
             <input type="text" id="hybridModel" placeholder="claude-sonnet-4-5-20250929">
           </div>
           <div class="cfg-field">
             <label for="hybridVision">画像入力</label>
             <select id="hybridVision" onchange="document.getElementById('agentVision').value=this.value"><option value="auto">自動</option><option value="on">有効</option><option value="off">無効（DOM のみ）</option></select>
-            <label>偵察ステップ数上限</label>
+            <label for="hybridMaxSteps">偵察ステップ数上限</label>
             <input type="number" id="hybridMaxSteps" value="30" min="5" max="100">
           </div>
           <div class="cfg-field">
-            <label>Ollama URL</label>
+            <label for="hybridOllamaUrl">Ollama URL</label>
             <input type="text" id="hybridOllamaUrl" value="http://localhost:11434">
           </div>
         </div>
@@ -2896,11 +2903,12 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
 
 <!-- ─── Plan Review Modal ───────────────────────────────────── -->
 <div class="plan-modal-overlay" id="planModalOverlay">
-  <div class="plan-modal">
+  <div class="plan-modal" role="dialog" aria-modal="true" aria-labelledby="planModalTitle">
     <div class="plan-modal-header">
       <div>
-        <h2>🗺 攻撃プラン確認・編集</h2>
+        <h2 id="planModalTitle">🗺 攻撃プラン確認・編集</h2>
         <div class="pm-subtitle">各フィールドのリスクスコア・検査項目・カスタムペイロードを確認・修正してから攻撃を開始してください。</div>
+        <div class="pm-subtitle pm-stage-note" id="planModalStageNote" hidden></div>
       </div>
     </div>
     <div class="plan-modal-body" id="planModalBody">
@@ -2910,6 +2918,7 @@ https://example.com/search?q=test" style="width:100%;font-family:monospace;font-
       <span style="font-size:0.75rem;color:var(--text-muted);margin-right:auto">
         リスク: 1–10　検査項目: sqli xss os ssti path_traversal csrf open_redirect header_injection
       </span>
+      <button class="pm-btn pm-abort" type="button" onclick="confirmAbort()" title="スキャンを中断（部分レポートを保存）">⏹ スキャンを中断</button>
       <button class="pm-btn confirm" onclick="confirmPlan()">▶ 攻撃開始</button>
     </div>
   </div>
@@ -6551,7 +6560,7 @@ function dispatchLegacyEvent(event) {
 
     case 'plan_review':
       state.planData = data.plans || [];
-      showPlanModal(state.planData);
+      showPlanModal(state.planData, data.stage);
       addEventLog('status', `攻撃プランが ${state.planData.length} ページ分生成されました — ダッシュボードで確認してください`);
       break;
 
@@ -7548,9 +7557,18 @@ function setPauseState(paused) {
 }
 
 // ─── Plan Review Modal ──────────────────────────────────────────
-function showPlanModal(plans) {
+function showPlanModal(plans, stage) {
   const body = document.getElementById('planModalBody');
   body.innerHTML = '';
+  // ログイン突破後の再巡回で見つかったページは、攻撃フェーズの途中で 2 回目の確認になる。
+  const stageNote = document.getElementById('planModalStageNote');
+  if (stageNote) {
+    const postAuth = stage === 'post_auth';
+    stageNote.hidden = !postAuth;
+    stageNote.textContent = postAuth
+      ? `ログイン後の再巡回で見つかった ${plans.length} ページの追加プランです。確定するまで、これらのページへの攻撃は始まりません。`
+      : '';
+  }
 
   plans.forEach(page => {
     const card = document.createElement('div');
@@ -7581,6 +7599,7 @@ function showPlanModal(plans) {
         <div class="pm-page-url">${escapeHtml(page.url)}</div>
         <div class="pm-page-purpose">${escapeHtml(page.page_purpose)} <span style="font-size:0.7rem;color:var(--accent)">(${page.planned_by})</span></div>
       </div>
+      <div class="pm-fields-scroll">
       <table class="pm-fields-table">
         <thead>
           <tr>
@@ -7593,7 +7612,8 @@ function showPlanModal(plans) {
           </tr>
         </thead>
         <tbody>${rows}</tbody>
-      </table>`;
+      </table>
+      </div>`;
     body.appendChild(card);
   });
 

@@ -5314,7 +5314,12 @@ class ScanEngine:
                     new_pages = await self._phase_crawl_postauth()
                     await self._record_phase("explore")
                     if new_pages:
-                        new_plans = await self._phase_plan(new_pages)
+                        # 攻撃フェーズの後に出る 2 回目のプラン確認だと画面で分かるようにする。
+                        self._plan_review_stage = "post_auth"
+                        try:
+                            new_plans = await self._phase_plan(new_pages)
+                        finally:
+                            self._plan_review_stage = "initial"
                         console.print(
                             Rule(
                                 "[bold red] Post-Auth Attack [/bold red]",
@@ -6653,6 +6658,22 @@ class ScanEngine:
             self._llm_semaphore = asyncio.Semaphore(max(1, int(limit)))
         return self._llm_semaphore
 
+    # どの計画パスのプラン確認か（"initial" / "post_auth"）。monitor へそのまま渡す。
+    _plan_review_stage = "initial"
+
+    async def _emit_plan_review(self, plans_data: list) -> None:
+        """最初の計画は従来どおりの呼び方で送り、ログイン後の追加計画だけ stage を付ける。"""
+        if self._plan_review_stage == "initial":
+            await self.monitor.emit_plan_review(plans_data)
+        else:
+            await self.monitor.emit_plan_review(plans_data, stage=self._plan_review_stage)
+
+    def _raise_if_aborted_during_plan_review(self) -> None:
+        """プラン確認待ちの間に停止された場合、攻撃を始めずに AbortScan で抜ける。"""
+        event = getattr(self.monitor, "scan_abort_event", None)
+        if isinstance(event, asyncio.Event) and event.is_set():
+            raise AbortScan("Scan aborted by operator during plan review")
+
     async def _phase_plan(self, pages: list) -> dict:
         """Build per-page attack plans with cross-page awareness, then confirm with user."""
         console.print(Rule("[bold cyan] Phase 2 / 4  ·  Attack Planning [/bold cyan]", style="cyan"))
@@ -6891,8 +6912,9 @@ class ScanEngine:
     async def _confirm_plan_review(self, plans: dict) -> None:
         """プラン確認を実行する。権限付き owner のみ None を不承認として中止する。"""
         if self.monitor:
-            await self.monitor.emit_plan_review(self._serialize_plans(plans) if plans else [])
+            await self._emit_plan_review(self._serialize_plans(plans) if plans else [])
             edits = await self.monitor.wait_for_plan_confirm()
+            self._raise_if_aborted_during_plan_review()
             if phase_gate.authority(self.phase_owner) and edits is None:
                 raise AbortScan("plan confirmation denied")
             if edits:
