@@ -77,6 +77,7 @@ _UPLOAD_ALLOWED_EXT = {
 # OUTPUT_BASE 直下だが「スキャン成果物」ではない予約ディレクトリ。scan_id として
 # 解決させず、artifact 配信/削除ルートから隔離する（アップロードした秘匿ファイル保護）。
 _RESERVED_OUTPUT_NAMES = {"uploads", "context_chat", "flows", ".phase_lineages"}
+_NO_RESUME_BOUNDARY = "この検査には、続きから始められる区切りがありません。"
 # 画面が scan の ID として扱える名前（templates/ui の判定すべてが受け付ける範囲）。
 _SCREEN_SCAN_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
 _SCREEN_SCAN_ID_REFUSED = {".", "..", "__proto__", "constructor", "prototype", "null", "undefined"}
@@ -1042,7 +1043,7 @@ class MonitorServer:
                                    reasons=["output_dir_unsupported"])
         settings = normalize_execution(resolved)
         if settings is None or isinstance(settings, pc.Rejection):
-            return phase_api.error("invalid_start_intent", 400)
+            return phase_api.start_refusal(settings)
         resume_id = resolved.get("resume_scan_id") or ""
         if intent.kind == pc.StartIntentKind.PHASE_RERUN:
             return phase_api.error("unsupported_execution_contract", 422,
@@ -2436,7 +2437,10 @@ class MonitorServer:
             if schema_version is not None and schema_version != SCHEMA_VERSION:
                 return JSONResponse({"error": "schema_version_mismatch",
                                      "schema_version": SCHEMA_VERSION}, status_code=409)
-            return JSONResponse(build_settings_schema())
+            from wscan import phase_api
+            execution = phase_api.capability()
+            return JSONResponse({**build_settings_schema(),
+                                 **({"execution": execution} if execution else {})})
 
         @app.get("/api/v1/check-catalog")
         async def api_check_catalog(lang: str = "ja"):
@@ -2622,12 +2626,15 @@ class MonitorServer:
             # 開始の時と同じ範囲の判定（設定の読み込みの時点で理由を見せる）。
             restored = restore_config_urls(config, self.default_scan_cfg)
             scope_err = self._config_scope_error(restored)
-            from wscan import phase_api, phase_settings
+            from wscan import phase_api, phase_contract as pc, phase_settings
             execution = (phase_settings.normalize_execution(restored)
                          if phase_api.start_enabled() else None)
             reads = ({"read_targets": execution.read_targets(),
                       "read_approval": execution.read_approval()}
                      if isinstance(execution, phase_settings.Execution) and execution.read_plan else {})
+            if isinstance(execution, pc.Rejection):  # 開始と同じ理由と、欄の名前だけ
+                reads = {"execution_error": execution.reason_code,
+                         "execution_field": execution.details.get("field", "")}
             return JSONResponse({**reads,
                                  "warnings": self.scan_warnings(config, ()),
                                  **({"notices": notices} if notices else {}),
@@ -2665,7 +2672,8 @@ class MonitorServer:
                 except (ValueError, RecursionError):
                     return JSONResponse({"reason_code": "invalid_start_intent"}, status_code=400)
                 if isinstance(intent, pc.Rejection):
-                    return JSONResponse({"reason_code": "invalid_start_intent"}, status_code=400)
+                    body, status = phase_api.start_refusal(intent)
+                    return JSONResponse(body, status_code=status)
             url = config.get("url")
             if not isinstance(url, str) or not url.strip():
                 return JSONResponse(
@@ -3384,8 +3392,12 @@ class MonitorServer:
             d = self._scan_dir(scan_id)
             if d is None or not d.is_dir():
                 return JSONResponse({"error": "検査が見つかりません。"}, status_code=404)
+            view = await asyncio.to_thread(self._phase_operator_view, scan_id, d)
             info = await asyncio.to_thread(
-                scan_resume.resume_info, d, running=self._scan_running(scan_id))
+                scan_resume.resume_info, d, running=self._scan_running(scan_id),
+                execution_ready=bool(view and view["resumable"]))
+            if view and info.get("reason") == scan_resume.EXECUTION_REQUIRED:
+                info["reason"] = _NO_RESUME_BOUNDARY
             return JSONResponse(self._masked(info), headers={"Cache-Control": "no-store"})
 
         @app.post("/api/v1/scans/{scan_id}/execution/commands")
@@ -3420,6 +3432,8 @@ class MonitorServer:
                 receipt_states = await asyncio.to_thread(phase_api.stored_receipts, directory)
             # 記録専用・通常の検査は receipt が無く、応答を変えない。
             extra = {"receipts": receipt_states} if receipt_states else {}
+            if view := await asyncio.to_thread(self._phase_operator_view, scan_id, directory):
+                extra["operator"] = view
             return JSONResponse({"phase_execution": projection, **extra},
                                 headers={"Cache-Control": "no-store"})
 
@@ -5591,9 +5605,9 @@ class MonitorServer:
                 except (ValueError, RecursionError):
                     invalid = True
                 if invalid:
+                    body, status = phase_api.start_refusal(intent)
                     asyncio.get_running_loop().create_task(self.emit("scan_rejected", {
-                        "message": "開始要求の形式が不正です。",
-                        "reason_code": "invalid_start_intent", "status_code": 400}))
+                        "message": "開始要求の形式が不正です。", **body, "status_code": status}))
                     return
             wants_execution = phase_api.requests_execution(msg, cfg)
             client_nonce = cfg.get("_client_nonce")
@@ -5995,6 +6009,23 @@ class MonitorServer:
                     self._disconnect_grace_task = None
 
         self._disconnect_grace_task = loop.create_task(_grace_wait())
+
+    def _phase_operator_view(self, scan_id: str, directory: Path) -> Optional[dict]:
+        """権限付きの検査の読取り投影。開始の入口が閉じている間と、他の検査では None。"""
+        from wscan import phase_api, phase_runtime
+        if not phase_api.start_enabled():
+            return None
+        owner = getattr(self, "phase_owner", None)
+        try:
+            if (owner is not None and not owner.recording_only
+                    and scan_id == getattr(self, "_phase_scan_id", "") == owner.identity.scan_id):
+                pages = (len(self._scan_crawl_review_pages) or None
+                         if scan_id == (self.api_scan_id or self.current_scan_id) else None)
+                return phase_api.operator_view(owner.execution_state, owner, pages)
+            state = phase_api.stored_state(directory)
+            return phase_api.operator_view(state) if state else None
+        except (OSError, ValueError, TypeError, RecursionError, phase_runtime.PhaseRuntimeError):
+            return None
 
     def bind_phase_owner(self, owner, *, unavailable_reason: Optional[str] = None) -> None:
         """Bind a canonical PhaseRunOwner for read-only committed state projection."""
