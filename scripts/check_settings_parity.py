@@ -43,6 +43,7 @@ INTERNAL_ENGINE = frozenset({
     "test_value_runtime",  # Hybrid の開始時確定済み ValueRuntime の内部引き渡し
     "phase_owner",  # 共通 PhaseRunOwner の内部引き渡し
     "record_phase_execution",  # 入口が決めるフェーズ記録の有効化
+    "payload_catalog",  # 検査値カタログの選択の内部引き渡し（利用者の入口はまだ無い）
 })
 INTERNAL_REQUEST = frozenset({
     "_client_nonce",  # 画面が開始要求を突き合わせる値

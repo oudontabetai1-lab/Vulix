@@ -484,7 +484,8 @@ def _checkpoint_schema(scanners, builtins):
     fingerprints = {"fingerprints": [_CHECKPOINT_HASH], "complete": None, "truncated": None}
     usage = fields("requests input_tokens output_tokens cost_usd")
     unit_map = lambda item: _CheckpointMap(item, hide=_mask_unit_key)
-    root = fields("version target_url created_at updated_at execution adapter_state")
+    # payload_catalog の中身は自由データ（欄名だけ残す）。
+    root = fields("version target_url created_at updated_at execution adapter_state payload_catalog")
     root.update({
         "checks": [_checkpoint_enum(scanners)],
         "findings": [_CheckpointFinding(finding, _checkpoint_enum(scanners))],
@@ -637,7 +638,10 @@ def replace_restored(findings: list, finding, key_of) -> bool:
     masked = (mask(key[0]), *key[1:])
     if masked == key:
         return False
-    matches = [i for i, old in enumerate(findings) if is_unresolved(old.url) and key_of(old) == masked]
+    # 利用者の検査値による未確証の finding で、内蔵の検出を置き換えない。
+    held = "payload_catalog" in finding.evidence_details
+    matches = [i for i, old in enumerate(findings) if is_unresolved(old.url) and key_of(old) == masked
+               and (not held or "payload_catalog" in old.evidence_details)]
     if not matches:
         return False
     # 秘密だけが違う finding は同じ形になる。payload が同じものがあれば、それを置き換える。

@@ -321,7 +321,7 @@ class OSInjectionScanner(BaseScanner):
             ex_delta, unex_delta = self._consume_standard_probe_execution()
             executed_standard_count += ex_delta
             unexecutable_standard_count += unex_delta
-            if matched:
+            if matched and self._stops_wave(payload, findings):
                 break
 
         # ── probe ledger 整合性検証（os standard sweep） ──
@@ -337,7 +337,7 @@ class OSInjectionScanner(BaseScanner):
 
         # evolution wave は legacy browser transport(is_url_param 前提)。json_body では
         # ip.legacy_is_url_param() が例外になり、かつ適用不能なので skip する（json は標準 payload のみ）。
-        if not findings and ip.location != "json_body":
+        if not self._builtin_findings(findings) and ip.location != "json_body":
             # 再開で保存済みの候補を使うときは probe を打たないので、冒頭の基準値がそのまま使える
             no_new_probe = (self._resumed_adaptive_unit(ip)
                             and self._candidate_snapshot(ip, "evolution")[0])
@@ -358,14 +358,14 @@ class OSInjectionScanner(BaseScanner):
                 )
                 echo_baseline = (await self.dispatch(ip, "baseline_os_test")).source
             for payload in extra_payloads:
-                if await _test_payload(payload, "os_evolved", echo_baseline):
+                if await _test_payload(payload, "os_evolved", echo_baseline) and self._stops_wave(payload, findings):
                     break
 
         # --- Mutation wave: キャップで漏れた time-based(blind) 等を確実に投入 ---
-        if not findings:
+        if not self._builtin_findings(findings):
             mutated = await self.mutated_payloads(field_name, ip.url, payloads, ip=ip)
             for payload in mutated:
-                if await _test_payload(payload, "os_mutation"):
+                if await _test_payload(payload, "os_mutation") and self._stops_wave(payload, findings):
                     break
 
         return findings

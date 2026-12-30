@@ -220,7 +220,7 @@ class PathTraversalScanner(BaseScanner):
             ex_delta, unex_delta = self._consume_standard_probe_execution()
             executed_standard_count += ex_delta
             unexecutable_standard_count += unex_delta
-            if matched:
+            if matched and self._stops_wave(payload, findings):
                 break
 
         # ── probe ledger 整合性検証（path_traversal standard sweep） ──
@@ -236,7 +236,7 @@ class PathTraversalScanner(BaseScanner):
 
         # evolution wave は legacy browser transport(is_url_param 前提)。json_body では
         # ip.legacy_is_url_param() が例外になり、かつ適用不能なので skip する（json は標準 payload のみ）。
-        if not findings and ip.location != "json_body":
+        if not self._builtin_findings(findings) and ip.location != "json_body":
             extra_payloads = await self.evolved_payloads(
                 ip.url,
                 ip.form_index,
@@ -245,14 +245,14 @@ class PathTraversalScanner(BaseScanner):
                 dom_index=ip.submit_index,
             )
             for payload in extra_payloads:
-                if await _test_payload(payload, "path_traversal_evolved"):
+                if await _test_payload(payload, "path_traversal_evolved") and self._stops_wave(payload, findings):
                     break
 
         # --- Mutation wave: 二重エンコード + NULL バイト + 拡張子で素朴な防御を回避 ---
-        if not findings:
+        if not self._builtin_findings(findings):
             mutated = await self.mutated_payloads(field_name, ip.url, payloads, ip=ip)
             for payload in mutated:
-                if await _test_payload(payload, "path_traversal_mutation"):
+                if await _test_payload(payload, "path_traversal_mutation") and self._stops_wave(payload, findings):
                     break
 
         return findings

@@ -47,6 +47,12 @@ def readable_state_file(name: str, install_config_dir: Path = INSTALL_CONFIG_DIR
     return primary
 
 
+def catalog_source_files() -> tuple:
+    """検査値カタログが参照できる内蔵 YAML の (出どころ, 読む path, 参照に記録する path)。"""
+    return (("default", INSTALL_CONFIG_DIR / "default_payloads.yaml", "config/default_payloads.yaml"),
+            ("community", readable_state_file("community_payloads.yaml"), "config/community_payloads.yaml"))
+
+
 def storage_root_dir(**kw) -> Path:
     """永続ストア群（StorageBundle）の既定ルートディレクトリを返す。"""
     return default_state_dir(**kw) / "storage"

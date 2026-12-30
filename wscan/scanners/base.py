@@ -15,7 +15,7 @@ from typing import Any, Optional, TYPE_CHECKING
 
 import httpx
 
-from wscan import output_masks, phase_gate
+from wscan import output_masks, payload_catalog, phase_gate
 from wscan.intervention import PhaseInterrupted
 from wscan.injection_point import (
     InjectionPoint,
@@ -3043,6 +3043,28 @@ class BaseScanner(ABC):
             )
         return auth_headers(extra, include_cookie=include_cookie)
 
+    # ── 検査値カタログ ──────────────────────────────────────────────
+    def _catalog(self) -> Optional[dict]:
+        """開始時に固定した検査値の写し。選んでいなければ None。"""
+        snapshot = getattr(getattr(self, "engine", None), "payload_catalog_snapshot", None)
+        return snapshot if isinstance(snapshot, dict) else None
+
+    def _catalog_mark(self, payload) -> Optional[dict]:
+        return payload_catalog.provenance(self._catalog(), self.CHECK_TYPE, payload)
+
+    def _stops_wave(self, payload, findings: list) -> bool:
+        """この検出で列を打ち切ってよいか。利用者の値だけの検出では内蔵の後段を省かない。"""
+        if self._catalog_mark(payload) is None:
+            return True
+        findings[:] = [f for f in findings if f is not None]  # 重複(None)も打ち切りの根拠にしない
+        return False
+
+    @staticmethod
+    def _builtin_findings(findings: list) -> list:
+        """後段を省く根拠になる検出（利用者の値による未確証を除く）。"""
+        return [f for f in findings
+                if "payload_catalog" not in (getattr(f, "evidence_details", None) or {})]
+
     async def log_payload_test(
         self, field_name: str, payload: str, check_type: str, url: str = "",
         payload_fingerprint: str = "",
@@ -3168,8 +3190,13 @@ class BaseScanner(ABC):
             if _overrides
             else self.engine.custom_payloads.get(self.CHECK_TYPE)
         )
-        from wscan.engine import _FIELD_PAYLOAD_STAGE
+        from wscan.engine import _FIELD_PAYLOAD_STAGE, _PAYLOAD_CATALOG_OFF
         phase = _FIELD_PAYLOAD_STAGE.get() or "baseline"
+        # 利用者が選んだ検査値は baseline の列だけに効かせる（適応段・手動送信は対象外）。
+        snapshot = self._catalog()
+        group = (snapshot["sets"].get(self.CHECK_TYPE)
+                 if snapshot and phase == "baseline" and not _PAYLOAD_CATALOG_OFF.get() else None)
+        replace = group is not None and group["mode"] == "replace"
         checkpoint = getattr(self.engine, "checkpoint", None)
         recovering_baseline = bool(
             ip is not None
@@ -3263,7 +3290,8 @@ class BaseScanner(ABC):
 
             learning_summary_provider = _build_learning_summary
 
-        payloads = await self.payload_gen.generate(
+        # 置き換える列は作らない（使わない LLM 呼び出しをしない）。
+        payloads = [] if replace else await self.payload_gen.generate(
             check_type=self.CHECK_TYPE,
             field_name=field_name,
             url=url,
@@ -3299,13 +3327,29 @@ class BaseScanner(ABC):
         payloads = _exclude_payloads_sent_on_any_route(payloads)
         # Fast mode: cap payload count (highest-priority payloads are already first)
         cap = getattr(self.engine, "max_payloads", 0)
-        if cap > 0:
+        if group is not None:
+            def _unsent(values: list[str]) -> list[str]:
+                if recovery_fingerprints is None:
+                    return values
+                from wscan.attempt_ledger import untried_payloads
+                return untried_payloads(
+                    values, recovery_fingerprints,
+                    checkpoint._candidate_unit_key(ip, self.CHECK_TYPE), self.CHECK_TYPE)
+
+            payloads, omitted = payload_catalog.merge_selection(
+                payloads, group, point=ip, contract=type(self).CONTRACT, cap=cap, unsent=_unsent)
+            for reason, count in omitted.items():
+                self._record_scan_note(f"payload_catalog_omitted:{self.CHECK_TYPE}:{reason}:{count}")
+            if replace and not payloads and not recovering_baseline:
+                self._record_scan_note(f"payload_catalog_no_value:{self.CHECK_TYPE}")
+        elif cap > 0:
             payloads = payloads[:cap]
         return self._save_candidate_snapshot(
             ip,
             phase,
             payloads,
-            "plan_override" if _custom else "payload_generator",
+            "payload_catalog" if group is not None
+            else "plan_override" if _custom else "payload_generator",
         )
 
     def check_response_for_patterns(self, body: str, patterns: list[str]) -> Optional[str]:
@@ -3992,6 +4036,8 @@ class BaseScanner(ABC):
             return self._drop_sent_on_resume(ip, saved or [])
         if not getattr(self.engine, "enable_payload_mutation", True):
             return []
+        # 利用者の値から作る変種は印が付かず確証になるので、種にしない。
+        seeds = [seed for seed in (seeds or []) if self._catalog_mark(seed) is None]
         out: list[str] = []
         # ① LLM 非依存の決定論的変異
         try:
@@ -4682,8 +4728,17 @@ class BaseScanner(ABC):
             injection_point.parameter_id if injection_point is not None else "",
             injection_point.template_id if injection_point is not None else "",
         )
+        mark = self._catalog_mark(payload)
+        superseded = None
         if dedup_key in self.engine._finding_dedup:
-            return None  # duplicate
+            # 利用者の値の未確証が先にあり、同じ欄を内蔵の値でも検出したら、後者へ置き換える。
+            if mark is None and self._catalog() is not None:
+                superseded = next(
+                    (old for old in self.engine.all_findings
+                     if "payload_catalog" in old.evidence_details
+                     and finding_dedup_key_for(old) == dedup_key), None)
+            if superseded is None:
+                return None  # duplicate
         self.engine._finding_dedup.add(dedup_key)
 
         # Auto-assign confidence level
@@ -4721,7 +4776,8 @@ class BaseScanner(ABC):
             # （新規 finding は必ず非空。_phase_verify を通る verifiable finding は後で上書き）。
             confidence=confidence,
             evidence_type=evidence_type or self.CHECK_TYPE,
-            evidence_details=evidence_details or {},
+            evidence_details=({**(evidence_details or {}), "payload_catalog": mark}
+                              if mark else evidence_details or {}),
             cvss_score_override=cvss_score,
             cvss_vector_override=cvss_vector or "",
             reproduction_steps=reproduction_steps or self._default_reproduction_steps(
@@ -4756,6 +4812,12 @@ class BaseScanner(ABC):
         if verification_url:
             # 保存しない実行時の値。置き換え（下）で戻り値が None になる場合もあるので、ここで付ける。
             finding.verification_url = finding._verification_url = verification_url
+        if superseded is not None:
+            for held in (self.findings, self.engine.all_findings):
+                held[:] = [finding if old is superseded else old for old in held]
+            if self.monitor:
+                await self.monitor.emit_finding_update(finding.to_dict())
+            return finding
         if output_masks.replace_restored(self.engine.all_findings, finding, finding_dedup_key_for):
             return None  # 読み戻した finding を見つけ直した（件数も通知も増やさない）
         self.findings.append(finding)

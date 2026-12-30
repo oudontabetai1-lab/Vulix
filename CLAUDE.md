@@ -226,7 +226,7 @@ Finalize を通って `partial` / `stopped_at_safe_boundary` で終わる。brow
 ### 主要モジュール（`wscan/`）
 | モジュール | 役割 |
 |---|---|
-| `payload_catalog.py` | 検査値カタログの純粋な検証・出どころ参照・版付き編集・履歴保存（上限 20 件 / 8 MB）・検索・transfer。開始時の選択の写しと候補列の合成（`freeze_selection` / `validate_selection` / `merge_selection` / `provenance`。検査への配線はまだ無い）。`evidence_details["payload_catalog"]` の印がある Finding は `Finding` が確証にしない |
+| `payload_catalog.py` | 検査値カタログの純粋な検証・出どころ参照・版付き編集・履歴保存（上限 20 件 / 8 MB）・検索・transfer。開始時の選択の写しと候補列の合成（`freeze_selection` / `validate_selection` / `merge_selection` / `provenance`。検査では `ScanEngine(payload_catalog=)` の選択を開始時に写して checkpoint に持ち、`BaseScanner._build_payloads` の baseline の列に合成、`record_finding` で印を付ける。利用者向けの入口はまだ無い）。`evidence_details["payload_catalog"]` の印がある Finding は `Finding` が確証にしない |
 | `engine.py` | 4フェーズの中枢。設定・スコープ・スキャナ実行を統括。SPA の JSON body は harvest→`json_injection_points`→`_run_json_injection_checks`（`_JSON_INJECTION_CHECKS`＝sqli/os/nosql/xss）で検査。nosql は値を `{"$ne":…}` 等の演算子 object へ置換、xss は HTML 応答への生反射のみ（`json_body_detect.py` の純粋関数が判定） |
 | `proxy_relay.py` | ブラウザの前に置く手元の中継。認証付き proxy の資格情報をブラウザに渡さない。権限付きの検査では承認した宛先だけを通す（`approved`、proxy 無しは `SocksGate`） |
 | `browser.py` | Playwright 操作。`NetworkCapture` が全 HTTP を捕捉（`request_logger` へ送る） |

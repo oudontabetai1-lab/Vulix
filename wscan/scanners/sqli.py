@@ -401,7 +401,13 @@ class SQLiScanner(BaseScanner):
         merged = list(AUTH_BYPASS_PAYLOADS)
         merged.extend(p for p in payloads if p not in AUTH_BYPASS_PAYLOAD_SET)
         cap = getattr(self.engine, "max_payloads", 0)
-        return merged[:cap] if cap and cap > 0 else merged
+        if not (cap and cap > 0):
+            return merged
+        # ログイン向けの固定値を足した切り直しで落ちる利用者の値も数える。
+        dropped = sum(1 for p in merged[cap:] if self._catalog_mark(p))
+        if dropped:
+            self._record_scan_note(f"payload_catalog_omitted:{self.CHECK_TYPE}:cap:{dropped}")
+        return merged[:cap]
 
     def _detect_auth_bypass(
         self,
@@ -939,7 +945,7 @@ class SQLiScanner(BaseScanner):
             ex_delta, unex_delta = self._consume_standard_probe_execution()
             executed_standard_count += ex_delta
             unexecutable_standard_count += unex_delta
-            if matched:
+            if matched and self._stops_wave(payload, findings):
                 break  # Found vulnerability, move to next field
 
         # ── probe ledger 整合性検証（sqli standard sweep） ──
@@ -954,7 +960,7 @@ class SQLiScanner(BaseScanner):
         )
 
         # evolution wave は legacy browser transport 専用なので JSON/XML では実行しない。
-        if not findings and not auth_lost[0] and ip.location not in ("json_body", "xml_body"):
+        if not self._builtin_findings(findings) and not auth_lost[0] and ip.location not in ("json_body", "xml_body"):
             extra_payloads = await self.evolved_payloads(
                 ip.url,
                 ip.form_index,
@@ -965,16 +971,16 @@ class SQLiScanner(BaseScanner):
             for payload in extra_payloads:
                 if auth_lost[0]:
                     break
-                if await _test_payload(payload, "sqli_evolved"):
+                if await _test_payload(payload, "sqli_evolved") and self._stops_wave(payload, findings):
                     break
 
         # --- Mutation wave: bypass変種 + ギャップで漏れた blind(boolean/time) を確実に投入 ---
-        if not findings and not auth_lost[0]:
+        if not self._builtin_findings(findings) and not auth_lost[0]:
             mutated = await self.mutated_payloads(field_name, ip.url, payloads, ip=ip)
             for payload in mutated:
                 if auth_lost[0]:
                     break
-                if await _test_payload(payload, "sqli_mutation"):
+                if await _test_payload(payload, "sqli_mutation") and self._stops_wave(payload, findings):
                     break
 
         # --- Check 5: String-concatenation equivalence probe ---
@@ -983,7 +989,7 @@ class SQLiScanner(BaseScanner):
         # (e.g. AA' 'BB collapsing to AABB), which confirms the quote was
         # interpreted as SQL syntax rather than reflected as data。
         # 等価性 probe も legacy browser transport 専用なので JSON/XML では実行しない。
-        if not findings and not auth_lost[0] and ip.location not in ("json_body", "xml_body"):
+        if not self._builtin_findings(findings) and not auth_lost[0] and ip.location not in ("json_body", "xml_body"):
             probe = await self.run_equivalence_probe(
                 ip.url,
                 ip.form_index,
