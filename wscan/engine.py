@@ -3499,14 +3499,28 @@ class ScanEngine:
     async def _record_phase(self, phase: str, *, interrupted: bool = False) -> None:
         owner = getattr(self, "phase_owner", None)
         if phase_gate.authority(owner):
-            from wscan.phase_contract import Phase
+            from wscan.phase_contract import ConfirmationDecision, Phase
             while True:  # 一時停止中に着いた区切りは、再開を待ってから渡す。
                 await phase_gate.wait_resume(owner)
                 owner.advance_phase(Phase(phase), interrupted=interrupted)
-                if owner.execution_state.phase == Phase(phase) or not owner.pause_pending():
+                pending = owner.execution_state.pending_confirmation
+                if pending is not None and pending.decision == ConfirmationDecision.PENDING:
+                    approved = False
+                    if self.monitor is None:
+                        owner.expire_pending_confirmation(disconnected=True)
+                    else:
+                        approved, reason, _ = await self.monitor._wait_authority_confirmation(
+                            owner, pending, timeout=600.0, interactive_kind="phase_boundary")
+                    if not approved:
+                        self.scan_aborted = True
+                        reason = owner.execution_state.reason_code or "approval_expired"
+                        self.wave_errors.append(reason)
+                        if phase == "finalize":
+                            owner.advance_phase(Phase.FINALIZE, interrupted=True)
+                if not owner.pause_pending():
                     break
             # 停止・確認の境界では、次の探索を始めずに後始末へ回る。
-            if phase in ("discover", "explore") and (
+            if phase != "finalize" and (
                     owner.fence_active() or owner.execution_state.phase != Phase(phase)):
                 raise AbortScan(f"Phase boundary: {owner.execution_state.reason_code or 'phase_closed'}")
             return
@@ -5065,6 +5079,15 @@ class ScanEngine:
 
     async def _run(self):
         """4-phase scan pipeline."""
+        owner = phase_gate.engine_owner(self)
+        if (owner is not None and self.login_url
+                and (self.interactive_plan or owner.execution_state.spec.plan_review_required)):
+            raise phase_gate.PhaseUnsupported(["confirm_boundary_unsupported"])
+        if owner is not None and self.monitor is None and (
+                any(r.action.value == "confirm" for r in owner.execution_state.spec.boundaries)
+                or owner.execution_state.spec.plan_review_required
+                or self.interactive_plan or self.interactive_crawl_review):
+            raise phase_gate.PhaseUnsupported(["confirm_boundary_unsupported"])
         gated = phase_gate.prepare(self)  # 送信を止められない構成は、何も送る前に断る
         self._phase_authority_active = gated is not None
         if self.monitor:
@@ -5132,8 +5155,7 @@ class ScanEngine:
                 try:
                     if await phase_depth.run(self):
                         # 有限の観測を終えたら送信を伴う検証へ進まず、ローカル出力だけ保存する。
-                        from .phase_contract import Phase
-                        self.phase_owner.advance_phase(Phase.FINALIZE)
+                        await self._record_phase("finalize")
                         return
                 except (AbortScan, TimeoutError, PlaywrightTimeoutError) as exc:
                     # 時間の上限は GET の timeout になる。残りがある時の timeout は失敗のまま。
@@ -5226,12 +5248,7 @@ class ScanEngine:
                 # ── Phase 1b: Crawl Review (crawl→plan 間の一時停止レビュー) ──
                 _auth_owner = phase_gate.engine_owner(self)
                 if _auth_owner is not None:
-                    from wscan import phase_contract as _pc
-                    _need_discover_confirm = bool(
-                        self.interactive_crawl_review
-                        or _auth_owner.execution_state.spec.boundary_for(_pc.Phase.DISCOVER)
-                        == _pc.BoundaryAction.CONFIRM
-                    )
+                    _need_discover_confirm = self.interactive_crawl_review
                     if _need_discover_confirm:
                         if self.monitor:
                             crawled_pages = await self._phase_crawl_review(crawled_pages)
@@ -5240,6 +5257,9 @@ class ScanEngine:
                                 raise AbortScan("crawl confirmation denied")
                 elif self.interactive_crawl_review and self.monitor:
                     crawled_pages = await self._phase_crawl_review(crawled_pages)
+
+                # 次の送信（アカウント登録を含む）の前に巡回の区切りを解決する。
+                await self._record_phase("explore")
 
                 # A: Auto-register accounts via registration forms (after crawl)
                 if self.auto_register and self.login_url:
@@ -5376,7 +5396,11 @@ class ScanEngine:
                 if _verify_fenced:
                     self._finalize_unverified_findings_on_fence()
                 else:
-                    await self._record_phase("validate", interrupted=getattr(self, "_execution_failed", False))
+                    try:
+                        await self._record_phase("validate", interrupted=getattr(self, "_execution_failed", False))
+                    except AbortScan:
+                        _verify_fenced = True
+                        self._finalize_unverified_findings_on_fence()
                 if not _verify_fenced and gated is not None and (
                         gated.fence_active() or gated.execution_state.phase.value != "validate"):
                     _verify_fenced = True
@@ -6715,6 +6739,8 @@ class ScanEngine:
                         except (KeyboardInterrupt, EOFError):
                             raise SystemExit("\nAborted by user.")
                     self._record_skip_marks(pages, plans, shown)
+                elif phase_gate.authority(self.phase_owner):
+                    await self._confirm_plan_review(plans)
             else:
                 console.print("  [dim]Planner disabled — all checks will run on every field.[/dim]")
             if (

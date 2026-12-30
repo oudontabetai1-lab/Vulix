@@ -171,7 +171,7 @@ def test_foreign_existing_scan_cannot_target_live_owner(server, live, tmp_path):
 
 def test_stale_revision_and_plan_revision_have_safe_current_facts(server, live):
     before = cp.checkpoint_path(live.scan_dir).read_bytes()
-    r = post(server, {**command(live), "expected_revision": 0})
+    r = post(server, {**command(live, "resume"), "expected_revision": 0})
     assert r.status_code == 409 and r.json()["reason_code"] == "stale_revision"
     assert r.json()["current"]["revision"] == live.revision
     body = command(live, "finish_current_phase_then_boundary", phase_visit_id=live.execution_state.phase_visit_id,
@@ -371,11 +371,16 @@ def test_parallel_commands_apply_once_and_keep_loop_responsive(server, live):
 
 def test_parallel_distinct_commands_do_not_overwrite_revision(server, live):
     body = command(live)
+    before = live.revision
     with client(server) as c, ThreadPoolExecutor(2) as pool:
         results = list(pool.map(lambda b: c.post(URL, json=b),
                                 (body, {**body, "command_id": "other", "kind": "stop_at_safe_boundary"})))
-    assert sorted(r.status_code for r in results) == [200, 409]
-    assert len(live.execution_state.receipts) == 2  # start と勝った操作だけ
+    accepted = [r.json()["receipt"] for r in results if r.status_code == 200]
+    assert sorted(r.status_code for r in results) in ([200, 409], [200, 200])
+    assert sorted(r["admitted_revision"] for r in accepted) == list(range(before + 1, before + len(accepted) + 1))
+    assert live.revision == before + len(accepted)
+    assert len(live.execution_state.receipts) == 1 + len(accepted)
+    assert live.execution_state.control_intent.kind == pc.ControlCommandKind.CANCEL
 
 
 def test_terminal_duplicate_replay_works_without_live_owner(server, live):
@@ -1126,7 +1131,7 @@ def test_deeply_nested_storage_is_not_a_server_error(server, live, tmp_path, tar
             else cp.checkpoint_path(live.scan_dir))
     path.write_bytes(b"[" * 200000)
     http = TestClient(server.app, base_url=BASE, headers=AUTH, raise_server_exceptions=False)
-    assert http.post(URL, json=body).status_code == 404
+    assert http.post(URL, json=body).status_code == (422 if target == "checkpoint" else 404)
     assert http.get("/api/v1/scans/scan/execution").status_code == 200
 
 

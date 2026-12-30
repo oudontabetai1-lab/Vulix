@@ -3335,8 +3335,21 @@ def reduce_command(
             details={"command_id": cmd.command_id},
         )
 
+    # 正常終了も同じ区切りを通す。中断・拒否後の cleanup は確認を再要求しない。
+    if (isinstance(cmd, CloseToFinalizeCommand) and cmd.exit_outcome == PhaseVisitOutcome.COMPLETED
+            and state.status == Status.RUNNING and not state.admission_closed):
+        cmd = BoundaryReachedCommand(
+            command_id=cmd.command_id, identity=cmd.identity, expected_revision=cmd.expected_revision,
+            phase_visit_id=cmd.phase_visit_id, target_phase=Phase.FINALIZE,
+            next_visit_id=cmd.next_visit_id, exit_transition_id=cmd.exit_transition_id,
+            enter_transition_id=cmd.enter_transition_id, confirmation_id=cmd.command_id,
+            visit_outcome=cmd.exit_outcome, reason_code=cmd.reason_code,
+            consumed_artifact_refs=cmd.consumed_artifact_refs, produced_artifact_refs=cmd.produced_artifact_refs)
+
     # 3. 楽観的リビジョン整合チェック。
-    if cmd.expected_revision != state.revision:
+    reducing_send = (isinstance(cmd, ControlCommand) and cmd.kind in (
+        ControlCommandKind.PAUSE, ControlCommandKind.STOP_AT_SAFE_BOUNDARY, ControlCommandKind.CANCEL))
+    if cmd.expected_revision != state.revision and not (reducing_send and cmd.expected_revision < state.revision):
         return Rejection(
             reason_code="stale_revision",
             message="expected_revision does not match current state revision",
@@ -4037,8 +4050,8 @@ def reduce_command(
                 ))
                 next_phase = pending.to_phase
                 next_visit_id = facts.next_visit_id
-                next_status = Status.RUNNING
-                next_admission_closed = False
+                next_status = Status.STOPPING if pending.to_phase == Phase.FINALIZE else Status.RUNNING
+                next_admission_closed = pending.to_phase == Phase.FINALIZE
                 next_pending = None
             elif pending.from_phase == pending.to_phase == state.phase:
                 # 同一フェーズ内確認（例: Explore 送信前の計画確認）は承認で送信再開へ戻し、
@@ -4081,7 +4094,10 @@ def reduce_command(
                 control_intent=state.control_intent,
                 boundary_plan_update=state.boundary_plan_update,
                 pending_confirmation=next_pending,
-                resume_cursor=state.resume_cursor,
+                resume_cursor=(ResumeCursor(phase=state.phase, phase_visit_id=current_visit.visit_id,
+                                           pending_work_ref_ids=tuple(w.logical_id for w in state.work_refs
+                                               if w.state in (WorkState.PLANNED, WorkState.RUNNING)))
+                               if next_phase == Phase.FINALIZE else state.resume_cursor),
                 updated_visits=tuple(updated_visits),
                 appended_transitions=tuple(trans_list),
                 receipt=receipt,
@@ -4230,9 +4246,7 @@ def reduce_command(
                 )
 
         # 有効な境界アクションを決定（現在訪問へ束縛された BoundaryPlanUpdate が最優先）。
-        planned_end_reached = (
-            state.phase == state.spec.end_phase and cmd.target_phase != Phase.FINALIZE
-        )
+        planned_end_reached = state.phase == state.spec.end_phase
         bound_update = (
             state.boundary_plan_update
             if state.boundary_plan_update is not None
@@ -4241,7 +4255,7 @@ def reduce_command(
         )
         if bound_update is not None:
             effective_action = bound_update.boundary_action
-        elif planned_end_reached:
+        elif planned_end_reached and state.spec.boundary_for(state.phase) != BoundaryAction.CONFIRM:
             effective_action = BoundaryAction.STOP
         else:
             effective_action = state.spec.boundary_for(state.phase) or BoundaryAction.AUTO
@@ -4377,7 +4391,7 @@ def reduce_command(
             )
 
         # CONFIRM 境界到達: ここで初めて上限 600 秒の確認プロンプトを生成する。
-        if effective_action == BoundaryAction.CONFIRM and cmd.target_phase != Phase.FINALIZE:
+        if effective_action == BoundaryAction.CONFIRM:
             if (
                 state.pending_confirmation is not None
                 and state.pending_confirmation.decision != ConfirmationDecision.APPROVED
@@ -4600,7 +4614,7 @@ def reduce_command(
             expected_revision=state.revision,
             next_revision=next_rev,
             next_plan_revision=state.plan_revision,
-            status=Status.RUNNING,
+            status=Status.STOPPING if cmd.target_phase == Phase.FINALIZE else Status.RUNNING,
             reason_code=None,
             phase=cmd.target_phase,
             phase_visit_id=cmd.next_visit_id,
@@ -4608,7 +4622,10 @@ def reduce_command(
             control_intent=state.control_intent,
             boundary_plan_update=state.boundary_plan_update,
             pending_confirmation=None,
-            resume_cursor=state.resume_cursor,
+            resume_cursor=(ResumeCursor(phase=state.phase, phase_visit_id=current_visit.visit_id,
+                                       pending_work_ref_ids=tuple(w.logical_id for w in state.work_refs
+                                           if w.state in (WorkState.PLANNED, WorkState.RUNNING)))
+                           if cmd.target_phase == Phase.FINALIZE else state.resume_cursor),
             updated_visits=(closed_visit, next_visit),
             appended_transitions=transitions,
             receipt=receipt,

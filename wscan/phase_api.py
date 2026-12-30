@@ -10,7 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from . import phase_contract as pc, phase_depth, phase_runtime as runtime
-from .phase_settings import CONFIRM_UNSUPPORTED, normalize_execution
+from .phase_settings import CONFIRM_UNSUPPORTED, confirm_phases, normalize_execution
 
 MAX_COMMAND_BYTES = 16 * 1024
 MAX_START_BYTES = 256 * 1024
@@ -87,8 +87,8 @@ def capability() -> dict | None:
     return {"depths": [d.value for d in pc.Depth], "phases": [p.value for p in pc.PHASE_ORDER],
             "boundary_phases": [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES],
             "start_phases": [pc.Phase.PREPARE.value],
-            # driver が回答を待つのは full の巡回の後だけ。他の区切りの confirm は待たずに進むか中止になる。
-            "confirm_phases": [pc.Phase.DISCOVER.value],
+            "confirm_phases": [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES],
+            "confirm_phases_by_depth": {d.value: [p.value for p in confirm_phases(d)] for d in pc.Depth},
             "finite_checks": ["security_headers"]}
 
 

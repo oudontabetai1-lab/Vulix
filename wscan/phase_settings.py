@@ -85,26 +85,34 @@ def _read_plan(config: Mapping, depth: pc.Depth) -> phase_depth.ReadPlan | pc.Re
 def _unhonored_confirm(config: Mapping, spec: pc.ExecutionSpec) -> str:
     """driver が待たずに進む確認の指定を返す（空なら、指定した確認と停止は全部守られる）。
 
-    待つのは全網羅の巡回の後と、攻撃前の計画確認だけ。停止はどの区切りでも効くが、
-    巡回レビューは巡回の後の停止を確認へ置き換えるので併用できない。
+    実際に通る区切りだけを受ける。巡回レビューは巡回の後の停止を確認へ置き換えるので併用できない。
     """
     full = spec.depth == pc.Depth.FULL
     end = pc.PHASE_INDEX[spec.end_phase]
     reaches_explore = full and end >= pc.PHASE_INDEX[pc.Phase.EXPLORE]
+    stopped_after = min((pc.PHASE_INDEX[r.after] for r in spec.boundaries
+                         if r.action == pc.BoundaryAction.STOP), default=end)
     for rule in spec.boundaries:
-        if rule.action == pc.BoundaryAction.CONFIRM and not (
-                reaches_explore and rule.after == pc.Phase.DISCOVER):
+        if rule.action == pc.BoundaryAction.CONFIRM and (
+                rule.after not in confirm_phases(spec.depth, spec.end_phase)
+                or pc.PHASE_INDEX[rule.after] > stopped_after):
             return f"boundaries.{rule.after.value}"
     if config.get("interactive_crawl_review") and not (
-            reaches_explore and spec.boundary_for(pc.Phase.DISCOVER) != pc.BoundaryAction.STOP):
+            reaches_explore and stopped_after >= pc.PHASE_INDEX[pc.Phase.EXPLORE]):
         return "interactive_crawl_review"
-    # ログインページの検査は計画より先に送る。手動計画で planner が無いと、空の計画は確認しない。
+    # ログインページの検査は計画より先に送るため、この組は開始前に断る。
     plan_key = ("plan_review_required" if spec.plan_review_required
                 else "interactive_plan" if config.get("interactive_plan") else "")
-    if plan_key and (not reaches_explore or str(config.get("login_url") or "").strip()
-                     or (config.get("interactive_plan") and not config.get("use_planner", True))):
+    if plan_key and (not reaches_explore or stopped_after < pc.PHASE_INDEX[pc.Phase.EXPLORE]
+                     or str(config.get("login_url") or "").strip()):
         return plan_key
     return ""
+
+
+def confirm_phases(depth: pc.Depth, end: pc.Phase = pc.Phase.FINALIZE) -> tuple[pc.Phase, ...]:
+    """driver が必ず確認を待てる出口。開始前・操作 API・画面の能力宣言で共有する。"""
+    phases = pc.SUPPORTED_BOUNDARY_PHASES if depth == pc.Depth.FULL else (pc.Phase.PREPARE, pc.Phase.DISCOVER)
+    return tuple(p for p in phases if pc.PHASE_INDEX[p] <= pc.PHASE_INDEX[end])
 
 
 def normalize_execution(config: Mapping) -> Execution | pc.Rejection | None:

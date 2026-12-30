@@ -1203,7 +1203,7 @@ def _load_checkpoint_execution(scan_dir: Path) -> tuple[cp.CheckpointState | Non
     try:
         _ensure_not_symlink(cpath)
         raw = json.loads(cpath.read_text(encoding="utf-8"))
-    except (OSError, ValueError, PhaseStorageError) as exc:
+    except (OSError, ValueError, RecursionError, PhaseStorageError) as exc:
         return None, None, None, f"checkpoint_unreadable:{type(exc).__name__}"
     if not isinstance(raw, dict):
         return None, None, None, "checkpoint_not_object"
@@ -2835,6 +2835,11 @@ class PhaseRunOwner:
         state = self.execution_state
         if command.command_id in state.receipts:
             return None
+        if isinstance(command, pc.BoundaryPlanUpdate) and command.boundary_action == pc.BoundaryAction.CONFIRM:
+            from .phase_settings import confirm_phases, CONFIRM_UNSUPPORTED
+            if state.phase not in confirm_phases(state.spec.depth, state.spec.end_phase):
+                return pc.Rejection(CONFIRM_UNSUPPORTED, "the scan cannot wait for this confirmation",
+                                    details={"field": f"boundaries.{state.phase.value}"})
         kinds = pc.ControlCommandKind
         kind = command.kind
         intent = state.control_intent.kind if state.control_intent else None
@@ -3699,6 +3704,11 @@ class PhaseRunOwner:
             st = self.execution_state
             pending = st.pending_confirmation
             if pending is None:
+                if (st.phase == pc.Phase.FINALIZE and st.status == pc.Status.STOPPING
+                        and st.phase_transitions
+                        and st.phase_transitions[-1].boundary_decision_ref == confirmation_id
+                        and st.phase_transitions[-1].outcome == pc.TransitionOutcome.ENTERED):
+                    return pc.ConfirmationDecision.APPROVED, "boundary_approved"
                 if st.status == pc.Status.RUNNING and not st.admission_closed:
                     return pc.ConfirmationDecision.APPROVED, "boundary_approved"
                 return pc.ConfirmationDecision.SUPERSEDED, st.reason_code or "approval_expired"
@@ -4085,6 +4095,8 @@ class PhaseRunOwner:
         if self.recording_only or self.execution_state.phase in (phase, pc.Phase.FINALIZE):
             return
         self._unit_open = False
+        if self.execution_state.phase == self.execution_state.spec.end_phase:
+            phase = pc.Phase.FINALIZE
         command = self._boundary_command(phase, interrupted)
         receipt = self._drive(command)
         if isinstance(receipt, pc.Rejection) and receipt.reason_code == "planned_boundary_stop":
@@ -4241,7 +4253,7 @@ class PhaseRunOwner:
                       next_visit_id=f"visit-{uuid.uuid4().hex}",
                       exit_transition_id=f"tr-{uuid.uuid4().hex}",
                       enter_transition_id=f"tr-{uuid.uuid4().hex}")
-        if phase == pc.Phase.FINALIZE:
+        if phase == pc.Phase.FINALIZE and (self.recording_only or interrupted or self.fence_active()):
             return pc.CloseToFinalizeCommand(
                 **fields, exit_outcome=(pc.PhaseVisitOutcome.PARTIAL if interrupted
                                         else pc.PhaseVisitOutcome.COMPLETED),
@@ -4260,6 +4272,8 @@ class PhaseRunOwner:
             observed_status, "execution_finished_coverage_unknown")
         if self._stopping_at_boundary():
             status, reason = pc.Status.PARTIAL, "stopped_at_safe_boundary"
+        elif st.reason_code == "planned_boundary_stop":
+            status, reason = pc.Status.PARTIAL, "planned_boundary_stop"
         elif not self.recording_only and observed_status == "done":
             if st.spec.depth in (pc.Depth.QUICK, pc.Depth.ADAPTIVE):
                 status, reason = pc.Status.PARTIAL, "planned_depth_stop"
@@ -4353,5 +4367,5 @@ def stored_phase_projection(scan_dir: Path) -> dict[str, Any]:
         if state.status not in pc.TERMINAL_STATUSES and not _RecordingWriterLease.active(scan_dir):
             return unavailable_phase_projection("phase_writer_interrupted")
         return view
-    except (OSError, ValueError, TypeError, KeyError, PhaseRuntimeError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, PhaseRuntimeError):
         return unavailable_phase_projection("phase_history_unreadable")
