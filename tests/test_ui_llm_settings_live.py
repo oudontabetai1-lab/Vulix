@@ -773,3 +773,90 @@ def test_save_blocks_inputs_until_reload_and_restores_on_failure(live, area, fai
         stored = json.loads(path.read_text())['llm']
         if area == 'roles': assert stored['role_fallbacks'] == {'planner': ['demo']}
         else: assert stored['budget']['tokens'] == 50
+
+
+@pytest.mark.parametrize('first', ['probe', 'save'])
+def test_overlapping_probe_and_failed_save_release_only_their_own_lock(live, first):
+    _, page, card, _, _, _ = live
+    probe = card.locator('article').filter(has_text='Local demo').get_by_role('button', name='接続テスト', exact=True, include_hidden=True)
+    held_probe, held_save = [], []
+    page.route('**/api/v1/settings/llm/connections/demo/test', lambda route: held_probe.append(route))
+    page.route('**/api/v1/settings/llm/roles', lambda route: held_save.append(route))
+    probe.click()
+    expect(probe).to_be_disabled()
+    tab(card, 'モデルと役割')
+    save = card.get_by_role('button', name='役割を保存', exact=True)
+    before = card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)')
+    save.click()
+    for _ in range(100):
+        if held_probe and held_save: break
+        page.wait_for_timeout(20)
+    assert held_probe and held_save
+    assert held_save[0].request.post_data_json['check'] is True
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.every(node => node.disabled)')
+    routes = {'probe': held_probe[0], 'save': held_save[0]}
+    status = card.locator('.ui-status').first
+    routes[first].fulfill(status=500, content_type='application/json', body=json.dumps({'error': first + ' failed'}))
+    expect(status).to_contain_text(first + ' failed')
+    if first == 'probe':
+        # Finishing the probe must not release the still-pending save lock.
+        assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.every(node => node.disabled)')
+    else:
+        expect(save).to_be_enabled()
+        expect(save).to_be_focused()
+        expect(probe).to_be_disabled()
+        assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == before
+    second = 'save' if first == 'probe' else 'probe'
+    routes[second].fulfill(status=500, content_type='application/json', body=json.dumps({'error': second + ' failed'}))
+    expect(status).to_contain_text(second + ' failed')
+    expect(save).to_be_enabled()
+    expect(probe).to_be_enabled()
+    # Fixed controls retain their original state; only the finished probe changes.
+    expected = before.copy()
+    probe_index = probe.evaluate('(node) => [...document.querySelectorAll("#llmSettingsCard input, #llmSettingsCard select, #llmSettingsCard textarea, #llmSettingsCard button")].indexOf(node)')
+    expected[probe_index] = False
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == expected
+    save.click()
+    expect(save).to_be_disabled()
+    for _ in range(100):
+        if len(held_save) == 2: break
+        page.wait_for_timeout(20)
+    assert len(held_save) == 2
+    held_save[1].fulfill(status=500, content_type='application/json', body='{"error":"save retry failed"}')
+    expect(save).to_be_enabled()
+    tab(card, '接続')
+    probe.click()
+    for _ in range(100):
+        if len(held_probe) == 2: break
+        page.wait_for_timeout(20)
+    assert len(held_probe) == 2
+    held_probe[1].fulfill(status=500, content_type='application/json', body='{"error":"probe retry failed"}')
+    expect(probe).to_be_enabled()
+
+
+def test_probe_refresh_preserves_pending_save_lock_on_new_controls(live):
+    _, page, card, _, _, _ = live
+    probe = card.locator('article').filter(has_text='Local demo').get_by_role('button', name='接続テスト', exact=True, include_hidden=True)
+    held_probe, held_save = [], []
+    page.route('**/api/v1/settings/llm/connections/demo/test', lambda route: held_probe.append(route))
+    page.route('**/api/v1/settings/llm/roles', lambda route: held_save.append(route))
+    probe.click()
+    tab(card, 'モデルと役割')
+    save = card.get_by_role('button', name='役割を保存', exact=True)
+    before = card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)')
+    probe_index = probe.evaluate('(node) => [...document.querySelectorAll("#llmSettingsCard input, #llmSettingsCard select, #llmSettingsCard textarea, #llmSettingsCard button")].indexOf(node)')
+    before[probe_index] = False
+    save.click()
+    for _ in range(100):
+        if held_probe and held_save: break
+        page.wait_for_timeout(20)
+    assert held_probe and held_save
+    held_probe[0].fulfill(status=200, content_type='application/json', body='{"ok":true,"status":"connected"}')
+    expect(card.locator('.ui-status').first).to_contain_text('接続テスト 完了')
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.every(node => node.disabled)')
+    held_save[0].fulfill(status=500, content_type='application/json', body='{"error":"save failed"}')
+    expect(save).to_be_enabled()
+    expect(save).to_be_focused()
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == before
+    tab(card, '接続')
+    expect(probe).to_be_enabled()

@@ -111,6 +111,15 @@
     const api = options.api.createScope(); // This module owns an isolated cancellation scope.
     const ui = make();
     let gone = false, generation = 0, busy = false, data = null, loadSerial = 0;
+    const runningActions = new WeakSet();
+    let savedControls = null;
+    const lockForSave = () => {
+      ui.root.querySelectorAll('input, select, textarea, button').forEach((control) => {
+        // 接続操作の一時的な無効化を、保存後に戻す固定状態へ混ぜない。
+        if (!savedControls.has(control)) savedControls.set(control, control.disabled && !runningActions.has(control));
+        control.disabled = true;
+      });
+    };
     const cleanup = () => { gone = true; generation++; api.cancelAll('LLM settings view left'); ui.root.querySelectorAll('[data-secret]').forEach((x) => { x.value = ''; }); };
     const alive = (g) => !gone && g === generation;
     const setStatus = (text, error = false) => { if (gone) return; ui.status.textContent = text; ui.status.className = error ? 'ui-status error' : 'ui-status'; ui.status.setAttribute('role', error ? 'alert' : 'status'); };
@@ -134,9 +143,9 @@
     };
     async function checkedSave(path, method, payload, trigger, onSuccess, forceConfirm = false) {
       if (busy) return; busy = true; const g = generation;
-      const controls = [...ui.root.querySelectorAll('input, select, textarea, button')].map((control) => [control, control.disabled]);
+      savedControls = new Map();
       const triggerText = trigger?.textContent;
-      controls.forEach(([control]) => { control.disabled = true; });
+      lockForSave();
       setStatus('保存中…');
       try {
         const checked = await request(method, path, { ...payload, check: true });
@@ -156,10 +165,11 @@
       } finally {
         busy = false;
         if (alive(g)) {
-          controls.forEach(([control, disabled]) => { if (control.isConnected) control.disabled = disabled; });
+          savedControls.forEach((disabled, control) => { if (control.isConnected) control.disabled = disabled || runningActions.has(control); });
           const focusTarget = trigger?.isConnected ? trigger : [...ui.root.querySelectorAll('button')].find((button) => button.textContent === triggerText);
           (focusTarget || ui.panels.connections.querySelector('button'))?.focus();
         }
+        savedControls = null;
       }
     }
     function renderConnections() {
@@ -279,7 +289,7 @@
     }
     async function action(c, kind, button) {
       const g = generation; if (button.disabled || busy) return;
-      button.disabled = true;
+      runningActions.add(button); button.disabled = true;
       try {
         if (kind === 'infer' && await confirmWarnings([], button, true, ['固定文を送信します。利用量と費用が発生します。']) === null) return;
         if (!alive(g)) return;
@@ -334,7 +344,7 @@
         if (!res.ok || result.ok === false) setStatus('一覧を取得できませんでした。宛先・認証・許可する操作を確認するか、モデル名を手入力してください。', true);
         else setStatus(`${words(kind)} 完了: ${words(result.status, '成功')}${result.latency_ms == null ? '' : ` · ${result.latency_ms} ms`}`);
       } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。serve の状態を確認して再実行してください。', true); }
-      finally { if (alive(g)) button.disabled = false; }
+      finally { runningActions.delete(button); if (alive(g)) button.disabled = busy; }
     }
     function currentConnection(c) {
       return (data?.connections || []).find((item) => item.id === c.id && item.source === c.source) || c;
@@ -438,7 +448,7 @@
       if (gone) return; const g = generation, requestId = ++loadSerial; if (!settings.quiet) setStatus('LLM 設定を読み込み中…');
       const res = await request('GET', '', null); if (!alive(g) || requestId !== loadSerial) return;
       if (!res.ok) { setStatus(err(res, 'LLM 設定を読み込めません'), true); return false; }
-      data = res.data || {}; renderConnections(); if (!settings.connectionsOnly) { renderRoles(); renderLimits(); } if (!settings.quiet) setStatus('LLM 設定を読み込みました'); return true;
+      data = res.data || {}; renderConnections(); if (!settings.connectionsOnly) { renderRoles(); renderLimits(); } if (busy) lockForSave(); if (!settings.quiet) setStatus('LLM 設定を読み込みました'); return true;
     }
     ui.root.appendChild(element(doc, 'p', 'API キーと追加ヘッダの秘密値は読み戻さず、入力欄は常に空です。保存済みの秘密は空欄の保存で維持されます。', 'ui-note'));
     options.container.appendChild(ui.root); load();
