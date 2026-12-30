@@ -268,6 +268,59 @@ pytestmark = pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="owne
 _NO_EXTERNAL = "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE *.localhost"
 
 
+@pytest.mark.parametrize("authority", [False, True])
+@pytest.mark.parametrize("shape", ["refused", "empty_image"])
+def test_navigation_failure_does_not_interrupt_the_next_page(tmp_path, authority, shape):
+    """失敗直後の次ページを再試行なしで検査でき、対象への再取得もない。"""
+    def handle(path):
+        if path == "/empty":
+            return 404, [("Content-Type", "image/png")], b""
+        return 200, [("Content-Type", "text/html")], b"<link rel=icon href=data:,><p>after</p>"
+
+    server, hits = _listen("127.0.0.1", handle)
+    base = f"http://127.0.0.1:{server.server_port}"
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        refused_port = refused.getsockname()[1]
+    bad = f"http://127.0.0.1:{refused_port}/refused" if shape == "refused" else base + "/empty"
+
+    async def run():
+        owner = _guarded(tmp_path, base + "/", limits={"concurrency": 1}) if authority else None
+        manager = BrowserManager(headless=True, target_url=base, timeout=2)
+        try:
+            if owner:
+                await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner, wave_errors=[]), manager)
+            else:
+                await manager.init()
+            attempts = []
+            goto = manager.page.goto
+
+            async def counted(url, **kwargs):
+                attempts.append(url)
+                return await goto(url, **kwargs)
+
+            manager.page.goto = counted
+            assert await manager.navigate(bad, retries=0) is False
+            expected_error = ("ERR_SOCKS_CONNECTION_FAILED" if authority else "ERR_CONNECTION_REFUSED") if shape == "refused" else "ERR_HTTP_RESPONSE_CODE_FAILURE" if authority else "HTTP 404"
+            assert expected_error in manager.last_navigation_error
+            assert manager.last_navigation_status == (404 if shape == "empty_image" and not authority else None)
+            assert await manager.navigate(base + "/after", retries=0) is True
+            assert manager.last_navigation_error == ""
+            assert manager.last_navigation_status == 200
+            assert attempts == [bad, base + "/after"]
+            assert hits == (["/empty", "/after"] if shape == "empty_image" else ["/after"])
+        finally:
+            await manager.close()
+            if owner:
+                owner.close()
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), 20))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
 @pytest.fixture(autouse=True)
 def full_browser_never_reaches_outside(monkeypatch):
     """製品の規則を持たない full の起動 (対照など) にも、loopback 以外の名前解決を止める引数を足す。"""

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from wscan import url_scope
-from wscan.browser import _playwright_proxy_options
+from wscan.browser import _goto_with_error_page, _playwright_proxy_options
 from wscan.mfa import seconds_until_next_window
 from wscan.proxy_relay import start_proxy_relay
 from wscan.totp import generate_totp, resolve_totp_secret
@@ -1011,7 +1011,7 @@ class ManualCrawlSession:
 
         async def _initial_goto() -> None:
             try:
-                await initial_page.goto(start_url, wait_until="commit", timeout=15_000)
+                await _goto_with_error_page(initial_page, start_url, wait_until="commit", timeout=15_000)
                 # 起動時の**同一ホストの正規リダイレクト**（http→https 等のスキーム/ポート変更）だけを
                 # 記録基準に採用する。これをしないと start_url が旧 origin に固定され、以降の
                 # snapshot/forms/requests や手入力 URL が軒並み out-of-scope になり artifact が空になる。
@@ -1654,7 +1654,7 @@ class ManualCrawlSession:
                     # 同一オリジン内に限定（recorder と同じスコープ）。
                     if not _same_origin(norm["url"], self.start_url):
                         return {"ok": False, "error": "out of scope"}
-                    await page.goto(norm["url"], wait_until="commit", timeout=15_000)
+                    await _goto_with_error_page(page, norm["url"], wait_until="commit", timeout=15_000)
                 elif etype == "refresh":
                     # 静止ページは次のフレームが来ないので撮り直す（描画確定待ち中は確定側が送る）。
                     if self._cdp is not None and not self._settling:

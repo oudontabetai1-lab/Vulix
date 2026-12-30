@@ -27,7 +27,7 @@ from typing import Optional
 from urllib.parse import urlparse, urljoin
 
 from wscan import output_masks
-from wscan.browser import _playwright_proxy_options
+from wscan.browser import _goto_with_error_page, _playwright_proxy_options
 from wscan.proxy_relay import browser_proxy
 from wscan.url_normalize import normalize_proxy_server
 
@@ -587,7 +587,7 @@ class TriageEngine:
                 console.print(f"  [dim]Visiting:[/dim] {url}")
 
                 try:
-                    resp = await page.goto(url, timeout=self.timeout * 1000, wait_until="domcontentloaded")
+                    resp = await _goto_with_error_page(page, url, timeout=self.timeout * 1000, wait_until="domcontentloaded")
                 except Exception:
                     continue
 

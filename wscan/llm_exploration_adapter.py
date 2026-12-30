@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import urljoin, urlsplit
 
-from .browser import BrowserManager, is_signout_url, prepare_cloned_storage_state
+from .browser import BrowserManager, _goto_with_error_page, is_signout_url, prepare_cloned_storage_state
 from .browser_session import BrowserSession, new_id
 from .permission_boundary import ExecutionProfile
 from .session_guard import looks_logged_out
@@ -371,7 +371,7 @@ class LLMExplorationAdapter:
         self._last_route_denial = ""
         self.events.clear()
         try:
-            response = await self.page.goto(url, wait_until="domcontentloaded")
+            response = await _goto_with_error_page(self.page, url, wait_until="domcontentloaded")
         except Exception:
             if self.expired:
                 await self.handoff("human")

@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse as _urlparse
 from typing import Optional, Callable, Any
 from urllib.parse import urljoin, urlparse, urlsplit
 
-from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Request, Response
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Request, Response, Error as PlaywrightError
 from rich.console import Console
 
 from . import output_masks, phase_gate, session_guard
@@ -40,6 +40,48 @@ from .tls_config import TLSConfig
 from .token_lifecycle import is_token_field_name
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
 from .url_scope import is_sensitive_query_key, origin_string
+
+
+_ERROR_PAGE_WAIT_SECONDS = 0.5
+
+
+async def _goto_with_error_page(page, *args, **kwargs):
+    """失敗した goto のエラー画面が、次の遷移を中断しないよう短く待つ。"""
+    loaded = asyncio.get_running_loop().create_future()
+
+    def finished():
+        if not loaded.done():
+            loaded.set_result(None)
+
+    def error_loaded():
+        if (page.url or "").startswith("chrome-error://"):
+            finished()
+
+    listeners = (("load", error_loaded), ("close", finished))
+    observing = False
+    try:
+        try:
+            # goto が例外を返す前に load が届くこともある。前文書の load state は使わない。
+            for event, callback in listeners:
+                page.on(event, callback)
+            observing = True
+        except Exception:
+            pass
+        try:
+            return await page.goto(*args, **kwargs)
+        except PlaywrightError as exc:
+            code = re.match(r"(?:Page|Frame)\.goto: net::(ERR_[A-Z_]+)\b", str(exc))
+            if observing and code and code[1] not in {"ERR_ABORTED", "ERR_BLOCKED_BY_CLIENT"}:
+                # 応答・要求を取り直さず、Chromium が遅れて表示する内部文書だけを待つ。
+                # timeout/待機失敗は元の goto の例外を保つ。cancel/AbortScan は伝播する。
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(loaded, _ERROR_PAGE_WAIT_SECONDS)
+            raise
+    finally:
+        loaded.cancel()
+        for event, callback in listeners:
+            with contextlib.suppress(Exception):
+                page.remove_listener(event, callback)
 
 
 def _playwright_proxy_options(proxy: str) -> dict[str, str] | None:
@@ -2482,7 +2524,7 @@ class BrowserManager:
             for attempt in range(attempts):
                 self._check_phase_fence(f"navigate:attempt_{attempt}", url)
                 try:
-                    response = await self.page.goto(url, wait_until=wait_until, timeout=self.timeout)
+                    response = await _goto_with_error_page(self.page, url, wait_until=wait_until, timeout=self.timeout)
                     self.last_navigation_status = response.status if response else None
                     if (
                         response is not None
@@ -4289,8 +4331,8 @@ class BrowserManager:
         if aborted:
             for _ in range(2):
                 try:
-                    await page.goto(
-                        current_url_before, wait_until="domcontentloaded", timeout=8000
+                    await _goto_with_error_page(
+                        page, current_url_before, wait_until="domcontentloaded", timeout=8000
                     )
                 except Exception:
                     pass
