@@ -474,12 +474,44 @@ def _api_plan_field_name(method: str, url: str, pointer: str) -> str:
 def _skip_url_key(url: str) -> str:
     """飛ばした欄の照合・保存に使う URL キー（次の実行でも一致するもの）。
 
+    出力で伏せる値もここで伏せる（保存後の行と一致させる。区別できない URL は飛ばす側へ倒す）。
+    """
+    return output_masks.mask_identity(_live_url_key(url))
+
+
+def _live_url_key(url: str) -> str:
+    """実行中の送り先を見分けるキー（出力で伏せる値は残すので、保存しない）。
+
     ``key_url`` は登録済みの値しか伏せないので、秘密らしい名前の引数と userinfo は先に落とす。
     ``key_url`` の伏せ字には実行ごとに変わる印があり、そのままだと再開で指定が外れて黙って
     検査する。印の中身だけ落とす（秘密の値だけが違う URL は同じページとして扱う）。
     """
     safe = url_scope.redact_url(url, drop_userinfo=True)
     return re.sub("\x1e[^\x1e]*\x1e", "\x1e\x1e", key_url(safe))
+
+
+# 保存した指定の伏せ字。旧版が伏せ字の中を伏せ直した形も、内側の 1 つを任意の文字列と読めば当たる。
+_HIDDEN = re.compile(rf"{re.escape(output_masks.MARK)}|\[REDACTED:[^\]]*\]")
+
+
+def _covers(saved, current, url: bool) -> bool:
+    """伏せた所を任意の文字列と読んで当たるか。URL では区切り（/ ? # &）をまたがない。"""
+    parts = _HIDDEN.split(saved) if isinstance(saved, str) else []
+    hole = "[^/?#&]+" if url else ".+"
+    return saved == current or (len(parts) > 1 and re.fullmatch(hole.join(map(re.escape, parts)), current, re.S) is not None)
+
+
+def _skip_listed(skips, ref: tuple, loaded=()) -> bool:
+    """page・url_param・api の指定にあるか。*loaded* だけは伏せた所を任意の文字列と読む。"""
+    return ref in skips or any(
+        len(row) == len(ref) and all(_covers(saved, now, url=i == 1) for i, (saved, now) in enumerate(zip(row, ref)))
+        for row in loaded)
+
+
+def _masked_skip(row: tuple) -> bool:
+    """伏せ字を含む指定。値だけ違う別の欄と同じ形になるので、相手を見分けられない。"""
+    return any(isinstance(part, str) and (output_masks.MARK in part or url_scope.has_secret_marker(part))
+               for part in row)
 
 
 def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
@@ -494,7 +526,8 @@ def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
     ])
     return ("form", _skip_url_key(page_url), (form.get("method") or "GET").upper(),
             _skip_url_key(urljoin(page_url, form.get("action") or page_url)),
-            hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16], name)
+            hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16],
+            output_masks.mask_identity(name))
 
 
 def _digits_only_differ(a: str, b: str) -> bool:
@@ -508,7 +541,7 @@ def _digits_only_differ(a: str, b: str) -> bool:
             and [(k, digitless(v)) for k, v in qa] == [(k, digitless(v)) for k, v in qb])
 
 
-def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) -> list[tuple]:
+def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str, loaded=()) -> list[tuple]:
     """この欄に当たる保存済みの指定を ``(指定, 理由)`` で返す（純粋）。理由は 1 対 1 なら ""。
 
     送り先と中身の両方が同じものがあればそれ。無ければ、送り先か中身の片方が同じものすべて
@@ -516,30 +549,44 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
     ページのどこにも無ければ、数字だけ違う送り先も加える（位置で番号が付く場合）。元の path の
     ものが無ければ、元の path のフォームも加える。どれも無ければこの欄を持つ同じ method のフォームすべて
     （止めたフォームへ送らないことを優先する）。利用者が「検査してよい」とした欄には、完全に一致する
-    指定だけを当てる。
+    指定だけを当てる。指定の送り先が伏せ字を含むときは送り先と中身から推測せず、この欄を持つ同じ method の
+    フォームすべて。*loaded*（checkpoint から読んだ伏せ字入りの指定）は、ページと欄名の伏せた所を任意の文字列と読む。
     """
     ref = _form_skip_ref(page_url, form, name)
-    peers = [peer for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
+    pairs = [(peer, other) for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
              if (peer := _form_skip_ref(page_url, other, name))[2] == ref[2]]
+    peers = [peer for peer, _ in pairs]
 
     def path(url):
         return urlsplit(url)[:3]
 
     matches = []
     for saved in skips:
-        if len(saved) != 6 or saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
+        if len(saved) != 6 or saved[0] != "form" or saved[2] != ref[2]:
             continue
-        hit = [p for p in peers if p == saved]
+        wild = saved in loaded
+
+        def same(i):
+            return saved[i] == ref[i] or (wild and _covers(saved[i], ref[i], url=i == 1))
+
+        if not (same(1) and same(5)):
+            continue
+        masked = _masked_skip((saved[3],))
+        # 伏せた送り先は別のフォームと見分けられない
+        hit = peers if masked else [p for p in peers if p[3:5] == saved[3:5]]
         if not hit:
             hit = [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
             if hit and not any(p[4] == saved[4] for p in peers):
-                hit += [p for p in peers if _digits_only_differ(p[3], saved[3])]
+                # 今の送り先が伏せられると番号が消えるので、伏せる前の形でも比べる
+                hit += [p for p, other in pairs if any(_digits_only_differ(url, saved[3]) for url in (
+                    p[3], _live_url_key(urljoin(page_url, other.get("action") or page_url))))]
             near = [p for p in peers if path(p[3]) == path(saved[3])]
             if not any(p in near for p in hit):
                 hit += near
             hit = hit or peers
-        if ref in hit and (saved == ref or ("allow", *ref, saved[3], saved[4]) not in skips):
-            reason = "ambiguous" if len(hit) > 1 else "" if hit[0] == saved else "changed"
+        allow = ("allow", *ref, saved[3], saved[4])
+        if ref in hit and (saved == ref or allow not in skips or _masked_skip(saved) or _masked_skip(allow)):
+            reason = "ambiguous" if masked or len(hit) > 1 else "" if hit[0] == saved else "changed"
             matches.append((saved, reason))
     return matches
 
@@ -2090,10 +2137,27 @@ class ScanEngine:
             summary["budget_skipped"] = sorted(set(skipped))
         return summary
 
+    @property
+    def _user_skips(self) -> set:
+        """利用者が飛ばす指定。保存した後で伏せる値が増えても外れないよう、読むたびに今の形へそろえる。"""
+        # ponytail: 読むたびに全指定を伏せ直す。指定が数百を超えて遅ければ、規則ごとに覚える。
+        return {output_masks.mask_skip_row(row) for row in self.__dict__.get("_saved_skips", ())}
+
+    @_user_skips.setter
+    def _user_skips(self, rows) -> None:
+        self.__dict__["_saved_skips"] = rows
+
+    @property
+    def _wild_skips(self) -> set:
+        """checkpoint から読んだ伏せ字入りの指定。再開で登録が変わると値がそのまま見えるので、緩く照合する。"""
+        return {output_masks.mask_skip_row(row) for row in self.__dict__.get("_loaded_skips", ()) if _masked_skip(row)}
+
     def _is_user_skipped(self, ref: tuple) -> bool:
         """利用者が飛ばした欄か。ページごと飛ばした場合はその URL の全欄。"""
         skips = getattr(self, "_user_skips", None)
-        return bool(skips) and (ref in skips or ("page", ref[1]) in skips)
+        ref = (*ref[:-1], output_masks.mask_identity(ref[-1]))
+        wild = getattr(self, "_wild_skips", ())
+        return bool(skips) and (_skip_listed(skips, ref, wild) or _skip_listed(skips, ("page", ref[1]), wild))
 
     def _note_user_skip(self, url: str, name: str, location: str, dom_index: int = -1) -> None:
         """飛ばした欄を数える（checkpoint は完了にしない。レポート・coverage・console へ出す）。"""
@@ -2103,6 +2167,10 @@ class ScanEngine:
         if target in self._skipped_targets:
             return
         self._skipped_targets.add(target)
+        name_key = output_masks.mask_identity(name)   # 伏せた指定に当たった欄は、相手を見分けられない
+        if _masked_skip((target[0], name_key)) or any(
+                _covers(row[1], target[0], url=True) for row in getattr(self, "_wild_skips", ())):
+            self.__dict__.setdefault("_skip_reasons", {})[(target[0], dom_index, name)] = "ambiguous"
         reason = getattr(self, "_skip_reasons", {}).get((target[0], dom_index, name))
         console.print(f"  [yellow]利用者が飛ばした欄:[/yellow] {name} @ {url}"
                       + (f"（{_SKIP_REASONS[reason]}）" if reason else ""))
@@ -2113,10 +2181,13 @@ class ScanEngine:
         if not skips:
             return False
         key = _skip_url_key(page_url)
-        if ("page", key) in skips:
+        wild = getattr(self, "_wild_skips", ())
+        if _skip_listed(skips, ("page", key), wild):
             return True
-        matches = _match_form_skips(skips, page_url, forms, form, name)
+        matches = _match_form_skips(skips, page_url, forms, form, name, wild)
         reason = next((r for _, r in matches if r), "")
+        if any(_masked_skip(row) for saved, _ in matches for row in (saved, _form_skip_ref(page_url, form, name))):
+            reason = "ambiguous"
         if reason:
             if not hasattr(self, "_skip_reasons"):
                 self._skip_reasons = {}
@@ -2134,10 +2205,10 @@ class ScanEngine:
         if not getattr(self, "_user_skips", None):
             return False
         from wscan.attack_planner import _json_leaf_pointers
-        key, method = _skip_url_key(url), (method or "POST").upper()
+        key, live, method = _skip_url_key(url), _live_url_key(url), (method or "POST").upper()
 
         def same(other_url, other_method) -> bool:
-            return _skip_url_key(other_url) == key and (other_method or "GET").upper() == method
+            return _live_url_key(other_url) == live and (other_method or "GET").upper() == method
 
         def api_row(op_url, op_method, pointer):
             name = _api_plan_field_name(op_method, op_url, pointer)
@@ -2166,7 +2237,7 @@ class ScanEngine:
         if rows:
             skipped = all(row[0] for row in rows)
         else:
-            skipped = ("page", key) in self._user_skips
+            skipped = _skip_listed(self._user_skips, ("page", key), getattr(self, "_wild_skips", ()))
         if not skipped:
             return False
         for _skipped, row_url, name, location, dom in rows:
@@ -2193,9 +2264,9 @@ class ScanEngine:
             name = details.get("source_field") or name
         if location in ("json_body", "xml_body"):
             name = f.injection_pointer
-        key = _skip_url_key(url)
+        key, name = _skip_url_key(url), output_masks.mask_identity(name)
         return any(
-            t_url == key and t_name == name and (not location or t_location == location)
+            output_masks.mask_identity(t_url) == key and output_masks.mask_identity(t_name) == name and (not location or t_location == location)
             and (location != "form" or f.injection_dom_index < 0 or t_dom == f.injection_dom_index)
             for t_url, t_location, t_dom, t_name in targets
         )
@@ -3587,7 +3658,7 @@ class ScanEngine:
                 )
             else:
                 state = loaded
-                self._user_skips = {tuple(row) for row in state.user_skipped}
+                self._user_skips = self._loaded_skips = {tuple(row) for row in state.user_skipped}
                 # 前回すでに送信のあった単位（適応段の再開で同じ値を送り直さないため）
                 self._resumed_sent_units = frozenset(
                     state.payload_fingerprints
@@ -6968,25 +7039,26 @@ class ScanEngine:
 
     def _plan_skip_ref(self, url: str, page, fp) -> tuple:
         """計画の 1 行が指す欄の識別子。"""
+        name = output_masks.mask_identity(fp.name)
         if fp.is_url_param:
-            return ("url_param", _skip_url_key(url), fp.name)
+            return ("url_param", _skip_url_key(url), name)
         form = self._plan_skip_form(page, fp)
         if form is not None:
             return _form_skip_ref(url, form, fp.name)
-        return ("api", _skip_url_key(url), fp.name)   # JSON 本文の欄（form を持たない）
+        return ("api", _skip_url_key(url), name)   # JSON 本文の欄（form を持たない）
 
     def _restore_skip_marks(self, pages: list, plans: dict) -> dict:
         """保存してある「飛ばす」を計画へ反映し、確認前の状態（``_record_skip_marks`` に渡す）を返す。"""
-        skips = getattr(self, "_user_skips", set())
+        skips, wild = getattr(self, "_user_skips", set()), getattr(self, "_wild_skips", ())
         by_url = {page.url: page for page in pages}
         for url, plan in plans.items():
-            plan.skip = ("page", _skip_url_key(url)) in skips
+            plan.skip = _skip_listed(skips, ("page", _skip_url_key(url)), wild)
             for fp in plan.fields:
                 page = by_url.get(url)
                 form = self._plan_skip_form(page, fp)
                 fp.skip = plan.skip or (
                     ScanEngine._form_field_skipped(self, url, page.forms, form, fp.name)
-                    if form is not None else self._plan_skip_ref(url, page, fp) in skips)
+                    if form is not None else _skip_listed(skips, self._plan_skip_ref(url, page, fp), wild))
         return {id(row): row.skip for plan in plans.values() for row in (plan, *plan.fields)}
 
     def _record_skip_marks(self, pages: list, plans: dict, shown: dict) -> None:
@@ -7011,9 +7083,10 @@ class ScanEngine:
             elif shown[id(plan)]:
                 pages_off.add(page_ref)
                 new.update(ref for ref, fp in rows if fp.skip)   # 残りは行ごとの指定で飛ばし続ける
-        released = [row for row in released if row[0] not in kept]   # 見分けられない行が残れば飛ばす
+        # 見分けられない行が残れば飛ばす。伏せ字を含む指定は画面に無い別の欄も指すので解かない
+        released = [row for row in released if row[0] not in kept and not _masked_skip(row[0])]
         skips = (getattr(self, "_user_skips", set()) | new) - {row[0] for row in released}
-        skips -= pages_off - kept
+        skips -= {ref for ref in pages_off - kept if not _masked_skip(ref)}
         for ref, url, page, fp in released:
             form = self._plan_skip_form(page, fp)
             if form is not None:

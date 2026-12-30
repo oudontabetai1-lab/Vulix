@@ -5,6 +5,8 @@
 """
 import asyncio
 import collections
+import contextlib
+import itertools
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,12 +14,12 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 
-from wscan import output_masks
+from wscan import output_masks, url_scope
 from wscan.api_spec_importer import RequestTemplate
 from wscan.attack_planner import FieldAttackPlan, PageAttackPlan
 from wscan.browser import BrowserManager
 from wscan.checkpoint import CheckpointState, load_checkpoint
-from wscan.engine import CrawledPage, ScanEngine, _api_plan_field_name, _form_skip_ref
+from wscan.engine import CrawledPage, ScanEngine, _api_plan_field_name, _form_skip_ref, _match_form_skips, _skip_url_key
 from wscan.injection_point import InjectionPoint
 from wscan.scanners import SCANNERS
 from wscan.scanners.base import Finding
@@ -829,3 +831,448 @@ def test_verification_does_not_resubmit_a_skipped_form(tmp_path):
     assert not engine._finding_user_skipped(finding)
     engine._user_skips = {_form_skip_ref(URL, form, "amount")}
     assert engine._finding_user_skipped(finding)
+
+
+# ── 出力で伏せる値が URL・欄名にあっても、指定は外れない ───────────────
+# 値は output_masks だけに登録する（保存で伏せ字になり、照合キーは作り直しになる）。
+HIDE_A, HIDE_B = "DumSkipValA1", "DumSkipValB2"
+
+
+def secret_url(value, tail="list"):
+    return f"http://fixture.test/{value}/{tail}?t={value}"
+
+
+def secret_form(value, field, **extra):
+    return {"index": 0, "method": "POST", "action": secret_url(value, "item"),
+            "inputs": [{"name": field, "type": "text"}], **extra}
+
+
+def secret_setup(value):
+    """飛ばす指定の全種類（form・url_param・api・page）を 1 回の確認で作る材料。"""
+    url, whole, field = secret_url(value), secret_url(value, "whole"), f"f_{value}"
+    api = _api_plan_field_name("POST", url, f"/{value}")
+    pages = [CrawledPage(url=url, html="", depth=0, url_params=[field], forms=[secret_form(value, field)]),
+             CrawledPage(url=whole, html="", depth=0, url_params=[value], forms=[])]
+
+    def plans():
+        rows = [FieldAttackPlan(field, 0, False, 5, [], ""), FieldAttackPlan(field, 0, True, 5, [], ""),
+                FieldAttackPlan(api, 0, False, 5, [], "")]
+        return {url: PageAttackPlan(url=url, page_purpose="", planned_by="llm", fields=rows),
+                whole: PageAttackPlan(url=whole, page_purpose="", planned_by="llm",
+                                      fields=[FieldAttackPlan(value, 0, True, 5, [], "")])}
+    return url, whole, field, api, pages, plans
+
+
+def press_skip(engine, pages, plans, skipped=True):
+    shown = {id(row): row.skip for plan in plans.values() for row in (plan, *plan.fields)}
+    for plan in plans.values():
+        plan.skip = skipped and plan.url.endswith(f"/whole?t={plan.url.rpartition('=')[2]}")
+        for fp in plan.fields:
+            fp.skip = skipped
+    engine._record_skip_marks(pages, plans, shown)
+
+
+def assert_all_skipped(engine, value):
+    url, whole, field, api, pages, plans = secret_setup(value)
+    form = pages[0].forms[0]
+    assert engine._form_field_skipped(url, [form], form, field)
+    assert engine._is_user_skipped(("url_param", _skip_url_key(url), field))
+    assert engine._is_user_skipped(("api", _skip_url_key(url), api))
+    assert engine._is_user_skipped(("url_param", _skip_url_key(whole), "not_listed"))
+    restored = plans()
+    engine._restore_skip_marks(pages, restored)
+    assert all(fp.skip for plan in restored.values() for fp in plan.fields)
+    engine._skip_pages = pages
+    assert engine.write_skipped(form["action"], "POST")
+    assert engine.write_skipped(whole, "POST")   # ページごとの指定
+    engine.api_seed_requests = [RequestTemplate("POST", url, {}, {value: "x"}, "api")]
+    assert engine.write_skipped(url, "POST")
+
+
+def test_every_skip_kind_survives_masked_save_and_load(tmp_path, capsys):
+    url, _whole, field, _api, pages, plans = secret_setup(HIDE_A)
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, review=False)
+        press_skip(engine, pages, plans())
+        assert_all_skipped(engine, HIDE_A)   # 同じ実行の中
+        saved = (tmp_path / "checkpoint.json").read_text(encoding="utf-8")
+        assert HIDE_A not in saved and {row[0] for row in json.loads(saved)["user_skipped"]} == {
+            "form", "url_param", "api", "page"}
+        resumed = make_engine(tmp_path, resume=True, review=False)
+        assert_all_skipped(resumed, HIDE_A)
+        rows = resumed.coverage_summary()["user_skipped"]
+        assert {row["reason"] for row in rows} == {"ambiguous"}   # 伏せた指定は相手を見分けられない
+        assert HIDE_A not in str([row["url"] for row in rows])
+        press_skip(resumed, pages, plans(), skipped=True)
+        assert (json.loads((tmp_path / "checkpoint.json").read_text(encoding="utf-8"))["user_skipped"]
+                == json.loads(saved)["user_skipped"])   # 伏せた形をもう一度伏せても変わらない
+    assert HIDE_A not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", [HIDE_A, "redacted"])   # 後者は伏せ字そのものの一部
+def test_masked_skip_is_stable_after_the_scope_end_sweep(tmp_path, value):
+    url, _whole, field, *_rest, pages, plans = secret_setup(value)
+    for _run in range(3):
+        with output_masks.values_scope([value]):
+            output_masks.add_output_dir(tmp_path)
+            engine = make_engine(tmp_path, resume=_run > 0, review=False)
+            if not _run:
+                press_skip(engine, pages, plans())
+            assert_all_skipped(engine, value)
+            engine._save_checkpoint()
+
+
+def test_an_old_checkpoint_with_masked_rows_is_still_skipped(tmp_path):
+    """この指定の作り方を直す前の checkpoint（保存だけが伏せていた行）をそのまま読む。"""
+    url, whole, field, api, pages, _plans = secret_setup(HIDE_A)
+    mark = output_masks.MARK
+    old = lambda text: text.replace(HIDE_A, mark)
+    with output_masks.values_scope([HIDE_A]):
+        digest = _form_skip_ref(url, pages[0].forms[0], field)[4]
+    rows = [["form", old(url), "POST", old(pages[0].forms[0]["action"]), digest, old(field)],
+            ["url_param", old(url), old(field)], ["api", old(url), old(api)],
+            ["api", old(url), old(_api_plan_field_name("POST", url, f"/{HIDE_A}"))], ["page", old(whole)]]
+    (tmp_path / "checkpoint.json").write_text(json.dumps(
+        {**CheckpointState(target_url=URL, checks=list(CHECKS)).to_dict(), "user_skipped": rows}), encoding="utf-8")
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, resume=True, review=False)
+        form = pages[0].forms[0]
+        assert engine._form_field_skipped(url, [form], form, field)
+        assert engine._is_user_skipped(("url_param", _skip_url_key(url), field))
+        assert engine._is_user_skipped(("api", _skip_url_key(url), api))
+        assert engine._is_user_skipped(("page", _skip_url_key(whole)))
+
+
+def test_resumed_scan_sends_nothing_to_a_skipped_field_with_a_secret_name(tmp_path):
+    url, _whole, field, *_rest = secret_setup(HIDE_A)
+    target = CrawledPage(url=url, html="", depth=0, url_params=[field], forms=[secret_form(HIDE_A, field)])
+
+    def scan(resume):
+        engine = make_engine(tmp_path, monitor=None if resume else Monitor(lambda row, value: value.update(skip=True)),
+                             resume=resume, review=not resume)
+        engine.checkpoint.completed_units.clear()
+
+        async def scenario():
+            await engine._phase_attack([target], await engine._phase_plan([target]))
+
+        asyncio.run(scenario())
+        engine._save_checkpoint()
+        return engine
+
+    with output_masks.values_scope([HIDE_A]):
+        output_masks.add_output_dir(tmp_path)
+        assert scan(False)._browser.sends == []
+        resumed = scan(True)
+        assert resumed._browser.sends == []
+        report = resumed._render_report_templates()
+    # checkpoint・レポート・ログなど、書いたファイルのどれにも値が残らない
+    written = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+    assert report in written and tmp_path / "checkpoint.json" in written
+    assert [path.name for path, data in written.items() if HIDE_A.encode() in data] == []
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_releasing_a_form_never_releases_its_twin_that_differs_only_in_the_secret(tmp_path, capsys, registered):
+    old = item("http://fixture.test/item?do=old", hidden_digest="same")
+    a, b = (item(f"http://fixture.test/item/{value}", hidden_digest="same") for value in (HIDE_A, HIDE_B))
+
+    def scan(engine, *forms):
+        """値が届いたフォームの番号。"""
+        target = CrawledPage(url=LIST, html="", depth=0, url_params=[],
+                             forms=[{**form, "index": index} for index, form in enumerate(forms)])
+        engine._browser.sends.clear()
+
+        async def scenario():
+            await engine._phase_attack([target], await engine._phase_plan([target]))
+
+        asyncio.run(scenario())
+        return {send[1] for send in engine._browser.sends}
+
+    with output_masks.values_scope([HIDE_A, HIDE_B] if registered else []):
+        engine = make_engine(tmp_path, monitor=Monitor(lambda row, value: value.update(skip=False)))
+        engine._user_skips = {_form_skip_ref(LIST, old, "reason")}
+        # A だけを解除する。伏せ字を含む送り先は、解除しても飛ばしたままにする
+        assert scan(engine, a) == (set() if registered else {0})
+        if registered:
+            assert reasons(engine) == {"ambiguous"}
+            assert "指定先を見分けられない" in "".join(capsys.readouterr().out.split())
+            assert "指定先を見分けられない" in engine._render_report_templates().read_text(encoding="utf-8")
+        engine.interactive_plan = False
+        assert 1 not in scan(engine, a, b)   # 同じ実行の中で B が現れる
+        assert engine.write_skipped(b["action"], "POST")
+        resumed = make_engine(tmp_path, resume=True, review=False)
+        resumed.checkpoint = CheckpointState(target_url=URL, checks=list(CHECKS))
+        assert scan(resumed, a, b) == (set() if registered else {0})
+        assert resumed.write_skipped(b["action"], "POST")
+
+
+def test_a_release_recorded_before_the_value_was_registered_stops_applying(tmp_path):
+    old = _form_skip_ref(LIST, item("http://fixture.test/item?do=old", hidden_digest="same"), "reason")
+    forms = [{**item(f"http://fixture.test/item/{HIDE_A}", hidden_digest="same"), "index": 0}]
+    engine = make_engine(tmp_path, review=False)
+    engine._user_skips = {old, ("allow", *_form_skip_ref(LIST, forms[0], "reason"), old[3], old[4])}
+    assert not engine._form_field_skipped(LIST, forms, forms[0], "reason")
+    with output_masks.values_scope([HIDE_A]):   # 実行の途中で登録された
+        assert engine._form_field_skipped(LIST, forms, forms[0], "reason")
+        engine._save_checkpoint()                 # 伏せた allow 行が残る checkpoint になる
+        resumed = make_engine(tmp_path, resume=True, review=False)
+        assert {row[0] for row in resumed._user_skips} == {"form", "allow"}
+        assert resumed._form_field_skipped(LIST, forms, forms[0], "reason")
+
+
+def test_releasing_a_masked_row_or_page_keeps_the_other_address_skipped(tmp_path):
+    url, whole = secret_url(HIDE_A), secret_url(HIDE_A, "whole")
+    pages = [CrawledPage(url=u, html="", depth=0, url_params=["q"], forms=[]) for u in (url, whole)]
+    plans = {u: PageAttackPlan(url=u, page_purpose="", planned_by="llm",
+                               fields=[FieldAttackPlan("q", 0, True, 5, [], "")]) for u in (url, whole)}
+    with output_masks.values_scope([HIDE_A, HIDE_B]):
+        others = (("url_param", _skip_url_key(secret_url(HIDE_B)), "q"),
+                  ("page", _skip_url_key(secret_url(HIDE_B, "whole"))))
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = set(others)
+        shown = engine._restore_skip_marks(pages, plans)
+        for plan in plans.values():
+            plan.skip = plan.fields[0].skip = False
+        engine._record_skip_marks(pages, plans, shown)
+        assert all(engine._is_user_skipped(ref) for ref in others)
+
+
+def test_a_url_differing_only_in_the_secret_is_skipped_as_ambiguous(tmp_path):
+    with output_masks.values_scope([HIDE_A, HIDE_B]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {("url_param", _skip_url_key(secret_url(HIDE_A)), "q")}
+        assert engine._is_user_skipped(("url_param", _skip_url_key(secret_url(HIDE_B)), "q"))
+        engine._note_user_skip(secret_url(HIDE_B), "q", "url_param")
+        assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"
+        # 見分けられなくても、書き込み先の判断に別の送り先の欄は混ぜない
+        engine._skip_pages = [CrawledPage(url=URL, html="", depth=0, url_params=[], forms=[
+            secret_form(HIDE_A, "amount"), {**secret_form(HIDE_B, "other"), "index": 1}])]
+        engine._user_skips = {_form_skip_ref(URL, secret_form(HIDE_A, "amount"), "amount")}
+        assert engine.write_skipped(secret_url(HIDE_A, "item"), "POST")
+
+
+def test_verification_of_a_restored_finding_keeps_a_masked_field_name_skipped(tmp_path):
+    name = f"f_{HIDE_A}"
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, review=False)
+        engine._note_user_skip(URL, name, "url_param")
+        restored = Finding(check_type="xss", severity="high", url=URL, payload="", evidence="",
+                           field_name=output_masks.mask(name), injection_location="url_param")
+        assert engine._finding_user_skipped(restored)
+
+
+def test_skip_references_without_secrets_are_unchanged(tmp_path):
+    url, whole, field, api, pages, plans = secret_setup("plain-value")
+    for scope in (output_masks.values_scope([]), output_masks.values_scope([HIDE_A])):
+        with scope:
+            engine = make_engine(tmp_path, review=False)
+            engine._user_skips = set()
+            press_skip(engine, pages, plans())
+            digest = _form_skip_ref(url, pages[0].forms[0], field)[4]
+            assert engine._user_skips == {
+                ("form", url, "POST", pages[0].forms[0]["action"], digest, field),
+                ("url_param", url, field), ("api", url, api), ("url_param", whole, "plain-value"),
+                ("page", whole)}
+            assert not engine._is_user_skipped(("url_param", _skip_url_key(secret_url("other")), field))
+            engine._note_user_skip(url, field, "url_param")
+            assert "reason" not in engine.coverage_summary()["user_skipped"][0]
+
+
+def test_a_numeric_secret_in_a_destination_is_still_a_numbered_neighbour(tmp_path):
+    """秘密に当たらない指定の結果は、値を登録しても変わらない（番号違いの送り先の判定）。"""
+    def form(number, digest):
+        return item(f"http://fixture.test/item?i={number}", hidden_digest=digest)
+
+    saved = _form_skip_ref(LIST, form(7, "a"), "reason")
+    forms = [form(7, "b"), form("987654", "c")]
+    for secrets in ([], ["987654"]):
+        with output_masks.values_scope(secrets):
+            assert _match_form_skips({saved}, LIST, forms, forms[1], "reason"), secrets
+
+
+def test_skips_saved_before_the_value_was_registered_still_apply(tmp_path):
+    """保存した後で伏せる値が増えても（再開時・実行中の登録）、指定は外れない。"""
+    *_ids, pages, plans = secret_setup(HIDE_A)
+    engine = make_engine(tmp_path, review=False)
+    press_skip(engine, pages, plans())
+    with output_masks.values_scope([HIDE_A]):
+        assert_all_skipped(engine, HIDE_A)   # 同じ実行の中で後から登録した
+        assert_all_skipped(make_engine(tmp_path, resume=True, review=False), HIDE_A)
+
+
+@pytest.mark.parametrize("registered", [[], [HIDE_B], [HIDE_A, HIDE_B]])
+def test_skips_saved_masked_still_apply_when_the_resume_registers_less_or_other_values(tmp_path, registered):
+    """再開で値の登録が消える・変わると値はそのまま見える。保存した伏せ字はそこにも当てて飛ばす。"""
+    url, whole, field, api, pages, plans = secret_setup(HIDE_A)
+    with output_masks.values_scope([HIDE_A]):
+        press_skip(make_engine(tmp_path, review=False), pages, plans())
+    url_scope.clear_secret_values()
+    with output_masks.values_scope(registered):
+        engine = make_engine(tmp_path, resume=True, review=False)
+        engine._skip_pages = pages
+        restored = plans()
+        engine._restore_skip_marks(pages, restored)
+        assert all(f.skip for plan in restored.values() for f in plan.fields)
+        assert engine._form_field_skipped(url, pages[0].forms, pages[0].forms[0], field)
+        assert engine._is_user_skipped(("url_param", _skip_url_key(url), field))
+        assert engine._is_user_skipped(("api", _skip_url_key(url), api))
+        assert engine._is_user_skipped(("url_param", _skip_url_key(whole), "unlisted"))
+        assert engine.write_skipped(pages[0].forms[0]["action"], "POST")
+        engine._note_user_skip(url, field, "url_param")
+        assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"
+
+
+@pytest.mark.parametrize("secret", ["redacted", "dact", "__red", "acted"])
+def test_nested_marks_written_by_the_older_serializer_still_apply(tmp_path, secret):
+    """旧版は伏せ字の中の秘密の値も伏せ直して保存した（``____redacted____`` など）。"""
+    nested = output_masks.MARK.replace(secret, output_masks.MARK)
+    with output_masks.values_scope([secret]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = engine._loaded_skips = {("url_param", _skip_url_key(LIST), nested)}
+        assert engine._is_user_skipped(("url_param", _skip_url_key(LIST), secret))
+
+
+def users(value):
+    return f"http://fixture.test/users/{value}"
+
+
+def user_form(value, index=0):
+    return {"index": index, "method": "POST", "action": users(value), "inputs": [{"name": "q", "type": "text"}]}
+
+
+def user_row(kind, value):
+    url = _skip_url_key(users(value))
+    return {"page": ("page", url), "url_param": ("url_param", url, "q"), "api": ("api", url, "q"),
+            "form": _form_skip_ref(LIST, user_form(value), "q")}[kind]
+
+
+@pytest.mark.parametrize("kind", ["page", "url_param", "api"])
+def test_a_masked_skip_spreads_only_after_resume_and_only_within_one_segment(tmp_path, kind):
+    """同じ実行では伏せた形の一致だけ。読み込んだ指定は、伏せた所を区切りをまたがない値と読む。"""
+    values = (HIDE_A, "x/edit", "other")
+
+    def skipped(engine):
+        looked_up = "url_param" if kind == "page" else kind
+        return [engine._is_user_skipped((looked_up, _skip_url_key(users(value)), "q")) for value in values]
+
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {user_row(kind, HIDE_A)}
+        assert skipped(engine) == [True, False, False]
+        engine._save_checkpoint()
+        engine = make_engine(tmp_path, resume=True, review=False)
+        assert skipped(engine) == [True, False, True]
+        engine._note_user_skip(users("other"), "q", "url_param")
+        assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"
+
+
+@pytest.mark.parametrize("place", ["users/{}", "users?id={}"])
+def test_an_encoded_secret_with_a_delimiter_stays_skipped_without_the_registration(tmp_path, place):
+    secret = "DumSkip/Val1"
+    url = f"http://fixture.test/{place.format('DumSkip%2FVal1')}"
+    with output_masks.values_scope([secret]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {("url_param", _skip_url_key(url), "q")}
+        engine._save_checkpoint()
+    url_scope.clear_secret_values()
+    assert output_masks.MARK in (tmp_path / "checkpoint.json").read_text()
+    assert "DumSkip" not in (tmp_path / "checkpoint.json").read_text()
+    engine = make_engine(tmp_path, resume=True, review=False)
+    assert engine._is_user_skipped(("url_param", _skip_url_key(url), "q"))
+
+
+def test_a_release_does_not_lift_a_masked_name_when_the_resume_shows_the_raw_value(tmp_path):
+    """欄名だけが伏せ字の指定は、再開で生の欄名が見えても解除できない。"""
+    form = secret_form("plain", f"f_{HIDE_A}")
+    name = f"f_{HIDE_A}"
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {_form_skip_ref(LIST, form, name)}
+        engine._save_checkpoint()
+    url_scope.clear_secret_values()
+    engine = make_engine(tmp_path, resume=True, review=False)
+    ref = _form_skip_ref(LIST, form, name)
+    engine._user_skips = engine._user_skips | {("allow", *ref, ref[3], ref[4])}
+    assert engine._form_field_skipped(LIST, [form], form, name)
+
+
+@pytest.mark.parametrize("secret, masked", [(HIDE_A, True), ("test", False)])   # "test" は伏せ字の札にも現れる
+@pytest.mark.parametrize("kind", ["page", "url_param", "api", "form"])
+def test_skips_follow_a_secret_also_registered_for_redaction(tmp_path, kind, secret, masked):
+    """試験値の秘密は url_scope にも登録され、照合キーの URL は [REDACTED:…] になる。保存行も同じ形へそろえる。"""
+    forms = [user_form(secret), user_form("x/edit", 1)]
+
+    def skipped(engine):
+        if kind == "form":
+            return [engine._form_field_skipped(LIST, forms, form, "q") for form in forms]
+        looked_up = "url_param" if kind == "page" else kind
+        return [engine._is_user_skipped((looked_up, _skip_url_key(users(value)), "q")) for value in (secret, "x/edit")]
+
+    engine = make_engine(tmp_path, review=False)
+    engine._user_skips = {user_row(kind, secret)}
+    engine._save_checkpoint()
+    with url_scope.secret_scope(), output_masks.values_scope([secret] if masked else []):
+        url_scope.register_secret_values([("test_value", secret)])
+        expected = [True, kind == "form"]   # 伏せた送り先のフォームは、同じ欄名をまとめて飛ばす
+        assert skipped(engine) == expected   # 実行の途中で登録が増えた
+        for _ in range(2):   # 再開し、保存し直しても伏せ字は入れ子にならない
+            engine = make_engine(tmp_path, resume=True, review=False)
+            assert skipped(engine) == expected
+            assert engine._user_skips == {user_row(kind, secret)}
+            engine._save_checkpoint()
+
+
+def nested_form(value, path="item?i=0", name="q", **extra):
+    return {"method": "POST", "action": f"{users(value)}/{path}", "inputs": [{"name": name, "type": "text"}], **extra}
+
+
+@contextlib.contextmanager
+def saved_then(tmp_path, save, resume, form):
+    """*form* を飛ばして保存し、*resume* の登録で再開した engine と登録の範囲（None なら同じ実行のまま）。"""
+    with output_masks.values_scope(save):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {_form_skip_ref(LIST, form, "q")}
+        engine._save_checkpoint()
+        if resume is None:
+            yield engine
+            return
+    url_scope.clear_secret_values()
+    with output_masks.values_scope(resume):
+        yield make_engine(tmp_path, resume=True, review=False)
+
+
+@pytest.mark.parametrize("save, resume", [
+    ([HIDE_A], None), ([HIDE_A], [HIDE_A]), ([HIDE_A], []), ([HIDE_A], [HIDE_B]), ([], [HIDE_A]),
+    ([HIDE_A, HIDE_B], None), ([HIDE_A, HIDE_B], [HIDE_A, HIDE_B])])
+@pytest.mark.parametrize("stopped", ["item?i=0", "items/0/delete"])
+def test_a_masked_destination_never_releases_the_chosen_field(tmp_path, stopped, save, resume):
+    """止めたフォームの送り先・中身・並びと隣のフォームをどう変えても、止めた欄は飛ぶ。
+
+    送り先の変化には、数字だけ違う送り先（items/0 → items/1、i=0 → i=1）と、同じ path の query の変化を含む。
+    """
+    paths = ["item?i=0", "item?i=1", "item?q=x", "items/0/delete", "items/1/delete", "v2/item"]
+    contents = [{}, {"labels": "changed"}]
+    chosen = [nested_form(HIDE_A, path, **extra) for path, extra in itertools.product(paths, contents)]
+    chosen.append({**nested_form(HIDE_A), "action": "http://fixture.test/moved"})   # 秘密の無い送り先へ移った
+    siblings = [None] + [nested_form(value, path, **extra) for value, path, extra
+                         in itertools.product([HIDE_B, "x/y", "other"], paths, contents)]
+    with saved_then(tmp_path, save, resume, nested_form(HIDE_A, stopped)) as engine:
+        for form, sibling, first in itertools.product(chosen, siblings, (True, False)):
+            forms = [form] if sibling is None else [form, sibling] if first else [sibling, form]
+            assert engine._form_field_skipped(LIST, forms, form, "q"), (form, sibling, first)
+
+
+@pytest.mark.parametrize("resume", [None, [HIDE_A], []])
+def test_a_masked_destination_keeps_to_its_page_field_and_method(tmp_path, resume):
+    with saved_then(tmp_path, [HIDE_A], resume, nested_form(HIDE_A)) as engine:
+        other = nested_form("other", name="r")
+        both = {**nested_form("other"), "inputs": [{"name": "q", "type": "text"}, {"name": "r", "type": "text"}]}
+        get = {**nested_form(HIDE_A), "method": "GET"}
+        assert not engine._form_field_skipped(LIST, [other], other, "r")
+        assert not engine._form_field_skipped(LIST, [both], both, "r")
+        assert not engine._form_field_skipped(LIST, [get], get, "q")
+        assert not engine._form_field_skipped(f"{LIST}/next", [both], both, "q")
+        assert engine._form_field_skipped(LIST, [both], both, "q")
+        assert [reason for _, reason in _match_form_skips(engine._user_skips, LIST, [both], both, "q")] == ["ambiguous"]
+        engine._note_user_skip(LIST, "q", "form", 0)
+        assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"
