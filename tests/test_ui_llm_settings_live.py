@@ -706,3 +706,70 @@ def test_seven_capabilities_keep_source_and_timestamp(live):
     assert caps['vision']['state'] == 'supported'
     assert caps['vision']['source'] == 'user'
     assert caps['vision']['updated_at']
+
+
+@pytest.mark.parametrize('area', ['roles', 'limits', 'connection', 'duplicate'])
+@pytest.mark.parametrize('failure', ['none', 'save', 'reload'])
+def test_save_blocks_inputs_until_reload_and_restores_on_failure(live, area, failure):
+    _, page, card, path, _, _ = live
+    if area == 'roles':
+        tab(card, 'モデルと役割')
+        card.get_by_label('計画 の予備接続を個別指定', exact=True).check()
+        field = card.get_by_label('計画 の予備接続', exact=True)
+        value, later, label, endpoint = '', 'demo', '役割を保存', '/roles'
+    elif area == 'limits':
+        tab(card, '上限と切り替え')
+        field = card.get_by_label('検査全体の token 上限（空欄で上限なし）', exact=True)
+        value, later, label, endpoint = '100', '50', '上限を保存', '/limits'
+    elif area == 'connection':
+        card.get_by_role('button', name='編集', exact=True).click()
+        field = card.get_by_label('名前', exact=True)
+        value, later, label, endpoint = 'Updated demo', 'Later demo', '保存', '/connections/demo'
+    else:
+        card.get_by_role('button', name='複製', exact=True).click()
+        field = card.get_by_label('複製後の ID', exact=True)
+        value, later, label, endpoint = 'demo-copy', '', '複製を保存', '/connections/demo/duplicate'
+    field.fill(value)
+    save = card.get_by_role('button', name=label, exact=True)
+    disabled_before = card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)')
+    held = []
+    def reload(route):
+        if not held: held.append(route)
+        else: route.continue_()
+    page.route('**/api/v1/settings/llm', reload)
+    if failure == 'save':
+        def reject(route):
+            if route.request.post_data_json.get('check'): route.continue_()
+            else: route.fulfill(status=500, content_type='application/json', body='{"error":"save failed"}')
+        page.route('**/api/v1/settings/llm' + endpoint, reject)
+    save.click()
+    if area == 'duplicate': page.get_by_role('button', name='続ける', exact=True).click()
+    if failure != 'save':
+        for _ in range(100):
+            if held: break
+            page.wait_for_timeout(20)
+        assert held
+        expect(field).to_be_disabled()
+        expect(save).to_be_disabled()
+        if failure == 'reload': held[0].fulfill(status=500, content_type='application/json', body='{"error":"reload failed"}')
+        else: held[0].continue_()
+    if failure != 'none':
+        expect(card.locator('.ui-status').first).to_contain_text('failed')
+        expect(field).to_be_enabled()
+        expect(field).to_have_value(value)
+        expect(save).to_be_enabled()
+        expect(save).to_be_focused()
+        assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == disabled_before
+    elif area in {'connection', 'duplicate'}:
+        expect(card.locator('.llm-connection-editor')).to_have_count(0)
+    else:
+        expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+        expect(save).to_be_enabled()
+        expect(save).to_be_focused()
+        field.fill(later)
+        with page.expect_response(lambda r: r.url.endswith(endpoint) and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+            save.click()
+        expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+        stored = json.loads(path.read_text())['llm']
+        if area == 'roles': assert stored['role_fallbacks'] == {'planner': ['demo']}
+        else: assert stored['budget']['tokens'] == 50

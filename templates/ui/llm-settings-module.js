@@ -133,7 +133,11 @@
       setStatus('確認画面を開けません。画面を読み直して再実行してください。', true); return null;
     };
     async function checkedSave(path, method, payload, trigger, onSuccess, forceConfirm = false) {
-      if (busy) return; busy = true; const g = generation; if (trigger) trigger.disabled = true;
+      if (busy) return; busy = true; const g = generation;
+      const controls = [...ui.root.querySelectorAll('input, select, textarea, button')].map((control) => [control, control.disabled]);
+      const triggerText = trigger?.textContent;
+      controls.forEach(([control]) => { control.disabled = true; });
+      setStatus('保存中…');
       try {
         const checked = await request(method, path, { ...payload, check: true });
         if (!alive(g)) return;
@@ -149,7 +153,14 @@
         setStatus('保存しました'); await onSuccess?.(saved.data);
       } catch (_) {
         if (alive(g)) setStatus('サーバーに接続できません。serve の状態を確認してください。', true);
-      } finally { busy = false; if (alive(g) && trigger) trigger.disabled = false; }
+      } finally {
+        busy = false;
+        if (alive(g)) {
+          controls.forEach(([control, disabled]) => { if (control.isConnected) control.disabled = disabled; });
+          const focusTarget = trigger?.isConnected ? trigger : [...ui.root.querySelectorAll('button')].find((button) => button.textContent === triggerText);
+          (focusTarget || ui.panels.connections.querySelector('button'))?.focus();
+        }
+      }
     }
     function renderConnections() {
       const panel = ui.panels.connections;
@@ -262,7 +273,7 @@
         if (clearHdr.checked || Object.keys(parsedHeaders).length) payload.headers = parsedHeaders;
         if (c) payload.revision = c.revision;
         const path = c ? `/connections/${encodeURIComponent(c.id)}` : '/connections';
-        await checkedSave(path, c ? 'PUT' : 'POST', payload, save, async () => { key.value = ''; hdrs.value = ''; form.remove(); await load(); });
+        await checkedSave(path, c ? 'PUT' : 'POST', payload, save, async () => { if (await load()) { key.value = ''; hdrs.value = ''; form.remove(); } });
       });
       actions.append(save, cancel); form.appendChild(actions); p.prepend(form); name.focus();
     }
@@ -338,7 +349,7 @@
       const save = element(doc, 'button', '複製を保存', 'history-btn primary'); save.type = 'button';
       save.addEventListener('click', () => checkedSave(`/connections/${encodeURIComponent(c.id)}/duplicate`, 'POST',
         { id: id.value.trim(), name: name.value, copy_secret: copy.checked }, save,
-        async () => { form.remove(); await load(); }));
+        async () => { if (await load()) form.remove(); }));
       const cancel = element(doc, 'button', '閉じる', 'history-btn'); cancel.type = 'button'; cancel.addEventListener('click', () => form.remove());
       form.append(save, cancel); ui.panels.connections.prepend(form); id.focus();
     }
@@ -426,8 +437,8 @@
     async function load(settings = {}) {
       if (gone) return; const g = generation, requestId = ++loadSerial; if (!settings.quiet) setStatus('LLM 設定を読み込み中…');
       const res = await request('GET', '', null); if (!alive(g) || requestId !== loadSerial) return;
-      if (!res.ok) { setStatus(err(res, 'LLM 設定を読み込めません'), true); return; }
-      data = res.data || {}; renderConnections(); if (!settings.connectionsOnly) { renderRoles(); renderLimits(); } if (!settings.quiet) setStatus('LLM 設定を読み込みました');
+      if (!res.ok) { setStatus(err(res, 'LLM 設定を読み込めません'), true); return false; }
+      data = res.data || {}; renderConnections(); if (!settings.connectionsOnly) { renderRoles(); renderLimits(); } if (!settings.quiet) setStatus('LLM 設定を読み込みました'); return true;
     }
     ui.root.appendChild(element(doc, 'p', 'API キーと追加ヘッダの秘密値は読み戻さず、入力欄は常に空です。保存済みの秘密は空欄の保存で維持されます。', 'ui-note'));
     options.container.appendChild(ui.root); load();
