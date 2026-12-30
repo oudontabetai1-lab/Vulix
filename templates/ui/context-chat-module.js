@@ -982,11 +982,9 @@
       });
     }
 
-    async function loadStatus(isCurrent = () => true) {
-      if (!isCurrent()) return;
+    async function loadStatus() {
       if (!scopeClient) return;
       const res = await scopeClient.get('/api/v1/context-chat/status');
-      if (!isCurrent()) return;
       if (res && res.isSuccess() && res.data) {
         advisorStatus = res.data.advisor || null;
         scopes = Array.isArray(res.data.scopes) ? res.data.scopes : [];
@@ -1006,8 +1004,7 @@
       renderScopeSelectors();
     }
 
-    async function loadScopeData(isCurrent = () => true) {
-      if (!isCurrent()) return;
+    async function loadScopeData() {
       const scopeAssessment = currentAssessmentId;
       const scopeScan = currentScanId;
       const tools = panel.querySelector('#ctxAdvisorTools');
@@ -1031,7 +1028,7 @@
         scopeClient.get(`/api/v1/context-chat/catalog?${q}`),
         scopeClient.get(`/api/v1/context-chat/conversations?${q}`),
       ]);
-      if (!isCurrent() || scopeAssessment !== currentAssessmentId || scopeScan !== currentScanId) return;
+      if (scopeAssessment !== currentAssessmentId || scopeScan !== currentScanId) return;
       catalog = (catRes && catRes.isSuccess() && catRes.data) ? catRes.data : null;
       conversations = (convRes && convRes.isSuccess() && convRes.data && Array.isArray(convRes.data.conversations))
         ? convRes.data.conversations
@@ -1040,9 +1037,7 @@
         const keep = activeConversation && conversations.some((c) => c.id === activeConversation.id)
           ? activeConversation.id
           : conversations[0].id;
-        if (!isCurrent()) return;
-        await selectConversation(keep, isCurrent);
-        if (!isCurrent()) return;
+        await selectConversation(keep);
       } else {
         activeConversation = null;
         resolvedContext = null;
@@ -1053,12 +1048,11 @@
       renderMessages();
     }
 
-    async function selectConversation(convId, isCurrent = () => true) {
-      if (!isCurrent()) return;
+    async function selectConversation(convId) {
       if (!scopeClient || !convId) return;
       const q = `assessment_id=${encodeURIComponent(currentAssessmentId)}&scan_id=${encodeURIComponent(currentScanId)}`;
       const res = await scopeClient.get(`/api/v1/context-chat/conversations/${encodeURIComponent(convId)}?${q}`);
-      if (!isCurrent() || q !== `assessment_id=${encodeURIComponent(currentAssessmentId)}&scan_id=${encodeURIComponent(currentScanId)}`) return;
+      if (q !== `assessment_id=${encodeURIComponent(currentAssessmentId)}&scan_id=${encodeURIComponent(currentScanId)}`) return;
       if (res && res.isSuccess() && res.data) {
         activeConversation = res.data.conversation || null;
         resolvedContext = res.data.resolved_context || null;
@@ -1116,7 +1110,7 @@
     async function attachItem(item, isCurrent = () => true) {
       if (!isCurrent()) return false;
       if (!item || !item.kind || !item.item_id) return false;
-      if (!isOpen) await open(isCurrent);
+      if (!isOpen) await open();
       if (!isCurrent()) return false;
       if (item.scan_id && item.scan_id !== currentScanId) {
         scopeVersion += 1;
@@ -1159,7 +1153,7 @@
         currentAssessmentId === operation.assessmentId && currentScanId === operation.scanId &&
         operation.isCurrent() : () => true;
       if (!isCurrent()) return false;
-      await open(isCurrent);
+      await open();
       if (!isCurrent()) return false;
       const redact = global.VulixWorkspaceModule ? global.VulixWorkspaceModule.redactWorkspaceText : String;
       const match = catalog && (catalog.pages || []).find(item => redact(item.url) === redact(url));
@@ -1249,14 +1243,11 @@
       }
     }
 
-    async function open(isCurrent = () => true) {
-      if (!isCurrent()) return;
+    async function open() {
       if (!panel.children.length) buildShell();
       setToggleState(true);
-      await loadStatus(isCurrent);
-      if (!isCurrent()) return;
-      await loadScopeData(isCurrent);
-      if (!isCurrent()) return;
+      await loadStatus();
+      await loadScopeData();
       const closeBtn = panel.querySelector('#ctxChatCloseBtn');
       if (closeBtn && typeof closeBtn.focus === 'function') closeBtn.focus();
     }

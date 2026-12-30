@@ -355,3 +355,9 @@ def test_pending_manual_attachment_is_cancelled(transition, stage):
         writes=[r.post_data_json for r in requests if r.method=='PUT' and r.url.endswith('/context')]
         assert len(writes) == (1 if transition == 'none' else 0)
         if writes: assert writes[0]['scan_id'] == '20261026_100000'
+        assert page.locator('#contextChatPanel').is_visible()
+        page.wait_for_function("() => document.getElementById('ctxChatAdvisorBanner').dataset.state !== 'loading'")
+        expected_scan = '20261026_102000' if transition == 'scan' else '20261026_100000'
+        assert page.locator('#ctxChatScanSelect').input_value() == expected_scan
+        if transition != 'none' and stage != 'create':
+            assert not [r for r in requests if r.method == 'POST' and r.url.endswith('/context-chat/conversations')]
