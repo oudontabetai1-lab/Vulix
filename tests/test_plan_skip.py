@@ -1126,5 +1126,100 @@ def test_nested_marks_written_by_the_older_serializer_still_apply(tmp_path, secr
     nested = output_masks.MARK.replace(secret, output_masks.MARK)
     with output_masks.values_scope([secret]):
         engine = make_engine(tmp_path, review=False)
-        engine._user_skips = {("url_param", _skip_url_key(LIST), nested)}
+        engine._user_skips = engine._loaded_skips = {("url_param", _skip_url_key(LIST), nested)}
         assert engine._is_user_skipped(("url_param", _skip_url_key(LIST), secret))
+
+
+def users(value):
+    return f"http://fixture.test/users/{value}"
+
+
+def user_form(value, index=0):
+    return {"index": index, "method": "POST", "action": users(value), "inputs": [{"name": "q", "type": "text"}]}
+
+
+def user_row(kind, value):
+    url = _skip_url_key(users(value))
+    return {"page": ("page", url), "url_param": ("url_param", url, "q"), "api": ("api", url, "q"),
+            "form": _form_skip_ref(LIST, user_form(value), "q")}[kind]
+
+
+@pytest.mark.parametrize("kind", ["page", "url_param", "api", "form"])
+def test_a_masked_skip_spreads_only_after_resume_and_only_within_one_segment(tmp_path, kind):
+    """同じ実行では伏せた形の一致だけ。読み込んだ指定は、伏せた所を区切りをまたがない値と読む。"""
+    values = (HIDE_A, "x/edit", "other")
+    forms = [user_form(value, index) for index, value in enumerate(values)]
+
+    def skipped(engine):
+        if kind == "form":
+            return [engine._form_field_skipped(LIST, forms, form, "q") for form in forms]
+        looked_up = "url_param" if kind == "page" else kind
+        return [engine._is_user_skipped((looked_up, _skip_url_key(users(value)), "q")) for value in values]
+
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {user_row(kind, HIDE_A)}
+        assert skipped(engine) == [True, False, False]
+        engine._save_checkpoint()
+        engine = make_engine(tmp_path, resume=True, review=False)
+        assert skipped(engine) == [True, False, True]
+        if kind == "form":
+            engine._note_user_skip(LIST, "q", "form", 2)
+        else:
+            engine._note_user_skip(users("other"), "q", "url_param")
+        assert engine.coverage_summary()["user_skipped"][0]["reason"] == "ambiguous"
+
+
+@pytest.mark.parametrize("place", ["users/{}", "users?id={}"])
+def test_an_encoded_secret_with_a_delimiter_stays_skipped_without_the_registration(tmp_path, place):
+    secret = "DumSkip/Val1"
+    url = f"http://fixture.test/{place.format('DumSkip%2FVal1')}"
+    with output_masks.values_scope([secret]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {("url_param", _skip_url_key(url), "q")}
+        engine._save_checkpoint()
+    url_scope.clear_secret_values()
+    assert output_masks.MARK in (tmp_path / "checkpoint.json").read_text()
+    assert "DumSkip" not in (tmp_path / "checkpoint.json").read_text()
+    engine = make_engine(tmp_path, resume=True, review=False)
+    assert engine._is_user_skipped(("url_param", _skip_url_key(url), "q"))
+
+
+def test_a_release_does_not_lift_a_masked_name_when_the_resume_shows_the_raw_value(tmp_path):
+    """欄名だけが伏せ字の指定は、再開で生の欄名が見えても解除できない。"""
+    form = secret_form("plain", f"f_{HIDE_A}")
+    name = f"f_{HIDE_A}"
+    with output_masks.values_scope([HIDE_A]):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {_form_skip_ref(LIST, form, name)}
+        engine._save_checkpoint()
+    url_scope.clear_secret_values()
+    engine = make_engine(tmp_path, resume=True, review=False)
+    ref = _form_skip_ref(LIST, form, name)
+    engine._user_skips = engine._user_skips | {("allow", *ref, ref[3], ref[4])}
+    assert engine._form_field_skipped(LIST, [form], form, name)
+
+
+@pytest.mark.parametrize("secret, masked", [(HIDE_A, True), ("test", False)])   # "test" は伏せ字の札にも現れる
+@pytest.mark.parametrize("kind", ["page", "url_param", "api", "form"])
+def test_skips_follow_a_secret_also_registered_for_redaction(tmp_path, kind, secret, masked):
+    """試験値の秘密は url_scope にも登録され、照合キーの URL は [REDACTED:…] になる。保存行も同じ形へそろえる。"""
+    forms = [user_form(secret), user_form("x/edit", 1)]
+
+    def skipped(engine):
+        if kind == "form":
+            return [engine._form_field_skipped(LIST, forms, form, "q") for form in forms]
+        looked_up = "url_param" if kind == "page" else kind
+        return [engine._is_user_skipped((looked_up, _skip_url_key(users(value)), "q")) for value in (secret, "x/edit")]
+
+    engine = make_engine(tmp_path, review=False)
+    engine._user_skips = {user_row(kind, secret)}
+    engine._save_checkpoint()
+    with url_scope.secret_scope(), output_masks.values_scope([secret] if masked else []):
+        url_scope.register_secret_values([("test_value", secret)])
+        assert skipped(engine) == [True, False]   # 実行の途中で登録が増えた
+        for _ in range(2):   # 再開し、保存し直しても伏せ字は入れ子にならない
+            engine = make_engine(tmp_path, resume=True, review=False)
+            assert skipped(engine) == [True, False]
+            assert engine._user_skips == {user_row(kind, secret)}
+            engine._save_checkpoint()

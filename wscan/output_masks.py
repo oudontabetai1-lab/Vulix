@@ -513,8 +513,21 @@ def _checkpoint_schema(scanners, builtins):
     return root
 
 
+# 指定 1 行のうち URL が入る位置。
+_SKIP_URL_SLOTS = {"page": (1,), "url_param": (1,), "api": (1,), "form": (1, 3), "allow": (2, 4, 7)}
+_HIDDEN_PART = re.compile(rf"({re.escape(MARK)}|\[REDACTED:[^\]]*\])")
+
+
 def mask_skip_row(row) -> tuple:
-    """飛ばした欄の指定 1 行を、今の規則で保存する形にそろえる。"""
+    """飛ばした欄の指定 1 行を、今の照合キーと同じ形にそろえる。
+
+    照合キーの URL には ``url_scope`` の伏せ字が先に当たる（試験値の秘密はそちらにも登録される）。
+    既にある伏せ字の中は伏せ直さない。
+    """
+    urls = _SKIP_URL_SLOTS.get(row[0] if row else "", ())
+    row = ["".join(piece if odd % 2 else url_scope.redact_secret_values(piece)
+                   for odd, piece in enumerate(_HIDDEN_PART.split(part)))
+           if index in urls and isinstance(part, str) else part for index, part in enumerate(row)]
     return tuple(_mask_checkpoint(row, _CHECKPOINT_SKIP))
 
 
