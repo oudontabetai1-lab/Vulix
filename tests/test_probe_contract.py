@@ -15,7 +15,7 @@ from wscan.verification_model import ProbeKind
 
 
 SOURCE_REF = "wscan/scanners/xss.py#XSSScanner._scan_json_reflection"
-SOURCE_DIGEST = "b326be7e6c86fca1964f362c54bc3cc2ad008d371947ad055e499168586cea5e"
+SOURCE_DIGEST = "5e2423cc4df7e07c23cf81bf8308315a4b19cee2e33cc4ef602616289c35a672"
 
 
 def raw_ref(kind, name=None):

@@ -2744,6 +2744,7 @@ class PhaseRunOwner:
                 dest_cp = (cp.CheckpointState(user_skipped=copy.deepcopy(head_cp.user_skipped),
                                               llm_usage=copy.deepcopy(head_cp.llm_usage))
                            if rerun else cp.CheckpointState.from_dict(copy.deepcopy(head_cp.to_dict())))
+                dest_cp.payload_catalog = copy.deepcopy(head_cp.payload_catalog)  # やり直しも同じ検査値
                 dest_cp.target_url = output_masks.mask(target_url)
                 dest_cp.checks = list(checks)
                 if test_value_runtime is not None and hasattr(test_value_runtime, "snapshot"):

@@ -58,6 +58,8 @@ _CURRENT_WORKER: ContextVar = ContextVar("wscan_worker", default=None)
 # of a single scan_field call so parallel workers never clobber each other.
 _FIELD_PAYLOAD_OVERRIDES: ContextVar = ContextVar("wscan_payload_overrides", default=None)
 _FIELD_PAYLOAD_STAGE: ContextVar = ContextVar("wscan_payload_stage", default="baseline")
+# 利用者が画面から指定した 1 件を送る task では、検査値カタログを列に混ぜない。
+_PAYLOAD_CATALOG_OFF: ContextVar = ContextVar("wscan_payload_catalog_off", default=False)
 # 未完の送信記録を、scanner が payload を生成した後（最初の送信の直前）に保存する単位の中か。
 _DEFERRED_SEND_MARKER: ContextVar = ContextVar("wscan_deferred_send_marker", default=False)
 # 適応検査の生成が、LLM 枯渇の判断待ちになったか（なった単位は完了にしない）。
@@ -858,7 +860,7 @@ from .oob_email import OOBEmailConfig, EmailSink, make_oob_token, oob_address, r
 console = Console()
 
 CONFIG_DIR = Path(__file__).parent.parent / "config"
-from wscan.state_paths import readable_state_file  # noqa: E402
+from wscan.state_paths import catalog_source_files, readable_state_file  # noqa: E402
 OUTPUT_BASE = Path.cwd() / "output"
 
 
@@ -1405,6 +1407,9 @@ class ScanEngine:
         test_value_profile: str = "",
         test_value: Optional[list] = None,
         test_value_runtime: Optional[object] = None,
+        # 検査値カタログの明示の選択 {"current": カタログ, "revision": int, "selection": {check: set_id}}。
+        # 再開では使わず checkpoint の写しだけを使う。
+        payload_catalog: Optional[dict] = None,
         phase_owner: Optional[object] = None,
         record_phase_execution: bool = False,
     ):
@@ -1722,6 +1727,8 @@ class ScanEngine:
                 payloads_data = merge_community_payloads(payloads_data, community_payloads)
         self.default_payloads = payloads_data
         self.custom_payloads: dict = {}
+        self.payload_catalog_request = payload_catalog
+        self.payload_catalog_snapshot: Optional[dict] = None
         if payloads_file and payloads_file != str(default_payloads_path):
             custom = self._load_yaml(payloads_file)
             for ct in ["sqli", "xss", "os", "ssti", "path_traversal", "header_injection", "open_redirect"]:
@@ -3636,6 +3643,67 @@ class ScanEngine:
     # Checkpoint / resume
     # =========================================================================
 
+    def _init_payload_catalog(self) -> None:
+        """検査値の写しを決める。断るときは何も送らず、checkpoint も書き換えない。
+
+        新規は選択からこの 1 回だけ作り、再開は保存した写しだけを使う。
+        """
+        from wscan import checkpoint as cp, payload_catalog
+
+        request = getattr(self, "payload_catalog_request", None)
+        try:
+            if getattr(self, "resume_dir", ""):
+                owner = getattr(self, "phase_owner", None)
+                state = getattr(owner, "checkpoint_state", None) if phase_gate.authority(owner) else None
+                state = state or cp.load_checkpoint(self.resume_dir)
+                if state is None or state.payload_catalog is None:
+                    if request and request.get("selection"):
+                        console.print("  [yellow][Resume] 検査値カタログの選択は再開には適用しません。[/yellow]")
+                    return
+                if not state.is_compatible_with(self.target_url, self.checks):
+                    raise payload_catalog.CatalogError("snapshot_incompatible")
+                snapshot = payload_catalog.validate_selection(state.payload_catalog)
+            else:
+                selection = {check: set_id for check, set_id in ((request or {}).get("selection") or {}).items()
+                             if check in self.checks}
+                if not selection:
+                    return  # 選んでいない検査はカタログも参照元も読まない
+                self.test_value_runtime.register_secrets()  # 秘密の判定より先に登録する
+                snapshot = payload_catalog.freeze_selection(
+                    request["current"], selection, revision=request["revision"],
+                    sources={(source, logical): path.read_bytes()
+                             for source, path, logical in catalog_source_files() if path.is_file()},
+                    builtin=self._builtin_payload_values(), is_secret=cp.is_secret_value)
+        except payload_catalog.CatalogError as exc:
+            console.print(f"  [red]検査値カタログを使えないため中止します: {exc}[/red]")
+            raise
+        self.payload_catalog_snapshot = snapshot
+        for check, group in snapshot["sets"].items():
+            for reason, count in group["omitted"].items():
+                self.wave_errors.append(f"payload_catalog_omitted:{check}:{reason}:{count}")
+
+    def _builtin_payload_values(self) -> dict:
+        """内蔵の検査が送り得る値。同じ文字列の利用者項目は内蔵扱い（確証できる）。"""
+        from .payload_catalog import STANDARD_CHECKS
+        from .payload_encoder import expand_payloads
+        from .payload_mutator import BYPASS_SEEDS
+        from .scanners import os_injection, sqli
+
+        fixed = {
+            "sqli": [*sqli.AUTH_BYPASS_PAYLOADS, *sqli.TIME_BASED_PAYLOADS,
+                     *(value for pair in sqli.BOOLEAN_PAIRS for value in pair)],
+            "os": os_injection.TIME_BASED_PAYLOADS,
+        }
+        values = {}
+        for check in STANDARD_CHECKS:
+            listed = self.default_payloads.get(check) or []
+            values[check] = {
+                *listed, *fixed.get(check, ()), *BYPASS_SEEDS.get(check, ()),
+                # LLM を使わない列には符号化した変種も入る。
+                *expand_payloads(listed, check, max_variants_per_payload=1, max_total=2 * len(listed)),
+            }
+        return values
+
     def _init_checkpoint(self) -> None:
         """チェックポイントを初期化する。``resume_dir`` 指定時は進捗を復元する。"""
         from wscan import checkpoint as cp
@@ -3756,6 +3824,8 @@ class ScanEngine:
             budget = getattr(getattr(self, "payload_gen", None), "scan_budget_state", None)
             if runtime := getattr(self, "test_value_runtime", None):
                 self.checkpoint.test_values = runtime.snapshot()
+            if (catalog := getattr(self, "payload_catalog_snapshot", None)) is not None:
+                self.checkpoint.payload_catalog = catalog
             if budget is not None:
                 self.checkpoint.llm_usage = budget.snapshot()
             # Finding は all_findings から都度スナップショット（最新を保存）
@@ -5105,6 +5175,7 @@ class ScanEngine:
         self.controller.start(loop, monitor=self.monitor)
 
         # 再開可能スキャン: チェックポイントを初期化（resume 指定時は復元）
+        self._init_payload_catalog()  # 断るときは checkpoint に触る前
         self._init_checkpoint()
         self._start_phase_recording()
         if (not getattr(self, "record_phase_execution", False) and self.checkpoint is not None
@@ -10260,6 +10331,10 @@ class ScanEngine:
             plan_payloads = field_plan.custom_payloads.get(check_name, []) if field_plan else []
             defaults = self.payload_gen.default_payloads.get(check_name, [])
             tried = plan_payloads + [p for p in defaults if p not in plan_payloads]
+            group = (getattr(self, "payload_catalog_snapshot", None) or {}).get("sets", {}).get(check_name)
+            if group and group["mode"] == "replace":
+                # 未送信の内蔵値を送信済みと伝えない。
+                tried = [item["value"] for item in group["items"]]
             # 再構成した静的 list だけでなく、試行台帳に実際に記録された payload
             # （evolution/mutation wave 由来を含む）を先頭に加える。これで adaptive(LLM) が
             # 「本当に送った変種」を観測でき、既に弾かれた形の再提案を避けられる。壊れても
@@ -10575,7 +10650,8 @@ class ScanEngine:
         console.print(
             f"    [bold red][FINDING][/bold red] {label}{loc} — {output_masks.clip(f.evidence, 80)}"
         )
-        if f.payload and self.enable_payload_learning:
+        # 利用者の検査値は学習ファイル（別の保存先）へ写さない。
+        if f.payload and self.enable_payload_learning and "payload_catalog" not in f.evidence_details:
             # 記録の鍵は finding 自身の url の origin（scheme://host[:port]・primary target_url
             # ではない）。マルチオリジンスキャン（target_urls）で origin B の finding を primary
             # バケツへ入れると、B 固有のトークン/コールバックを含む payload が origin A の
@@ -10802,9 +10878,13 @@ class ScanEngine:
                             _notifier.notify_finding(finding, getattr(self, "target_url", ""))
                         )
                     )
+                label = ("[yellow][ASSUMED][/yellow]" if "payload_catalog" in finding.evidence_details
+                         else "[green][CONFIRMED][/green]")
                 console.print(
-                    f"  [green][CONFIRMED][/green] {finding.check_type.upper()} "
+                    f"  {label} {finding.check_type.upper()} "
                     f"on [yellow]{finding.field_name}[/yellow]: reproduced"
+                    + ("（互換性不明の検査値のため未確証）"
+                       if "payload_catalog" in finding.evidence_details else "")
                 )
             elif state == "assumed":
                 # 検証不能は finding を落とさない従来方針を維持しつつ、実再現とは分ける。
@@ -11607,6 +11687,7 @@ class ScanEngine:
         """U-3: Background coroutine — executes manual payloads requested from dashboard."""
         if not self.monitor:
             return
+        _PAYLOAD_CATALOG_OFF.set(True)  # この task だけ
         while self.controller._active:
             try:
                 msg = await asyncio.wait_for(

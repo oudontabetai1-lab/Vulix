@@ -84,6 +84,15 @@ def unit_key(
     return "\x1f".join(parts)
 
 
+def is_secret_value(value: str) -> bool:
+    """checkpoint に平文で残せない値か（候補列と検査値の写しで共通）。"""
+    from wscan import url_scope
+    return bool(
+        url_scope.has_secret_marker(value) or url_scope.contains_secret_value(value)
+        or output_masks.mask(value) != value or output_masks.is_unresolved(value)
+    )
+
+
 @dataclass
 class CheckpointState:
     """スキャン進捗のスナップショット。"""
@@ -115,6 +124,8 @@ class CheckpointState:
     user_skipped: list = field(default_factory=list)
     llm_usage: dict = field(default_factory=dict)
     test_values: Optional[dict] = None
+    # 開始時に固定した検査値カタログの写し。壊れた形もそのまま持ち、再開時の検証で断る。
+    payload_catalog: Optional[dict] = None
     execution: Optional[dict] = None
     adapter_state: Optional[dict] = None
     created_at: float = field(default_factory=time.time)
@@ -451,12 +462,7 @@ class CheckpointState:
             return saved or []
         if not isinstance(candidates, list) or any(not isinstance(item, str) for item in candidates):
             raise ValueError("candidate_payloads_invalid")
-        from wscan import url_scope
-        has_secret = any(
-            url_scope.has_secret_marker(item) or url_scope.contains_secret_value(item)
-            or output_masks.mask(item) != item or output_masks.is_unresolved(item)
-            for item in candidates
-        )
+        has_secret = any(is_secret_value(item) for item in candidates)
         entry = {"version": 1, "source": source, "candidates": list(candidates)}
         if has_secret:
             entry["secret_redacted"] = True
@@ -538,6 +544,7 @@ class CheckpointState:
             # 検査の LLM 予算を設定した実行だけが持つ。
             **({"llm_usage": self.llm_usage} if self.llm_usage else {}),
             **({"test_values": self.test_values} if self.test_values is not None else {}),
+            **({"payload_catalog": self.payload_catalog} if self.payload_catalog is not None else {}),
             **({"execution": self.execution} if self.execution is not None else {}),
             **({"adapter_state": self.adapter_state} if self.adapter_state is not None else {}),
         }
@@ -586,6 +593,7 @@ class CheckpointState:
             user_skipped=[row for row in (data.get("user_skipped") or []) if isinstance(row, list)],
             llm_usage=data["llm_usage"] if isinstance(data.get("llm_usage"), dict) else {},
             test_values=data.get("test_values"),
+            payload_catalog=data.get("payload_catalog"),
             execution=data.get("execution") if isinstance(data.get("execution"), dict) else None,
             adapter_state=data.get("adapter_state") if isinstance(data.get("adapter_state"), dict) else None,
             created_at=data.get("created_at", time.time()),

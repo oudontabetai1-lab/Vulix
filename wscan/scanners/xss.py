@@ -367,9 +367,14 @@ class XSSScanner(BaseScanner):
             return False
 
         found_vuln = False
+        user_hit = False  # 利用者の値が当たった
         for payload in payloads:
             if auth_lost[0]:
                 break
+            # 利用者の値は最初の 1 件で足りる。当たるたびに dialog が積もると flood 扱いで欄が未完になる。
+            # 内蔵の値は飛ばさない。
+            if user_hit and self._catalog_mark(payload) is not None:
+                continue
             self._reset_standard_probe_execution()
             matched = await _test_payload(payload)
             ex_delta, unex_delta = self._consume_standard_probe_execution()
@@ -377,7 +382,9 @@ class XSSScanner(BaseScanner):
             unexecutable_standard_count += unex_delta
             if matched:
                 found_vuln = True
-                break  # Found vulnerability, move to next field
+                if self._stops_wave(payload, findings):
+                    break  # Found vulnerability, move to next field
+                user_hit = True
 
         # ── probe ledger 整合性検証（第 2 スライス: xss standard sweep） ──
         self._reconcile_probe_ledger_wave(
@@ -402,13 +409,14 @@ class XSSScanner(BaseScanner):
         # 掃射の tag 系 payload で既に発火機会があり、`<` がエスケープ済みなら属性
         # breakout も成立しないため、無駄な wave を避ける（誤検知ゼロ＋実行時間の両立）。
         _ATTR_CTX = {"html_attribute", "event_handler_attribute", "url_attribute"}
-        have_confirmed = any(f.dialog_confirmed for f in findings)
+        builtin_findings = self._builtin_findings(findings)
+        have_confirmed = any(f.dialog_confirmed for f in builtin_findings)
         attr_ctx_tentative = any(
             (not f.dialog_confirmed)
             and (f.evidence_details or {}).get("context") in _ATTR_CTX
-            for f in findings
+            for f in builtin_findings
         )
-        if not have_confirmed and (not findings or attr_ctx_tentative):
+        if not have_confirmed and (not builtin_findings or attr_ctx_tentative):
             extra_payloads = await self.evolved_payloads(
                 ip.url,
                 ip.form_index,
@@ -432,7 +440,7 @@ class XSSScanner(BaseScanner):
         # embedded in a quoted HTML attribute or JS string that can be split with
         # matching quotes (e.g. AA" "BB / 'AA'+'BB'). A collapse to the marker
         # proves the quote breaks the surrounding context — a strong XSS signal.
-        if not findings:
+        if not self._builtin_findings(findings):
             for ctx in ("html_attr", "js_string"):
                 probe = await self.run_equivalence_probe(
                     ip.url,
@@ -497,6 +505,7 @@ class XSSScanner(BaseScanner):
         baseline_body = (baseline_pair.get("response") or {}).get("body") or baseline_source or ""
 
         baseline_ids = (self._probe_id(baseline_pair),)
+        findings = []
         for payload in await self.get_payloads(field_name, ip.url, ip=ip):
             await self.log_payload_test(field_name, payload, "xss", ip.url)
             try:
@@ -528,9 +537,12 @@ class XSSScanner(BaseScanner):
                     evidence_details=reflection,
                     injection_point=ip,
                 )
-                return [finding] if finding else []
+                if finding:
+                    findings.append(finding)
+                if self._stops_wave(payload, findings):
+                    return findings
             await asyncio.sleep(0.2 * self.sleep_factor)
-        return []
+        return findings
 
     async def run_equivalence_probe(
         self,

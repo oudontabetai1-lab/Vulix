@@ -11,7 +11,7 @@ from tests.test_phase_start_wiring import (  # noqa: F401  fixture
     TARGET, checkpoints, client, config, finish, interrupted_source, opened, output, post, server,
     resume_body, start_body, stopped_in_prepare,
 )
-from wscan import checkpoint as cp, output_masks, phase_contract as pc, phase_depth, phase_gate
+from wscan import checkpoint as cp, output_masks, payload_catalog, phase_contract as pc, phase_depth, phase_gate
 from wscan.engine import ScanEngine, _form_skip_ref, _skip_url_key
 from wscan.phase_settings import normalize_execution
 from wscan.scanners.base import BaseScanner
@@ -145,6 +145,30 @@ def test_rerun_does_not_resend_unknown_work_and_says_so(opened, server, output, 
     engine = open_rerun(server)
     assert asyncio.run(phase_depth.run(engine)) is True
     assert reads == [TARGET] and "phase_unknown_outcome_skipped" in engine.wave_errors
+
+
+def test_rerun_keeps_the_frozen_inspection_values(opened, server, output, reads, monkeypatch):
+    entry = {"id": "one", "version": 1, "enabled": True, "name": "Symbol", "check": "xss",
+             "category": "symbols", "tags": [], "purpose": "", "conditions": {}, "literal": "symbol-one"}
+    snapshot = payload_catalog.freeze_selection(
+        {**payload_catalog.empty_catalog(), "entries": [entry], "sets": [
+            {"id": "symbols", "check": "xss", "mode": "replace", "refs": [{"entry_id": "one", "version": 1}]}]},
+        {"xss": "symbols"}, revision=1, sources={}, builtin={}, is_secret=lambda value: False)
+    build = engine_for
+
+    def engine_with_values(server, **kwargs):
+        engine = build(server, **kwargs)
+        if "phase_owner" in kwargs:
+            engine.payload_catalog_snapshot = snapshot
+        return engine
+
+    monkeypatch.setitem(globals(), "engine_for", engine_with_values)
+    scan_id = finished_source(server, output)
+    assert post(server, rerun_body(output, scan_id)).status_code == 200
+    engine = open_rerun(server)
+    engine._init_payload_catalog()
+    assert engine.payload_catalog_snapshot == snapshot
+    assert cp.load_checkpoint(engine.output_dir).payload_catalog == snapshot
 
 
 @pytest.mark.parametrize("phase", ["prepare", "discover"])

@@ -128,3 +128,31 @@ def test_broken_snapshot_is_refused_not_emptied(breaker, code):
 def test_non_snapshot_is_refused(raw):
     with pytest.raises(catalog.CatalogError):
         catalog.validate_selection(raw)
+
+
+def test_a_bad_value_in_a_source_file_drops_only_that_item_and_the_file_is_read_once(monkeypatch):
+    raw = (b"xss:\n- symbol-source\n- " + b"a" * (catalog.MAX_VALUE_BYTES + 1)
+           + b'\n- "\\ud800"\nsqli: []\n')
+    broken = b"xss:\n- 2020-13-45\n"
+
+    def ref(entry_id, data, ordinal, path=PATH):
+        source = "community" if data is broken else "default"
+        return entry(entry_id, source_ref={"source": source, "revision": "builtin", "path": path, "key": "xss",
+                                           "ordinal": ordinal, "digest": hashlib.sha256(data).hexdigest()})
+
+    loads = []
+    real = catalog.yaml.safe_load
+    monkeypatch.setattr(catalog.yaml, "safe_load", lambda data: loads.append(data) or real(data))
+    group = freeze(current(ref("good", raw, 0), ref("long", raw, 1), ref("surrogate", raw, 2),
+                           ref("date", broken, 0)),
+                   sources={("default", PATH): raw, ("community", PATH): broken})["sets"]["xss"]
+    assert [i["value"] for i in group["items"]] == ["symbol-source"]
+    assert group["omitted"] == {"invalid_value": 2, "source_unavailable": 1}
+    assert len(loads) == 2
+
+
+def test_an_item_whose_description_looks_secret_is_not_copied():
+    group = freeze(current(entry("one", name="has known-secret"), entry("two")),
+                   is_secret=lambda v: "known-secret" in v)["sets"]["xss"]
+    assert [i["value"] for i in group["items"]] == ["two"]
+    assert group["omitted"] == {"secret": 1}

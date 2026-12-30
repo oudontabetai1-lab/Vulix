@@ -244,11 +244,7 @@ def _cached_scanners(scanners_dir) -> list[dict]:
 
 def _project_builtin_sources():
     records, counts = [], {}
-    yaml_specs = (
-        ("default", state_paths.INSTALL_CONFIG_DIR / "default_payloads.yaml", "config/default_payloads.yaml"),
-        ("community", state_paths.readable_state_file("community_payloads.yaml"), "config/community_payloads.yaml"),
-    )
-    for src, path, logical in yaml_specs:
+    for src, path, logical in state_paths.catalog_source_files():
         if path.is_file():
             for rec in _cached_yaml(src, path, logical):
                 s = rec["source_ref"]

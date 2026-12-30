@@ -453,17 +453,38 @@ def compatibility(entry, point, scanner, *, registry=None, evidence=None, source
     return result(assessed.status, assessed.reason_code)
 
 
-def _resolve_source(ref, sources):
-    """固定した出どころの値を返す。内容が変わっていれば最新へ読み替えず None。"""
-    raw = sources.get((ref["source"], ref["path"]))
-    if type(raw) is not bytes or _digest(raw) != ref["digest"]:
+def _resolve_source(ref, sources, loaded):
+    """固定した出どころの値を返す。内容が変わっていれば最新へ読み替えず None。
+
+    loaded は file ごとの (digest, 中身)。同じ file を参照の数だけ読み直さない。
+    """
+    key = (ref["source"], ref["path"])
+    if key not in loaded:
+        raw = sources.get(key)
+        data = None
+        if type(raw) is bytes:
+            try:
+                data = yaml.safe_load(raw)
+            except (yaml.YAMLError, ValueError, RecursionError):  # ValueError は不正な日付など
+                pass
+        loaded[key] = (_digest(raw) if type(raw) is bytes else None, data)
+    digest, data = loaded[key]
+    if digest != ref["digest"]:
         return None
     try:
-        values = yaml.safe_load(raw)[ref["key"]]
+        values = data[ref["key"]]
         value = values[ref["ordinal"]] if type(values) is list else None
-    except (yaml.YAMLError, UnicodeError, RecursionError, LookupError, TypeError):
+    except (LookupError, TypeError):
         return None
     return value if type(value) is str else None
+
+
+def _storable(value):
+    """写しに入れられる値か。出どころの値は利用者の直接入力と違い未検証。"""
+    try:
+        return len(_text(value, MAX_VALUE_BYTES).encode("utf-8")) <= MAX_VALUE_BYTES
+    except CatalogError:
+        return False
 
 
 def freeze_selection(current, selection, *, revision, sources, builtin, is_secret):
@@ -482,7 +503,7 @@ def freeze_selection(current, selection, *, revision, sources, builtin, is_secre
         if entry["version"] >= latest.get(entry["id"], entry)["version"]:
             latest[entry["id"]] = entry
     groups = {g["id"]: g for g in valid["sets"]}
-    frozen = {}
+    frozen, loaded = {}, {}
     for check, set_id in selection.items():
         if check not in STANDARD_CHECKS:
             _fail("unsupported_set_source")
@@ -498,10 +519,15 @@ def freeze_selection(current, selection, *, revision, sources, builtin, is_secre
             elif "transport" in entry["conditions"]:
                 reason = "transport_condition"
             else:
-                value = entry["literal"] if "literal" in entry else _resolve_source(entry["source_ref"], sources)
+                value = (entry["literal"] if "literal" in entry
+                         else _resolve_source(entry["source_ref"], sources, loaded))
                 if value is None:
                     reason = "source_unavailable"
-                elif is_secret(value):
+                elif not _storable(value):
+                    reason = "invalid_value"
+                # 写しには項目の説明も残るので、値以外の文字列も確かめる。
+                elif any(map(is_secret, (value, entry["name"], entry["purpose"], *entry["tags"],
+                                         *entry["conditions"].values()))):
                     reason = "secret"
                 elif value in seen:
                     reason = "duplicate"
