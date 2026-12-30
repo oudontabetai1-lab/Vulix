@@ -474,6 +474,14 @@ def _api_plan_field_name(method: str, url: str, pointer: str) -> str:
 def _skip_url_key(url: str) -> str:
     """飛ばした欄の照合・保存に使う URL キー（次の実行でも一致するもの）。
 
+    出力で伏せる値もここで伏せる（保存後の行と一致させる。区別できない URL は飛ばす側へ倒す）。
+    """
+    return output_masks.mask_identity(_live_url_key(url))
+
+
+def _live_url_key(url: str) -> str:
+    """実行中の送り先を見分けるキー（出力で伏せる値は残すので、保存しない）。
+
     ``key_url`` は登録済みの値しか伏せないので、秘密らしい名前の引数と userinfo は先に落とす。
     ``key_url`` の伏せ字には実行ごとに変わる印があり、そのままだと再開で指定が外れて黙って
     検査する。印の中身だけ落とす（秘密の値だけが違う URL は同じページとして扱う）。
@@ -494,7 +502,8 @@ def _form_skip_ref(page_url: str, form: dict, name: str) -> tuple:
     ])
     return ("form", _skip_url_key(page_url), (form.get("method") or "GET").upper(),
             _skip_url_key(urljoin(page_url, form.get("action") or page_url)),
-            hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16], name)
+            hashlib.sha256(content.encode("utf-8", "surrogatepass")).hexdigest()[:16],
+            output_masks.mask_identity(name))
 
 
 def _digits_only_differ(a: str, b: str) -> bool:
@@ -519,21 +528,24 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str) 
     指定だけを当てる。
     """
     ref = _form_skip_ref(page_url, form, name)
-    peers = [peer for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
+    pairs = [(peer, other) for other in forms if any(inp.get("name") == name for inp in other.get("inputs", []))
              if (peer := _form_skip_ref(page_url, other, name))[2] == ref[2]]
+    peers = [peer for peer, _ in pairs]
 
     def path(url):
         return urlsplit(url)[:3]
 
     matches = []
     for saved in skips:
-        if len(saved) != 6 or saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != name:
+        if len(saved) != 6 or saved[0] != "form" or saved[1:3] != ref[1:3] or saved[-1] != ref[-1]:
             continue
         hit = [p for p in peers if p == saved]
         if not hit:
             hit = [p for p in peers if p[3] == saved[3] or p[4] == saved[4]]
             if hit and not any(p[4] == saved[4] for p in peers):
-                hit += [p for p in peers if _digits_only_differ(p[3], saved[3])]
+                # 伏せた送り先は番号が消えるので、伏せる前の形でも比べる
+                hit += [p for p, other in pairs if any(_digits_only_differ(url, saved[3]) for url in (
+                    p[3], _live_url_key(urljoin(page_url, other.get("action") or page_url))))]
             near = [p for p in peers if path(p[3]) == path(saved[3])]
             if not any(p in near for p in hit):
                 hit += near
@@ -2093,6 +2105,7 @@ class ScanEngine:
     def _is_user_skipped(self, ref: tuple) -> bool:
         """利用者が飛ばした欄か。ページごと飛ばした場合はその URL の全欄。"""
         skips = getattr(self, "_user_skips", None)
+        ref = (*ref[:-1], output_masks.mask_identity(ref[-1]))
         return bool(skips) and (ref in skips or ("page", ref[1]) in skips)
 
     def _note_user_skip(self, url: str, name: str, location: str, dom_index: int = -1) -> None:
@@ -2103,6 +2116,8 @@ class ScanEngine:
         if target in self._skipped_targets:
             return
         self._skipped_targets.add(target)
+        if output_masks.MARK in target[0] + output_masks.mask_identity(name):   # 伏せた形では相手を見分けられない
+            self.__dict__.setdefault("_skip_reasons", {}).setdefault((target[0], dom_index, name), "ambiguous")
         reason = getattr(self, "_skip_reasons", {}).get((target[0], dom_index, name))
         console.print(f"  [yellow]利用者が飛ばした欄:[/yellow] {name} @ {url}"
                       + (f"（{_SKIP_REASONS[reason]}）" if reason else ""))
@@ -2134,10 +2149,10 @@ class ScanEngine:
         if not getattr(self, "_user_skips", None):
             return False
         from wscan.attack_planner import _json_leaf_pointers
-        key, method = _skip_url_key(url), (method or "POST").upper()
+        key, live, method = _skip_url_key(url), _live_url_key(url), (method or "POST").upper()
 
         def same(other_url, other_method) -> bool:
-            return _skip_url_key(other_url) == key and (other_method or "GET").upper() == method
+            return _live_url_key(other_url) == live and (other_method or "GET").upper() == method
 
         def api_row(op_url, op_method, pointer):
             name = _api_plan_field_name(op_method, op_url, pointer)
@@ -2193,9 +2208,9 @@ class ScanEngine:
             name = details.get("source_field") or name
         if location in ("json_body", "xml_body"):
             name = f.injection_pointer
-        key = _skip_url_key(url)
+        key, name = _skip_url_key(url), output_masks.mask_identity(name)
         return any(
-            t_url == key and t_name == name and (not location or t_location == location)
+            t_url == key and output_masks.mask_identity(t_name) == name and (not location or t_location == location)
             and (location != "form" or f.injection_dom_index < 0 or t_dom == f.injection_dom_index)
             for t_url, t_location, t_dom, t_name in targets
         )
@@ -6968,12 +6983,13 @@ class ScanEngine:
 
     def _plan_skip_ref(self, url: str, page, fp) -> tuple:
         """計画の 1 行が指す欄の識別子。"""
+        name = output_masks.mask_identity(fp.name)
         if fp.is_url_param:
-            return ("url_param", _skip_url_key(url), fp.name)
+            return ("url_param", _skip_url_key(url), name)
         form = self._plan_skip_form(page, fp)
         if form is not None:
             return _form_skip_ref(url, form, fp.name)
-        return ("api", _skip_url_key(url), fp.name)   # JSON 本文の欄（form を持たない）
+        return ("api", _skip_url_key(url), name)   # JSON 本文の欄（form を持たない）
 
     def _restore_skip_marks(self, pages: list, plans: dict) -> dict:
         """保存してある「飛ばす」を計画へ反映し、確認前の状態（``_record_skip_marks`` に渡す）を返す。"""

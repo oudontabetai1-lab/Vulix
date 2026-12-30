@@ -333,6 +333,11 @@ def mask(text):
     return url_scope.apply_url_masks(text, current_rules())
 
 
+def mask_identity(text: str) -> str:
+    """飛ばした欄の照合・保存に使う形。何度掛けても変わらない（伏せ字の内側は伏せ直さない）。"""
+    return MARK.join(map(mask, text.split(MARK)))
+
+
 def _mask_tree(value, *, tuples=False):
     if isinstance(value, dict):
         return {mask(k): _mask_tree(v, tuples=tuples) for k, v in value.items()}
@@ -409,7 +414,9 @@ def _mask_checkpoint(value, schema):
         schema = {**schema.fields, "check_type": schema.agent_checks if source == "agent" else str}
     if schema is _CHECKPOINT_SKIP and isinstance(value, (list, tuple)):
         kind = value[0] if value and isinstance(value[0], str) else None
-        schema = _CheckpointSlots(_SKIP_CODED.get(kind, {}))
+        coded = _SKIP_CODED.get(kind, {})
+        return [mask_identity(item) if i not in coded and isinstance(item, str)
+                else _mask_checkpoint(item, coded.get(i)) for i, item in enumerate(value)]
     if isinstance(schema, _CheckpointSlots) and isinstance(value, (list, tuple)):
         return [_mask_checkpoint(item, schema.fields.get(i)) for i, item in enumerate(value)]
     if isinstance(schema, dict) and isinstance(value, dict):

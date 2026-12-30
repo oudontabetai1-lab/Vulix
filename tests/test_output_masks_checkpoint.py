@@ -249,3 +249,21 @@ def test_round2_valid_generated_container_shapes_keep_their_identifiers():
                                                         "ambiguous": False, "form": digest}}}}}
     with output_masks.values_scope(["1234", "true", "cafe", "high", "sqli", "owasp_top10", "Injection"]):
         assert json.loads(output_masks.masked_json(data)) == data
+
+
+@pytest.mark.parametrize("url", ["https://h.test/{}/p", "https://h.test/p?v={}"])
+def test_units_of_secret_urls_are_redone_and_never_shared(tmp_path, url):
+    """出力で伏せる値を含む URL の単位と指紋は、再開でやり直す。値だけ違う URL を済みと読まない。"""
+    done, other = url.format("DumUnitValA1"), url.format("DumUnitValB2")
+    keys = [cp.unit_key(u, "q", 0, "sqli") for u in (done, other)]
+    fingerprints = {keys[0]: {"version": 2, "routes": {"baseline": {
+        "fingerprints": ["cafe1234" * 8], "complete": True, "truncated": False}}}}
+    with output_masks.values_scope(["DumUnitValA1", "DumUnitValB2"]):
+        output_masks.add_output_dir(tmp_path)
+        cp.save_checkpoint(tmp_path, cp.CheckpointState(
+            completed_units={keys[0]}, payload_fingerprints=fingerprints))
+        loaded = cp.load_checkpoint(tmp_path)
+        for target, key in zip((done, other), keys):
+            assert not loaded.is_done(target, "q", 0, "sqli")
+            assert key not in loaded.payload_fingerprints
+    assert "DumUnitVal" not in (tmp_path / "checkpoint.json").read_text(encoding="utf-8")
