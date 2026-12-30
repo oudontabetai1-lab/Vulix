@@ -492,6 +492,18 @@ class Finding:
                 if decisive
                 else VerificationState.ASSUMED.value
             )
+        self._hold_unverified()
+
+    def _hold_unverified(self) -> None:
+        """互換性不明の検査値の印がある検出は確証にしない（観測した dialog 本文は残す）。"""
+        if "payload_catalog" not in (self.evidence_details or {}):
+            return
+        self.dialog_confirmed = False
+        if self.confidence == "confirmed":
+            self.confidence = "tentative"
+        if self.verification_state == VerificationState.REPRODUCED:
+            self.verification_state = VerificationState.ASSUMED.value
+            self.verification_note = "互換性不明の検査値による検出（未確証）"
 
     @property
     def verified(self) -> bool:
@@ -504,6 +516,7 @@ class Finding:
         """検証結果を反映する。verification_state を正本とする。"""
         self.verification_state = state
         self.verification_note = note
+        self._hold_unverified()
 
     @classmethod
     def from_dict(cls, data: dict) -> "Finding":

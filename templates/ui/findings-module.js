@@ -1704,6 +1704,9 @@
         { label: 'Confidence', value: finding.confidence || 'tentative' },
       ];
 
+      if (finding.evidence_details && finding.evidence_details.payload_catalog) {
+        rows.push({ label: '検査値の互換性', value: '不明（未確証）' });
+      }
       if (finding.payload) {
         rows.push({ label: 'Payload', value: redactDisplayText(finding.payload), isCode: true });
       }

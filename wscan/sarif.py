@@ -309,6 +309,9 @@ class SarifExporter:
             result["properties"]["injection_signals"] = injection_signals
         if injection_signals_discarded_count:
             result["properties"]["injection_signals_discarded_count"] = injection_signals_discarded_count
+        mark = (f.get("evidence_details") or {}).get("payload_catalog")
+        if mark:
+            result["properties"]["payload_catalog"] = mark
 
         # scanner は従来 fingerprint を維持し、Agent 由来だけ名前空間を分ける。
         fingerprint = f"{ct}:{url}:{field_name}"
