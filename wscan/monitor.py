@@ -6833,15 +6833,19 @@ class MonitorServer:
             "note": note,
         })
 
-    async def emit_plan_review(self, plans_data: list):
+    async def emit_plan_review(self, plans_data: list, stage: str = "initial"):
         """
         Send plan data to the dashboard for operator review/edit.
         The dashboard will show the plan modal and wait for the operator
         to click 'Start Attack'.
+
+        ``stage`` は ``"initial"``（最初の計画）か ``"post_auth"``（ログイン突破後の再巡回で
+        見つかったページの追加計画）。攻撃フェーズ中に 2 回目の確認が出る理由を画面で示すのに使う。
         """
         self.plan_confirm_event.clear()
-        self._mark_pending_interactive("plan_review", {"plans": plans_data})
-        await self.emit("plan_review", {"plans": plans_data})
+        data = {"plans": plans_data, "stage": stage}
+        self._mark_pending_interactive("plan_review", data)
+        await self.emit("plan_review", data)
 
     async def emit_crawl_review(self, pages_data: list):
         """
@@ -6933,17 +6937,27 @@ class MonitorServer:
                 timeout=timeout, interactive_kind="plan_review",
             )
             return {} if ok else None
+        confirm = asyncio.ensure_future(self.plan_confirm_event.wait())
+        # 確認待ちの間も停止を受け付ける。停止が来たら待ちを抜け、
+        # 攻撃側の checkpoint が AbortScan で検査を終わらせる。
+        abort = asyncio.ensure_future(self.scan_abort_event.wait())
         try:
-            await asyncio.wait_for(
-                self.plan_confirm_event.wait(),
-                timeout=timeout,
-            )
-        except asyncio.TimeoutError:
+            done, _ = await asyncio.wait({confirm, abort}, timeout=timeout,
+                                         return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for fut in (confirm, abort):
+                if not fut.done():
+                    fut.cancel()
+        if not done:
             await self.emit_status(
                 f"[warn] Plan confirm timed out after {timeout:.0f}s — "
                 "continuing the scan with the generated plan (no edits applied).",
                 "warning",
             )
+            self._clear_pending_interactive("plan_review")
+            return {}
+        if not self.plan_confirm_event.is_set():
+            # 停止で抜けた。古いプラン確認を再接続時に出し直さない。
             self._clear_pending_interactive("plan_review")
             return {}
         return self.confirmed_plan_edits

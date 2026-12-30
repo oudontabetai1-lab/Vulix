@@ -48,6 +48,9 @@ tests/benchmarks/test_exploration_quality_gate.py # deterministic 7-metric explo
 tests/test_exploration_advisor_ci_e2e.py # UIHarness real-browser E2E from manual observation to sitemap, alerts, notes, context chat, and inspector review (loopback only, no scan)
 tests/test_workspace_transition_matrix.py # full 12-direction workspace view transition matrix, stop/hold/timeout, permission revalidation, isolation, LLM-off, legacy compat, zero-tx MockTransport, and representative UIHarness browser path (loopback only, no scan)
 tests/test_ui_confirm_risk_e2e.py # dangerous changes need a dialog before either screen sends (headless, loopback only, fake engine, no scan)
+tests/test_ui_plan_modal_new_tab_e2e.py # plan review is not reshown after confirm, explains the post-auth review, can abort, and fits 200% zoom (headless, loopback only, fake engine, no scan)
+tests/test_legacy_setup_labels.py # every legacy /monitor setup control has a label or aria-label; static HTML parse, no browser or scan
+tests/test_plan_review_abort.py # plan review wait ends on abort and the post-auth review is marked; fake monitor and planner, no browser, network or scan
 tests/test_ui_context_help.py # deterministic context-help registry, i18n, and DOM contract unit tests (no browser, no network, no scan)
 tests/test_ui_readability_audit.py # UIHarness headless readability, Setup check row layout, and LLM form keyboard tests across viewports (loopback only, no scan)
 tests/test_ui_monitor_readability.py # UIHarness headless Monitor layout, readability, keyboard navigation, and roving tabindex tests (loopback only, no scan)
