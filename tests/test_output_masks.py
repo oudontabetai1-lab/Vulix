@@ -962,3 +962,81 @@ def test_a_skipped_masked_url_is_recorded(tmp_path):
         with contextlib.suppress(Exception):  # 見たいのは記録だけ
             asyncio.run(scanner.scan_page("http://127.0.0.1:9/"))
     assert "unresolved_url_skipped:directory_artifacts" in engine.wave_errors
+
+
+def _checkpoint_state(url: str, text: str) -> cp.CheckpointState:
+    """全部の欄を持つ checkpoint。*text* は対象や利用者に由来する文字列、他はコードが作る値。"""
+    unit = cp.unit_key(url, text, 0, "sqli")
+    fingerprint = "cafe1234" * 8
+    finding = {"check_type": "sqli", "severity": "high", "confidence": "confirmed", "url": url,
+               "field_name": text, "payload": text, "evidence": text, "verified": True,
+               "cvss_score": 1234, "timestamp": 2024.5, "response": {"status": 2024, "headers": {text: text}},
+               "evidence_details": {text: [text, None, True, 1234]}}
+    return cp.CheckpointState(
+        target_url=url, checks=["sqli"], completed_units={unit}, findings=[finding],
+        scan_matrix=[{"url": url, "field_name": text, "check": "sqli", "status": "tested",
+                      "finding_count": 1234, "note": text}],
+        reached_urls=[url], http_status_counts={"200": 2024},
+        attempt_ledger={"max_per_key": 1234, "records": [{"key": [url, text, "0", "f", ""], "check": "sqli",
+                        "attempts": [{"payload": text, "status": 2024, "reflected": True, "elapsed": None}]}]},
+        truncation_counts={unit: 1234}, exhausted_truncations={unit}, unrecovered_baseline={unit},
+        legacy_candidate_unknown={f"{unit}\x1ebaseline"},
+        candidate_snapshots={unit: {"baseline": {"version": 1, "source": "default", "candidates": [text]}}},
+        payload_fingerprints={unit: {"version": 2, "routes": {"baseline": {
+            "fingerprints": [fingerprint], "complete": True, "truncated": False}}}},
+        user_skipped=[["form", url, "POST", url, fingerprint[:16], text]],
+        llm_usage={"requests": 1234, "cost_usd": None},
+        test_values={"version": 1, "seed": fingerprint, "started_at": "2024-01-02T12:34:00+00:00",
+                     "env": {"WSCAN_TV_A": fingerprint}, "originals": {},
+                     "config": {"defaults": {}, "rules": [{"value": {"generator": "fixed", "value": text}}]}},
+        execution={"recording_only": True, "digest": fingerprint, "status": "completed"},
+        created_at=1767123456.25, updated_at=1767123456.25,
+    )
+
+
+@pytest.mark.parametrize("secret", [
+    "1234", "2024", "true", "null", "cafe", "sqli", "high", "tested", "default", "baseline", "fixed", "POST",
+    "form", "completed", "confirmed", "version", "findings", "completed_units", "url", "payload", "digest",
+])
+def test_checkpoint_structure_and_generated_values_survive_any_registered_secret(tmp_path, secret):
+    if len(secret) < url_scope.MIN_SECRET_LEN:
+        pytest.skip("4 文字未満は登録されない")
+    state = _checkpoint_state("http://h.test/p?q=z", "zz")
+    plain = json.dumps(json.loads(cp.save_checkpoint(tmp_path, state).read_text(encoding="utf-8")))
+    with output_masks.values_scope([secret]):
+        output_masks.add_output_dir(tmp_path)
+        path = cp.save_checkpoint(tmp_path, state)
+        assert json.dumps(json.loads(path.read_text(encoding="utf-8"))) == plain
+    assert json.dumps(json.loads(path.read_text(encoding="utf-8"))) == plain  # 掃き出し後
+    assert cp.load_checkpoint(tmp_path).completed_units == state.completed_units
+
+
+@pytest.mark.parametrize("url_scoped", [False, True])
+def test_checkpoint_hides_secrets_in_user_strings_and_data_keys(tmp_path, url_scoped):
+    secret = 'Dum "pw\\Ee5'
+    url = f"http://op:{PASSWORD}@h.test/p?token={TOKEN}&v={quote(secret)}"
+    text = f"x {secret} {quote(secret)} {json.dumps(secret)}"
+    with url_scope.secret_scope(), output_masks.scope(URLS | {"target_urls": [url]}, secret_values=[secret]):
+        if url_scoped:
+            url_scope.register_secret_values([("test_value", secret)])
+        output_masks.add_output_dir(tmp_path)
+        state = _checkpoint_state(url, text)
+        other = cp.unit_key("http://h.test/plain", "q", 0, "sqli")
+        state.completed_units.add(other)
+        state.payload_fingerprints[other] = {"version": 2, "routes": {}}
+        in_query = cp.unit_key(url, "q", 0, "sqli")
+        state.completed_units.add(in_query)
+        state.candidate_snapshots = {}
+        state.findings.append({"check_type": f"leaked {secret}", "source": "agent", "url": url})
+        cp.save_checkpoint(tmp_path, state)
+    saved = (tmp_path / "checkpoint.json").read_text(encoding="utf-8")
+    for leak in ("Ee5", PASSWORD, TOKEN):
+        assert leak not in saved
+    assert json.loads(saved)["findings"][0]["cvss_score"] == 1234
+    with url_scope.secret_scope(), output_masks.scope(URLS | {"target_urls": [url]}, secret_values=[secret]):
+        if url_scoped:
+            url_scope.register_secret_values([("test_value", secret)])
+        loaded = cp.load_checkpoint(tmp_path)
+        assert other in loaded.completed_units and other in loaded.payload_fingerprints
+        # query の値は url_scope にも登録されていれば同じ形になる。そうでなければ済みと読まない。
+        assert (cp.unit_key(url, "q", 0, "sqli") in loaded.completed_units) is url_scoped

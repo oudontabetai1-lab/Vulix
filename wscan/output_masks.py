@@ -346,16 +346,96 @@ def _authority_record(data) -> bool:
     return isinstance(execution, dict) and not execution.get("recording_only")
 
 
+# checkpoint は全文ではなく文字列を 1 つずつ伏せる（全文置換は数値・真偽値・欄名・指紋まで壊す）。
+# 伏せない名前と場所はここだけに置く。checkpoint に欄を足すときはここも確かめる。
+_CHECKPOINT_NAMES = frozenset("""
+    version target_url checks completed_units findings scan_matrix reached_urls http_status_counts
+    attempt_ledger truncation_counts exhausted_truncations candidate_snapshots legacy_candidate_unknown
+    unrecovered_baseline payload_fingerprints user_skipped created_at updated_at llm_usage test_values
+    execution adapter_state check_type severity url field_name payload evidence request response
+    response_body_excerpt screenshot_b64 dialog_confirmed dialog_message timestamp cvss_vector cvss_score
+    verified verification_note verification_state confidence evidence_type evidence_details
+    reproduction_steps source agent_verified injection_location injection_pointer injection_method
+    injection_template_id injection_form_index injection_dom_index injection_source compliance_refs
+    injection_url source_url source_field injection_signals injection_signals_discarded_count
+    method headers body post_data status resource_type check location note finding_count max_per_key
+    records key attempts body_len reflected error elapsed candidates secret_redacted routes fingerprints
+    complete truncated seed salt started_at numbers selected originals env choices config overrides
+    revision defaults active_profile rules profiles id name enabled purpose match value overwrite field
+    operation carrier type json_type mode pointer generator start step length alphabet offset_seconds format
+""".split())
+# この場所より下はコードが作る値だけ（列挙値・指紋・digest・数値）。
+_CHECKPOINT_GENERATED = tuple(tuple(place.split(".")) for place in """
+    checks llm_usage http_status_counts findings.*.compliance_refs findings.*.check_type findings.*.severity
+    findings.*.confidence findings.*.verification_state findings.*.evidence_type findings.*.source
+    findings.*.cvss_vector findings.*.injection_location findings.*.injection_method
+    findings.*.injection_template_id scan_matrix.*.check scan_matrix.*.status scan_matrix.*.location
+    scan_matrix.*.severity attempt_ledger.records.*.check attempt_ledger.records.*.key.2
+    attempt_ledger.records.*.key.3 candidate_snapshots.*.*.source payload_fingerprints.*.fingerprints
+    payload_fingerprints.*.routes.*.fingerprints test_values.seed test_values.salt test_values.started_at
+    test_values.env test_values.choices
+""".split())
+_UNIT_KEY_LISTS = ("completed_units", "exhausted_truncations", "unrecovered_baseline", "legacy_candidate_unknown")
+_UNIT_KEY_DICTS = ("truncation_counts", "candidate_snapshots", "payload_fingerprints")
+# 利用者が飛ばした行の種類ごとの、コードが作る要素（種類・method・digest）の位置。
+_SKIP_CODED = {"page": (0,), "url_param": (0,), "api": (0,), "form": (0, 2, 4), "allow": (0, 1, 3, 5, 8)}
+
+
+def _mask_unit_key(key: str) -> str:
+    """``checkpoint.unit_key`` の URL・欄名・pointer だけ伏せる。番号・場所・check は残す。"""
+    parts = key.split("\x1f")
+    if len(parts) < 5 or not parts[2].isdigit():
+        return mask(key)
+    return "\x1f".join(part if 2 <= i <= 4 else mask(part) for i, part in enumerate(parts))
+
+
+def _mask_checkpoint(value, path=(), names=_CHECKPOINT_NAMES):
+    if any(len(place) == len(path) and all(a in ("*", str(b)) for a, b in zip(place, path))
+           for place in _CHECKPOINT_GENERATED):
+        return value
+    if path[:2] == ("test_values", "config") and path[-1] in ("generator", "mode", "purpose", "carrier"):
+        return value  # 検証される列挙値
+    if isinstance(value, dict):
+        # phase と route の名前は列挙値。
+        enum_keys = (len(path) == 2 and path[0] == "candidate_snapshots") or (
+            len(path) == 3 and path[0] == "payload_fingerprints" and path[2] == "routes")
+        hide = _mask_unit_key if len(path) == 1 and path[0] in _UNIT_KEY_DICTS else mask
+        return {k if enum_keys or k in names else hide(k): _mask_checkpoint(v, (*path, k), names)
+                for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        coded = ()
+        if len(path) == 2 and path[0] == "user_skipped" and value:
+            coded = _SKIP_CODED.get(value[0], ())
+        return [v if i in coded else _mask_checkpoint(v, (*path, i), names) for i, v in enumerate(value)]
+    if isinstance(value, str) and len(path) == 2 and path[0] in _UNIT_KEY_LISTS:
+        return _mask_unit_key(value)
+    return mask(value)
+
+
 def masked_json(data: dict) -> str:
-    """checkpoint の書き出し。権限の記録を持たないものは従来どおり全文を置換する。"""
+    """checkpoint の書き出し。どの経路も JSON の構造は変えない。"""
     if not _authority_record(data):
-        return mask(json.dumps(data, ensure_ascii=False))
+        if not current_rules():
+            return json.dumps(data, ensure_ascii=False)
+        from .phase_runtime import sanitize_execution_metadata
+        from .test_values import BUILTINS
+
+        from .scanners import SCANNERS
+
+        masked = _mask_checkpoint(data, names=_CHECKPOINT_NAMES.union(BUILTINS))
+        for raw, out in zip(data.get("findings") or (), masked.get("findings") or ()):
+            # Agent の check_type は LLM の自由記述。既知の検査名でなければ伏せる。
+            if raw.get("source") == "agent" and raw.get("check_type") not in SCANNERS:
+                out["check_type"] = mask(raw.get("check_type"))
+        if isinstance(data.get("execution"), dict):  # 記録専用。digest・ID・列挙値は残す
+            masked["execution"] = sanitize_execution_metadata(data["execution"], record=True)
+        return json.dumps(masked, ensure_ascii=False)
     # execution は作る時点で伏せてある。全文置換は digest・ID・数値を壊すので、ほかの欄を文字列ごとに伏せる。
     return json.dumps({k: v if k == "execution" else _mask_tree(v) for k, v in data.items()}, ensure_ascii=False)
 
 
 def _masked_file(path: Path, text: str) -> str:
-    """掃き出し用。権限の記録は構造値を壊さない。"""
+    """掃き出し用。checkpoint は JSON の構造を壊さない。"""
     if ".phase_lineages" in path.parts:  # head pointer は書く時点で欄ごとに伏せてある
         return text
     if path.name == "checkpoint.json":
@@ -363,7 +443,7 @@ def _masked_file(path: Path, text: str) -> str:
             data = json.loads(text)
         except ValueError:
             data = None
-        if _authority_record(data):
+        if isinstance(data, dict):
             masked = masked_json(data)
             return text if json.loads(masked) == data else masked
     return mask(text)
