@@ -288,3 +288,70 @@ def test_notification_panel_reports_remaining_and_loads_more():
         titles = panel.locator("details details summary", has_text="受動アラート")
         assert titles.count() == 120
         harness.assert_no_errors(page)
+
+
+@pytest.mark.parametrize('transition', ['scan', 'deactivate', 'destroy', 'none'])
+@pytest.mark.parametrize('stage', ['status', 'catalog', 'create', 'conversation'])
+def test_pending_manual_attachment_is_cancelled(transition, stage):
+    import json
+    require_browser()
+    with UIHarness(auth_token='local-ui-fixture') as harness:
+        harness.seed_representative_scans()
+        root=harness.output_dir
+        # Two saved scans for the same site: the page identity must stay scan-bound.
+        source=json.loads((root/'20261026_100000'/'evidence.json').read_text())
+        (root/'20261026_102000'/'evidence.json').write_text(json.dumps(source))
+        page=harness.new_page(**STANDARD_VIEWPORTS[1280])
+        page.set_default_timeout(5000)
+        page.context.add_cookies([{'name':SESSION_COOKIE,'value':_session_value('local-ui-fixture'),'url':harness.server_url}])
+        page.route('**/api/v1/manual-crawl/status', lambda route: route.fulfill(
+            content_type='application/json',body=json.dumps({'running':True,'streaming':True,'urls':[]})))
+        page.goto(harness.server_url+'/app#/setup?scan=20261026_100000&focus=manual-crawl')
+        page.wait_for_function("() => !document.getElementById('manualCrawlRemoteWrap').hidden")
+        if transition in {'destroy', 'deactivate'}:
+            page.evaluate("""() => {
+                document.getElementById('manualCrawlPanel').remove();
+                const host=document.createElement('div');document.body.append(host);
+                window.reviewPanel=VulixManualCrawlPanel.mount(host,{api:new VulixApiClient.ApiClient(),
+                  getTargetUrl:()=>'', getAuthToken:()=>''});
+            }""")
+            # Use local status as in the normal panel; no remote browser runs here.
+            page.wait_for_function("() => !document.getElementById('manualCrawlRemoteWrap').hidden")
+        if stage == 'conversation':
+            response = page.request.post(harness.server_url + '/api/v1/context-chat/conversations', data={
+                'assessment_id': 'default', 'scan_id': '20261026_100000', 'attached_items': []})
+            assert response.status == 201
+        held=[]
+        def hold(route):
+            matches = route.request.method == ('POST' if stage == 'create' else 'GET')
+            if matches and not held:
+                held.append(route)
+            else:
+                route.continue_()
+        endpoint = 'conversations/*' if stage == 'conversation' else ('conversations' if stage == 'create' else stage)
+        page.route('**/api/v1/context-chat/' + endpoint + '*', hold)
+        page.evaluate("""() => {
+            const original=VulixContextChat.attachPageUrl;
+            VulixContextChat.attachPageUrl=async(...args)=> {
+                try {return await original(...args);}
+                finally {window.reviewAttachFinished=true;}
+            };
+        }""")
+        requests=[]
+        page.on('request',lambda req: requests.append(req))
+        page.locator('#manualCrawlNavUrl').fill('http://store.internal.local/search?q=test')
+        page.locator('#manualCrawlAdvisorBtn').click()
+        for _ in range(100):
+            if held: break
+            page.wait_for_timeout(20)
+        assert held
+        if transition=='scan':
+            page.evaluate("() => {location.hash='#/findings?scan=20261026_102000';}")
+            page.wait_for_function("() => VulixAppShell.getActiveScanId()==='20261026_102000'")
+        elif transition in {'destroy', 'deactivate'}:
+            page.evaluate('method => reviewPanel[method]()', transition)
+        held[0].continue_()
+        page.wait_for_function('() => window.reviewAttachFinished===true')
+        writes=[r.post_data_json for r in requests if r.method=='PUT' and r.url.endswith('/context')]
+        assert len(writes) == (1 if transition == 'none' else 0)
+        if writes: assert writes[0]['scan_id'] == '20261026_100000'

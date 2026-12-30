@@ -496,13 +496,19 @@
       if (reason) { advisorHint.textContent = reason; return; }
       const advisor = global.VulixContextChat;
       const scan = global.VulixAppShell.getActiveScanId();
-      advisor.syncActiveScope(global.VulixWorkspace?.getActiveAssessmentId?.() || 'default', scan);
+      const assessment = global.VulixWorkspace?.getActiveAssessmentId?.() || 'default';
+      advisor.syncActiveScope(assessment, scan);
       attachingAdvisor = true;
       const started = generation;
       updateButtons();
       try {
         // 旧画面と同じ保存済み文脈・scope 検査。画面像や入力値・認証情報は渡さない。
-        const attached = await advisor.attachPageUrl(String(navUrlInput.value || '').slice(0, 4096));
+        const attached = await advisor.attachPageUrl(String(navUrlInput.value || '').slice(0, 4096), {
+          assessmentId: assessment, scanId: scan,
+          isCurrent: () => !destroyed && active && started === generation &&
+            global.VulixAppShell?.getActiveScanId?.() === scan &&
+            (global.VulixWorkspace?.getActiveAssessmentId?.() || 'default') === assessment,
+        });
         if (destroyed || started !== generation) return;
         advisorHint.textContent = attached
           ? (english ? 'Saved evidence attached to Advisor.' : '保存済み証跡を Advisor に添付しました。')

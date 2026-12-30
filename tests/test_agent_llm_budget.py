@@ -502,3 +502,18 @@ async def test_real_agent_loop_exhausts_failures_without_sending(server, tmp_pat
     await asyncio.wait_for(agent.run(max_steps=20), 10)
     assert len(attempts) == agent.state.consecutive_failures == 3
     assert server.sent == [] and scanner.llm_input_block_gaps
+
+
+@pytest.mark.asyncio
+async def test_agent_timeout_retries_explicit_sdk_cause(server):
+    conn = LLMConnection(id="limited", provider="openai", raw_provider="openai", base_url=server.base,
+                         model="m", api_key_env="", retry_limits={"connection_error": 1, "server_error": 0})
+    scanner, owner, model = make(server, conn=conn)
+    server.delay = .05
+    model = _build_llm("openai", "m", server.base, base_url=server.base, timeout=.005,
+                       llm_send_policy="external_explicit", allow_external_llm=True,
+                       api_key_override="test-key", budget_owner=owner, max_retries=0)
+    with pytest.raises(Exception):
+        await model.ainvoke(MESSAGES)
+    assert len(server.sent) == 2
+    assert scanner.scan_budget_state.snapshot()["pending"]["requests"] == 0

@@ -1014,3 +1014,19 @@ def test_every_agent_construction_passes_the_retry_setting():
                     for a in packed.get(k.value.id, ())]
                 assert wanted[_name(node.func)] in keywords, f"{name}:{node.lineno}"
     assert set(seen) == set(wanted)
+
+
+def test_agent_does_not_retry_suppressed_unrelated_context(waits):
+    try:
+        raise httpx.ReadTimeout("earlier operation")
+    except httpx.ReadTimeout:
+        try:
+            raise ValueError("adapter rejected this call") from None
+        except ValueError as exc:
+            failure = exc
+    sent = []
+    model = _agent_model([failure, _status(200)], sent, max_retries=0,
+                         retry_limits={"connection_error": 1})
+    with pytest.raises(ValueError):
+        asyncio.run(model.ainvoke())
+    assert len(sent) == 1 and waits == []

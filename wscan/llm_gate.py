@@ -1134,7 +1134,8 @@ def _retry_delay(bound: Bind, exc: Exception, attempt: int, call: Any, counts: d
             if llm_client.retry_kind(cause) == "connection_error":
                 failure = cause
                 break
-            cause = cause.__cause__ or cause.__context__
+            cause = cause.__cause__ if cause.__cause__ is not None else (
+                None if cause.__suppress_context__ else cause.__context__)
     if not (llm_client.retryable_for(call, failure) and llm_client.retry_allowed(call, failure, attempt, counts)):
         return None
     llm_client.record_retry(call, failure, counts)
