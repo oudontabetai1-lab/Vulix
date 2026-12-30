@@ -1223,3 +1223,18 @@ def test_skips_follow_a_secret_also_registered_for_redaction(tmp_path, kind, sec
             assert skipped(engine) == [True, False]
             assert engine._user_skips == {user_row(kind, secret)}
             engine._save_checkpoint()
+
+
+@pytest.mark.parametrize("save, resume, sibling", [
+    ([HIDE_A], [HIDE_A], "other"), ([HIDE_A], [], "other"), ([HIDE_A, HIDE_B], [HIDE_A, HIDE_B], HIDE_B)])
+def test_a_sibling_with_the_old_content_does_not_take_over_a_masked_form_skip(tmp_path, save, resume, sibling):
+    """止めたフォームの中身が変わり、隣が元の中身でも、止めたフォームは外さない。"""
+    with output_masks.values_scope(save):
+        engine = make_engine(tmp_path, review=False)
+        engine._user_skips = {user_row("form", HIDE_A)}
+        engine._save_checkpoint()
+    url_scope.clear_secret_values()
+    forms = [{**user_form(HIDE_A), "labels": "changed"}, user_form(sibling, 1)]
+    with output_masks.values_scope(resume):
+        engine = make_engine(tmp_path, resume=True, review=False)
+        assert [engine._form_field_skipped(LIST, forms, form, "q") for form in forms] == [True, True]

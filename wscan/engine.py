@@ -571,6 +571,11 @@ def _match_form_skips(skips, page_url: str, forms: list, form: dict, name: str, 
         if not (same(1, ref[1]) and same(5, ref[5])):
             continue
         hit = [p for p in peers if p[4] == saved[4] and same(3, p[3])]
+        if _masked_skip(saved):
+            # 伏せた形では隣を止めた本人と取り違える。同じ伏せた送り先は中身が違っても含め、
+            # 指定そのままのフォームが無ければ片方の一致もすべて含める。
+            hit = [p for p in peers if p in hit or p[3] == saved[3]
+                   or (saved not in peers and (p[4] == saved[4] or same(3, p[3])))]
         if not hit:
             hit = [p for p in peers if p[4] == saved[4] or same(3, p[3])]
             if hit and not any(p[4] == saved[4] for p in peers):
