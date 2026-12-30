@@ -83,7 +83,7 @@ def test_agent_check_type_shapes_are_masked_without_changing_known_identifiers(t
 def test_skip_rows_keep_coded_positions_and_mask_data_through_save_load_sweep(tmp_path, kind):
     coded = {"page": {0: "page"}, "url_param": {0: "url_param"}, "api": {0: "api"},
              "form": {0: "form", 2: "POST", 4: "cafe1234cafe1234"},
-             "allow": {0: "allow", 1: "POST", 3: "query", 5: "form", 8: "cafe1234cafe1234"},
+             "allow": {0: "allow", 1: "form", 3: "POST", 5: "cafe1234cafe1234", 8: "cafe1234cafe1234"},
              "unknown": {}}
     row = ["DummyMaskSecret"] * 9
     row[0] = kind
@@ -160,3 +160,92 @@ def test_authority_branch_and_no_secret_bytes_are_unchanged():
     expected["findings"][0]["evidence"] = "x " + output_masks.MARK
     with output_masks.values_scope(["1234"]):
         assert output_masks.masked_json(authority) == json.dumps(expected, ensure_ascii=False)
+
+
+_ROUND2_SECRET = "DummyNearbyA1"
+_ROUND2_NESTED = {_ROUND2_SECRET: [_ROUND2_SECRET, {_ROUND2_SECRET: _ROUND2_SECRET}]}
+
+
+@pytest.mark.parametrize("data", [
+    {"findings": {"row": {"source": "agent", "check_type": _ROUND2_SECRET}}},
+    {"findings": {"row": {"source": _ROUND2_NESTED, "severity": _ROUND2_NESTED}}},
+    {"checks": _ROUND2_NESTED},
+    {"scan_matrix": {"row": {"status": _ROUND2_NESTED}}},
+    {"attempt_ledger": {"records": {"row": {"check": _ROUND2_SECRET}}}},
+    {"attempt_ledger": {"records": [{"key": {"2": _ROUND2_SECRET}}]}},
+    {"attempt_ledger": {"records": [{"key": ["ordinary", "q", _ROUND2_NESTED, "f", ""]}]}},
+    {"payload_fingerprints": {"ordinary": {"routes": {"baseline": {"fingerprints": _ROUND2_NESTED}}}}},
+    {"payload_fingerprints": [{"routes": {"baseline": {"fingerprints": [_ROUND2_SECRET]}}}]},
+    {"candidate_snapshots": {"ordinary": {"baseline": {"source": _ROUND2_NESTED}}}},
+    {"test_values": {"seed": _ROUND2_NESTED, "salt": [_ROUND2_SECRET], "started_at": _ROUND2_NESTED}},
+    {"test_values": {"env": {"WSCAN_TV_A": _ROUND2_NESTED}}},
+    {"test_values": {"choices": {_ROUND2_SECRET: _ROUND2_NESTED}}},
+    {"test_values": {"config": {"rules": {"row": {"value": {"generator": _ROUND2_SECRET}}}}}},
+    {"test_values": {"config": {"rules": [{"value": {"generator": _ROUND2_NESTED}}]}}},
+    {"test_values": {"config": {"profiles": {"row": {"rules": [{"purpose": _ROUND2_SECRET}]}}}}},
+    {"findings": [{"source": "scanner", "severity": _ROUND2_NESTED,
+                   "check_type": _ROUND2_NESTED, "compliance_refs": _ROUND2_NESTED}]},
+    {"findings": [{"source": _ROUND2_NESTED, "check_type": _ROUND2_SECRET}]},
+    {"llm_usage": {"pending": {"requests": _ROUND2_NESTED}}},
+])
+def test_round2_malformed_subtrees_do_not_reenter_structural_exemptions(tmp_path, data):
+    original = deepcopy(data)
+    expected = json.loads(json.dumps(data).replace(_ROUND2_SECRET, output_masks.MARK))
+    path = tmp_path / "checkpoint.json"
+    with output_masks.values_scope([_ROUND2_SECRET]):
+        output_masks.add_output_dir(tmp_path)
+        direct = output_masks.masked_json(data)
+        assert json.loads(direct) == expected
+        path.write_text(json.dumps(data), encoding="utf-8")
+        assert json.loads(output_masks._masked_file(path, path.read_text())) == expected
+    assert json.loads(path.read_text()) == expected
+    assert data == original
+    if isinstance(data.get("findings"), dict):
+        assert cp.load_checkpoint(tmp_path) is not None
+
+
+@pytest.mark.parametrize("slot", [0, 1, 3, 5, 8])
+@pytest.mark.parametrize("nested", [_ROUND2_NESTED, [_ROUND2_NESTED]])
+def test_round2_coded_skip_slots_redact_nested_containers(tmp_path, slot, nested):
+    row = ["allow", "form", "ordinary", "POST", "ordinary", "cafe1234cafe1234", "q", "ordinary", "cafe1234cafe1234"]
+    row[slot] = nested
+    state = cp.CheckpointState(user_skipped=[row])
+    with output_masks.values_scope([_ROUND2_SECRET]):
+        output_masks.add_output_dir(tmp_path)
+        path = cp.save_checkpoint(tmp_path, state)
+        assert _ROUND2_SECRET not in path.read_text()
+    assert _ROUND2_SECRET not in json.dumps(cp.load_checkpoint(tmp_path).user_skipped)
+
+
+def test_round2_reported_form_method_container_is_redacted(tmp_path):
+    row = ["form", "ordinary", _ROUND2_NESTED, "ordinary", "cafe1234cafe1234", "q"]
+    with output_masks.values_scope([_ROUND2_SECRET]):
+        output_masks.add_output_dir(tmp_path)
+        path = cp.save_checkpoint(tmp_path, cp.CheckpointState(user_skipped=[row]))
+        assert _ROUND2_SECRET not in path.read_text()
+    assert _ROUND2_SECRET not in json.dumps(cp.load_checkpoint(tmp_path).user_skipped)
+
+
+@pytest.mark.parametrize("kind,slot", [("form", 2), ("form", 4), ("allow", 1),
+                                      ("allow", 3), ("allow", 5), ("allow", 8)])
+def test_round2_coded_skip_scalars_require_supported_values(kind, slot):
+    row = (["form", "ordinary", "POST", "ordinary", "cafe1234cafe1234", "q"] if kind == "form" else
+           ["allow", "form", "ordinary", "POST", "ordinary", "cafe1234cafe1234", "q", "ordinary", "cafe1234cafe1234"])
+    row[slot] = _ROUND2_SECRET
+    with output_masks.values_scope([_ROUND2_SECRET]):
+        saved = json.loads(output_masks.masked_json({"user_skipped": [row]}))
+    assert saved["user_skipped"][0][slot] == output_masks.MARK
+
+
+def test_round2_valid_generated_container_shapes_keep_their_identifiers():
+    digest = "cafe1234" * 8
+    data = {"checks": ["sqli"], "llm_usage": {"requests": 1234, "pending": {"cost_usd": None}},
+            "findings": [{"check_type": "sqli", "source": "agent", "severity": "high",
+                          "compliance_refs": {"owasp_top10": ["A03:2021 Injection"]}}],
+            "test_values": {"seed": digest, "salt": "cafe1234" * 4,
+                            "started_at": "2024-01-02T12:34:00+00:00",
+                            "env": {"WSCAN_TV_A": digest},
+                            "choices": {digest: {digest: {"members": {digest: True},
+                                                        "ambiguous": False, "form": digest}}}}}
+    with output_masks.values_scope(["1234", "true", "cafe", "high", "sqli", "owasp_top10", "Injection"]):
+        assert json.loads(output_masks.masked_json(data)) == data

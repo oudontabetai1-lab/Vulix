@@ -347,61 +347,48 @@ def _authority_record(data) -> bool:
 
 
 # checkpoint は全文ではなく文字列を 1 つずつ伏せる（全文置換は数値・真偽値・欄名・指紋まで壊す）。
-# 欄名は決まった場所だけ残す。headers・body・evidence_details 等の自由キーに同名があっても伏せる。
-# checkpoint に欄を足すときは、この表と生成値の場所を確かめる。
-_CHECKPOINT_FIELDS = {
-    (): frozenset("""
-        version target_url checks completed_units findings scan_matrix reached_urls http_status_counts
-        attempt_ledger truncation_counts exhausted_truncations candidate_snapshots legacy_candidate_unknown
-        unrecovered_baseline payload_fingerprints user_skipped created_at updated_at llm_usage test_values
-        execution adapter_state
-    """.split()),
-    ("findings", "*"): frozenset("""
-        check_type severity url field_name payload evidence request response response_body_excerpt
-        screenshot_b64 dialog_confirmed dialog_message timestamp cvss_vector cvss_score verified
-        verification_note verification_state confidence evidence_type evidence_details reproduction_steps
-        source agent_verified injection_location injection_pointer injection_method injection_template_id
-        injection_form_index injection_dom_index injection_source compliance_refs
-    """.split()),
-    ("findings", "*", "request"): frozenset("method url headers body post_data resource_type".split()),
-    ("findings", "*", "response"): frozenset("url status headers body".split()),
-    ("scan_matrix", "*"): frozenset("url field_name check status location severity note finding_count".split()),
-    ("attempt_ledger",): frozenset(("max_per_key", "records")),
-    ("attempt_ledger", "records", "*"): frozenset(("key", "check", "attempts")),
-    ("attempt_ledger", "records", "*", "attempts", "*"): frozenset(
-        "payload status body_len reflected error elapsed".split()),
-    ("candidate_snapshots", "*", "*"): frozenset(("version", "source", "candidates", "secret_redacted")),
-    ("payload_fingerprints", "*"): frozenset(("version", "routes", "fingerprints", "complete", "truncated")),
-    ("payload_fingerprints", "*", "routes", "*"): frozenset(("fingerprints", "complete", "truncated")),
-    ("test_values",): frozenset(
-        "version seed salt started_at numbers selected originals env choices config overrides".split()),
-    ("test_values", "config"): frozenset("revision defaults active_profile rules profiles".split()),
-    ("test_values", "config", "profiles", "*"): frozenset("id name defaults rules".split()),
-}
-for _layer in (("test_values", "config"), ("test_values", "config", "profiles", "*")):
-    _CHECKPOINT_FIELDS[(*_layer, "rules", "*")] = frozenset(
-        "id name enabled purpose match value overwrite".split())
-    _CHECKPOINT_FIELDS[(*_layer, "rules", "*", "match")] = frozenset(
-        "field url operation method carrier type json_type".split())
-    for _match_field in ("field", "url", "operation"):
-        _CHECKPOINT_FIELDS[(*_layer, "rules", "*", "match", _match_field)] = frozenset(("mode", "value"))
-    _CHECKPOINT_FIELDS[(*_layer, "rules", "*", "value")] = frozenset(
-        "generator value name start step length alphabet offset_seconds format".split())
-# この場所より下はコードが作る値だけ（列挙値・指紋・digest・数値）。
-_CHECKPOINT_GENERATED = tuple(tuple(place.split(".")) for place in """
-    checks llm_usage http_status_counts findings.*.compliance_refs findings.*.check_type findings.*.severity
-    findings.*.confidence findings.*.verification_state findings.*.evidence_type findings.*.source
-    findings.*.cvss_vector findings.*.injection_location findings.*.injection_method
-    findings.*.injection_template_id scan_matrix.*.check scan_matrix.*.status scan_matrix.*.location
-    scan_matrix.*.severity attempt_ledger.records.*.check attempt_ledger.records.*.key.2
-    attempt_ledger.records.*.key.3 candidate_snapshots.*.*.source payload_fingerprints.*.fingerprints
-    payload_fingerprints.*.routes.*.fingerprints test_values.seed test_values.salt test_values.started_at
-    test_values.env test_values.choices
-""".split())
+# スキーマを親からたどる。dict は固定欄、[item] は配列、str は生成文字列、None は自由データ。
+# 型が違う枝は全体を自由データとして伏せ、子孫でスキーマへ戻さない。
+@dataclass(frozen=True)
+class _CheckpointScalar:
+    valid: object
+
+
+@dataclass(frozen=True)
+class _CheckpointMap:
+    item: object
+    key: object = None
+    hide: object = mask
+
+
+@dataclass(frozen=True)
+class _CheckpointSlots:
+    fields: dict
+
+
+@dataclass(frozen=True)
+class _CheckpointFinding:
+    fields: dict
+    agent_checks: object
+
+
+def _checkpoint_enum(values):
+    return _CheckpointScalar(lambda value: isinstance(value, str) and value in values)
+
+
+def _checkpoint_pattern(pattern):
+    return _CheckpointScalar(lambda value: isinstance(value, str) and re.fullmatch(pattern, value) is not None)
+
+
+_CHECKPOINT_HASH = _checkpoint_pattern(r"[0-9a-f]{64}")
+_CHECKPOINT_METHOD = _checkpoint_enum(("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"))
+_CHECKPOINT_UNIT = object()
+_CHECKPOINT_SKIP = object()
 _UNIT_KEY_LISTS = ("completed_units", "exhausted_truncations", "unrecovered_baseline", "legacy_candidate_unknown")
-_UNIT_KEY_DICTS = ("truncation_counts", "candidate_snapshots", "payload_fingerprints")
-# 利用者が飛ばした行の種類ごとの、コードが作る要素（種類・method・digest）の位置。
-_SKIP_CODED = {"page": (0,), "url_param": (0,), "api": (0,), "form": (0, 2, 4), "allow": (0, 1, 3, 5, 8)}
+_SKIP_CODED = {kind: {0: _checkpoint_enum((kind,))} for kind in ("page", "url_param", "api", "form", "allow")}
+_SKIP_CODED["form"].update({2: _CHECKPOINT_METHOD, 4: _checkpoint_pattern(r"[0-9a-f]{16}")})
+_SKIP_CODED["allow"].update({1: _checkpoint_enum(("form",)), 3: _CHECKPOINT_METHOD,
+                           5: _checkpoint_pattern(r"[0-9a-f]{16}"), 8: _checkpoint_pattern(r"[0-9a-f]{16}")})
 
 
 def _mask_unit_key(key: str) -> str:
@@ -414,40 +401,102 @@ def _mask_unit_key(key: str) -> str:
     return "\x1f".join(part if 2 <= i <= 4 else mask(part) for i, part in enumerate(parts))
 
 
-def _checkpoint_path_matches(place, path) -> bool:
-    return len(place) == len(path) and all(a in ("*", str(b)) for a, b in zip(place, path))
-
-
-def _mask_checkpoint(value, path=(), builtins=()):
-    if any(_checkpoint_path_matches(place, path) for place in _CHECKPOINT_GENERATED):
-        return value
-    for layer in (("test_values", "config"), ("test_values", "config", "profiles", "*")):
-        if any(_checkpoint_path_matches((*layer, "rules", "*", *tail), path) for tail in (
-            ("purpose",), ("value", "generator"), ("match", "carrier"),
-            ("match", "field", "mode"), ("match", "url", "mode"), ("match", "operation", "mode"),
-        )) and isinstance(value, str):
-            return value  # 検証される列挙値。任意の固定値の中の同名キーには適用しない。
-    if isinstance(value, dict):
-        names = next((fields for place, fields in _CHECKPOINT_FIELDS.items()
-                      if _checkpoint_path_matches(place, path)), ())
-        if any(_checkpoint_path_matches(place, path) for place in (
-            ("test_values", "config", "defaults"), ("test_values", "config", "profiles", "*", "defaults"),
-        )):
-            names = builtins
-        # phase と route の名前は列挙値。
-        enum_keys = (len(path) == 2 and path[0] == "candidate_snapshots") or (
-            len(path) == 3 and path[0] == "payload_fingerprints" and path[2] == "routes")
-        hide = _mask_unit_key if len(path) == 1 and path[0] in _UNIT_KEY_DICTS else mask
-        return {k if enum_keys or k in names else hide(k): _mask_checkpoint(v, (*path, k), builtins)
-                for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        coded = ()
-        if len(path) == 2 and path[0] == "user_skipped" and value and isinstance(value[0], str):
-            coded = _SKIP_CODED.get(value[0], ())
-        return [v if i in coded else _mask_checkpoint(v, (*path, i), builtins) for i, v in enumerate(value)]
-    if isinstance(value, str) and len(path) == 2 and path[0] in _UNIT_KEY_LISTS:
+def _mask_checkpoint(value, schema):
+    if isinstance(schema, _CheckpointFinding) and isinstance(value, dict):
+        source = value.get("source", "scanner")
+        if source not in ("scanner", "agent"):
+            return _mask_tree(value, tuples=True)
+        schema = {**schema.fields, "check_type": schema.agent_checks if source == "agent" else str}
+    if schema is _CHECKPOINT_SKIP and isinstance(value, (list, tuple)):
+        kind = value[0] if value and isinstance(value[0], str) else None
+        schema = _CheckpointSlots(_SKIP_CODED.get(kind, {}))
+    if isinstance(schema, _CheckpointSlots) and isinstance(value, (list, tuple)):
+        return [_mask_checkpoint(item, schema.fields.get(i)) for i, item in enumerate(value)]
+    if isinstance(schema, dict) and isinstance(value, dict):
+        return {key if key in schema else mask(key): _mask_checkpoint(item, schema.get(key))
+                for key, item in value.items()}
+    if isinstance(schema, list) and isinstance(value, (list, tuple)):
+        return [_mask_checkpoint(item, schema[0]) for item in value]
+    if isinstance(schema, _CheckpointMap) and isinstance(value, dict):
+        return {key if _checkpoint_scalar_matches(key, schema.key) else schema.hide(key):
+                _mask_checkpoint(item, schema.item) for key, item in value.items()}
+    if schema is _CHECKPOINT_UNIT and isinstance(value, str):
         return _mask_unit_key(value)
-    return mask(value)
+    if _checkpoint_scalar_matches(value, schema):
+        return value
+    return _mask_tree(value, tuples=True)
+
+
+def _checkpoint_scalar_matches(value, schema):
+    if schema is str:
+        return isinstance(value, str)
+    return isinstance(schema, _CheckpointScalar) and schema.valid(value)
+
+
+def _checkpoint_schema(scanners, builtins):
+    def fields(names):
+        return dict.fromkeys(names.split())
+
+    finding = fields("""
+        check_type severity url field_name payload evidence request response response_body_excerpt
+        screenshot_b64 dialog_confirmed dialog_message timestamp cvss_vector cvss_score verified
+        verification_note verification_state confidence evidence_type evidence_details reproduction_steps
+        source agent_verified injection_location injection_pointer injection_method injection_template_id
+        injection_form_index injection_dom_index injection_source compliance_refs
+    """)
+    finding.update(dict.fromkeys("""confidence verification_state evidence_type cvss_vector
+        injection_location injection_template_id""".split(), str))
+    from .compliance_map import COMPLIANCE_REFS
+
+    refs = {}
+    for groups in COMPLIANCE_REFS.values():
+        for name, values in groups.items():
+            refs.setdefault(name, set()).update(values)
+    finding.update({
+        "severity": _checkpoint_enum(("critical", "high", "medium", "low", "info")),
+        "source": _checkpoint_enum(("scanner", "agent")), "injection_method": _CHECKPOINT_METHOD,
+        "compliance_refs": {name: [_checkpoint_enum(values)] for name, values in refs.items()},
+        "request": fields("method url headers body post_data resource_type"),
+        "response": fields("url status headers body"),
+    })
+    match_text = {"mode": _checkpoint_enum(("exact", "partial", "regex")), "value": None}
+    rule = {**fields("id name enabled overwrite"), "purpose": _checkpoint_enum(("baseline", "crawl")),
+            "match": {**fields("method type json_type"), **dict.fromkeys(("field", "url", "operation"), match_text),
+                      "carrier": _checkpoint_enum(("form", "query", "json", "path"))},
+            "value": {**fields("value name start step length alphabet offset_seconds format"),
+                      "generator": _checkpoint_enum(("fixed", "sequence", "uuid", "random", "datetime",
+                                                      "boundary_min", "boundary_max", "env"))}}
+    layer = {"defaults": dict.fromkeys(builtins), "rules": [rule]}
+    fingerprints = {"fingerprints": [_CHECKPOINT_HASH], "complete": None, "truncated": None}
+    usage = fields("requests input_tokens output_tokens cost_usd")
+    unit_map = lambda item: _CheckpointMap(item, hide=_mask_unit_key)
+    root = fields("version target_url created_at updated_at execution adapter_state")
+    root.update({
+        "checks": [_checkpoint_enum(scanners)],
+        "findings": [_CheckpointFinding(finding, _checkpoint_enum(scanners))],
+        "scan_matrix": [{**fields("url field_name note finding_count"),
+                         **dict.fromkeys(("check", "status", "location", "severity"), str)}],
+        "reached_urls": [None], "http_status_counts": _CheckpointMap(None, _checkpoint_pattern(r"\d{3}")),
+        "attempt_ledger": {"max_per_key": None, "records": [{"check": str,
+            "key": _CheckpointSlots({2: _checkpoint_pattern(r"\d+"), 3: str}),
+            "attempts": [fields("payload status body_len reflected error elapsed")]}]},
+        "truncation_counts": unit_map(None),
+        "candidate_snapshots": unit_map(_CheckpointMap({"version": None, "source": str,
+                                                       "candidates": [None], "secret_redacted": None}, str)),
+        "payload_fingerprints": unit_map({**fingerprints, "version": None,
+                                          "routes": _CheckpointMap(fingerprints, str)}),
+        "user_skipped": [_CHECKPOINT_SKIP], "llm_usage": {**usage, "pending": usage},
+        "test_values": {**fields("version numbers selected originals overrides"),
+            "seed": _CHECKPOINT_HASH, "salt": _checkpoint_pattern(r"[0-9a-f]{32}"),
+            "started_at": _checkpoint_pattern(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:[+-]\d\d:\d\d|Z)?"),
+            "env": _CheckpointMap(_CHECKPOINT_HASH, _checkpoint_pattern(r"WSCAN_TV_[A-Za-z0-9_]+")),
+            "choices": _CheckpointMap(_CheckpointMap({"members": _CheckpointMap(None, _CHECKPOINT_HASH),
+                            "ambiguous": None, "form": _CHECKPOINT_HASH}, _CHECKPOINT_HASH), _CHECKPOINT_HASH),
+            "config": {**layer, "revision": None, "active_profile": None,
+                       "profiles": [{**layer, "id": None, "name": None}]}},
+    })
+    root.update(dict.fromkeys(_UNIT_KEY_LISTS, [_CHECKPOINT_UNIT]))
+    return root
 
 
 def masked_json(data: dict) -> str:
@@ -460,15 +509,7 @@ def masked_json(data: dict) -> str:
 
         from .scanners import SCANNERS
 
-        masked = _mask_checkpoint(data, builtins=BUILTINS)
-        findings = data.get("findings")
-        if isinstance(findings, (list, tuple)):
-            for raw, out in zip(findings, masked["findings"]):
-                # 旧データの不正な形状も保持し、Agent の自由記述だけを構造的に伏せる。
-                if isinstance(raw, dict) and raw.get("source") == "agent":
-                    check = raw.get("check_type")
-                    if not isinstance(check, str) or check not in SCANNERS:
-                        out["check_type"] = _mask_tree(check, tuples=True)
+        masked = _mask_checkpoint(data, _checkpoint_schema(SCANNERS, BUILTINS))
         if isinstance(data.get("execution"), dict):  # 記録専用。digest・ID・列挙値は残す
             masked["execution"] = sanitize_execution_metadata(data["execution"], record=True)
         return json.dumps(masked, ensure_ascii=False)
