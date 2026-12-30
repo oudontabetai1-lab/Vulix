@@ -223,7 +223,7 @@
       const inputLimit = field(doc, details, '入力上限（見積 token・空欄は従来どおり）', c?.input_limit ?? '', 'number', { min: 1, step: 1 });
       const retryKinds = [['rate_limit', '429 レート制限の再試行'], ['server_error', '5xx・過負荷の再試行'], ['connection_error', '接続・タイムアウトの再試行']];
       const retryInputs = retryKinds.map(([key, label]) => [key, field(doc, details, label, c?.retry_limits?.[key] ?? '', 'number', { min: 0, max: 10, step: 1 })]);
-      details.appendChild(element(doc, 'p', '空欄の種類どうしの再試行合計を、合計の再試行回数と比べます。Agent では合計回数だけが効きます。入力上限は確認済み context window を広げません。Agent の画像は固定 token 見積りで数え、未知の型は送信しません。', 'ui-note'));
+      details.appendChild(element(doc, 'p', '空欄の種類どうしの再試行合計を、合計の再試行回数と比べます。Agent にも種類別の再試行回数が適用されます。入力上限は確認済み context window を広げません。Agent の画像は固定 token 見積りで数え、未知の型は送信しません。', 'ui-note'));
       const maxOutput = field(doc, details, '最大出力 token', c?.max_output ?? '', 'number', { min: 1, step: 1 });
       const concurrency = field(doc, details, '同時実行', c?.concurrency ?? '', 'number', { min: 1, max: 64, step: 1 });
       const rpm = field(doc, details, 'RPM', c?.rpm ?? '', 'number', { min: 0, step: 1 });

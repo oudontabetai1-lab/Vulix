@@ -1197,6 +1197,7 @@ def _build_llm(provider: str, model: str, ollama_url: str = "http://localhost:11
             capabilities=caps, max_output=eff_max_output)
         return llm_gate.guard_model(
             model_obj, spec, role="agent", policy=policy, max_retries=max_retries,
+            retry_limits=getattr(context_conn, "retry_limits", None),
             concurrency=eff_concurrency, budget_owner=budget_owner,
             context_call=context_call, context_owner=getattr(budget_owner, "scanner", None))
 

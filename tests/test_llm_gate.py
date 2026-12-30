@@ -364,14 +364,15 @@ class _ProviderError(Exception):
         self.status_code = status_code
 
 
-def _agent_model(replies, sent, *, max_retries=2, base="http://h.test/v1", parse_fails=False):
+def _agent_model(replies, sent, *, max_retries=2, base="http://h.test/v1", parse_fails=False,
+                 retry_limits=None):
     """``replies`` を順に返す（例外は通信の失敗として送出する）モデルを境界で包む。"""
     def reply(request):
         sent.append(str(request.url))
         item = replies.pop(0)
         if isinstance(item, BaseException):
             raise item
-        return item
+        return httpx.Response(item.status_code, headers=item.headers, content=item.content)
 
     def check(response):
         if response.status_code != 200 or parse_fails:
@@ -405,7 +406,7 @@ def _agent_model(replies, sent, *, max_retries=2, base="http://h.test/v1", parse
                 yield check(client.post(url))
 
     return llm_gate.guard_model(Model(), _spec("openai", base), role="agent",
-                                policy=EXPLICIT, max_retries=max_retries)
+                                policy=EXPLICIT, max_retries=max_retries, retry_limits=retry_limits)
 
 
 @pytest.fixture
@@ -439,6 +440,47 @@ def test_agent_model_gives_up_after_the_configured_retries(waits):
     with pytest.raises(_ProviderError):
         asyncio.run(_agent_model([_status(529)] * 5, sent, max_retries=1).ainvoke())
     assert len(sent) == 2
+
+
+@pytest.mark.parametrize("call", ["ainvoke", "invoke"])
+@pytest.mark.parametrize("failure,kind", [
+    (_status(429), "rate_limit"), (_status(501), "server_error"),
+    (_status(529), "server_error"), (httpx.ReadTimeout("timeout"), "connection_error"),
+])
+@pytest.mark.parametrize("limit", [0, 2])
+def test_agent_category_retry_limits(waits, call, failure, kind, limit):
+    sent = []
+    model = _agent_model([failure] * 4, sent, max_retries=0, retry_limits={kind: limit})
+    with pytest.raises((_ProviderError, httpx.TransportError)):
+        model.invoke() if call == "invoke" else asyncio.run(model.ainvoke())
+    assert len(sent) == limit + 1
+    assert len(waits) == limit
+
+
+@pytest.mark.parametrize("call", ["ainvoke", "invoke"])
+def test_agent_mixed_retries_share_unconfigured_bucket_and_reset_per_call(waits, call):
+    sent = []
+    replies = [_status(code) for code in [429, 503, 429, 408, 503, 200]]
+    model = _agent_model(replies, sent, max_retries=2, retry_limits={"rate_limit": 2})
+    with pytest.raises(_ProviderError):
+        model.invoke() if call == "invoke" else asyncio.run(model.ainvoke())
+    # 指定種別の2回と、空欄種別で共有する2回が全体の上限。
+    assert len(sent) == 5 and len(waits) == 4
+    replies[:] = [_status(429), _status(200)]
+    assert (model.invoke() if call == "invoke" else asyncio.run(model.ainvoke())) == "ok"
+    assert len(sent) == 7
+
+
+def test_agent_categories_do_not_retry_success_body_or_presend_denial(waits):
+    sent = []
+    limits = {"rate_limit": 2, "server_error": 2, "connection_error": 2}
+    with pytest.raises(_ProviderError):
+        asyncio.run(_agent_model([_status(200)], sent, parse_fails=True, retry_limits=limits).ainvoke())
+    assert len(sent) == 1 and waits == []
+    sent.clear()
+    with pytest.raises(llm_gate.LLMDenied):
+        asyncio.run(_agent_model([], sent, base="http://other.test/v1", retry_limits=limits).ainvoke())
+    assert sent == [] and waits == []
 
 
 @pytest.mark.parametrize("reply,parse_fails,error", [

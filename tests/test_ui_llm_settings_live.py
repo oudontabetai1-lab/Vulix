@@ -54,7 +54,7 @@ def test_input_ceiling_and_category_retry_form(live, width):
     editor.get_by_label('429 レート制限の再試行', exact=True).fill('0')
     editor.get_by_label('5xx・過負荷の再試行', exact=True).fill('3')
     editor.get_by_label('接続・タイムアウトの再試行', exact=True).fill('1')
-    expect(editor.get_by_text('Agent では合計回数だけが効きます。', exact=False)).to_be_visible()
+    expect(editor.get_by_text('Agent にも種類別の再試行回数が適用されます。', exact=False)).to_be_visible()
     assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
     with rerender(card.get_by_role('button', name='編集', exact=True)), page.expect_response(lambda r: r.url.endswith('/connections/demo') and r.request.method == 'PUT' and not r.request.post_data_json.get('check')):
         editor.get_by_role('button', name='保存', exact=True).focus()
