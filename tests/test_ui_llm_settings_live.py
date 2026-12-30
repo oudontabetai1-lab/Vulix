@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -30,6 +31,14 @@ def live():
         yield harness, page, card, path, url, hits
 
 
+@contextmanager
+def rerender(old_control):
+    """保存後の再読込が old_control を作り直すまで待つ（状態の文字は前回分が残るので印にならない）。"""
+    handle = old_control.element_handle()
+    yield
+    handle.wait_for_element_state('hidden')
+
+
 def tab(card, name):
     card.locator('.llm-settings-tabs button').filter(has_text=name).click()
 
@@ -47,7 +56,7 @@ def test_input_ceiling_and_category_retry_form(live, width):
     editor.get_by_label('接続・タイムアウトの再試行', exact=True).fill('1')
     expect(editor.get_by_text('Agent では合計回数だけが効きます。', exact=False)).to_be_visible()
     assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
-    with page.expect_response(lambda r: r.url.endswith('/connections/demo') and r.request.method == 'PUT' and not r.request.post_data_json.get('check')):
+    with rerender(card.get_by_role('button', name='編集', exact=True)), page.expect_response(lambda r: r.url.endswith('/connections/demo') and r.request.method == 'PUT' and not r.request.post_data_json.get('check')):
         editor.get_by_role('button', name='保存', exact=True).focus()
         editor.get_by_role('button', name='保存', exact=True).press('Enter')
     expect(editor).to_have_count(0)
@@ -85,7 +94,7 @@ def test_role_inheritance_and_labels(live):
     expect(card.get_by_label('計画 のモデル', exact=True)).to_have_value('')
     for name in ('計画 の temperature', '計画 の最大出力', '計画 の予備接続'):
         expect(card.get_by_label(name, exact=True)).to_have_count(1)
-    with live[1].expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+    with rerender(card.get_by_role('button', name='役割を保存', exact=True)), live[1].expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
         card.get_by_role('button', name='役割を保存', exact=True).click()
     expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
     saved = json.loads(path.read_text())['llm']
@@ -160,7 +169,7 @@ def test_fallback_has_one_working_location(live):
     fallback = card.get_by_label('全体の予備接続順（ID をカンマ区切り）', exact=True)
     expect(fallback).to_be_visible()
     fallback.fill('demo')
-    with live[1].expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+    with rerender(card.get_by_role('button', name='切り替えを保存', exact=True)), live[1].expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
         card.get_by_role('button', name='切り替えを保存', exact=True).click()
     expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
     assert json.loads(path.read_text())['llm']['fallback_connections'] == ['demo']
@@ -175,7 +184,7 @@ def test_duplicate_uses_inline_inputs_and_confirmation(live):
     expect(card.get_by_label('複製後の ID', exact=True)).to_be_visible()
     assert dialogs == []
     card.get_by_label('複製後の ID', exact=True).fill('copy')
-    with page.expect_response(lambda r: r.url.endswith('/duplicate') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+    with rerender(card.get_by_role('button', name='再読み込み', exact=True).first), page.expect_response(lambda r: r.url.endswith('/duplicate') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
         card.get_by_role('button', name='複製を保存', exact=True).click()
         page.get_by_role('button', name='続ける', exact=True).click()
     expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
@@ -286,7 +295,7 @@ def test_unchanged_role_save_preserves_fallback_override(live, fallback):
     path.write_text(json.dumps(saved))
     page.reload()
     tab(card, 'モデルと役割')
-    with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+    with rerender(card.get_by_role('button', name='役割を保存', exact=True)), page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
         card.get_by_role('button', name='役割を保存', exact=True).click()
     expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
     result = json.loads(path.read_text())['llm']
@@ -313,7 +322,7 @@ def test_role_fallback_override_distinguishes_inherit_empty_and_ordered_list(liv
         override.set_checked(enabled)
         if value is not None:
             fallback.fill(value)
-        with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+        with rerender(card.get_by_role('button', name='役割を保存', exact=True)), page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
             card.get_by_role('button', name='役割を保存', exact=True).click()
         expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
         assert json.loads(path.read_text())['llm']['role_fallbacks'] == expected
@@ -336,7 +345,7 @@ def test_role_save_preserves_unavailable_connection_until_explicit_change(live, 
     assert request.value.post_data_json['role_connections'] == {'planner': connection}
     dialog = page.get_by_role('dialog')
     expect(dialog).to_be_visible()
-    with page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+    with rerender(card.get_by_role('button', name='役割を保存', exact=True)), page.expect_response(lambda r: r.url.endswith('/roles') and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
         dialog.get_by_role('button', name='続ける', exact=True).click()
     expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
     stored = json.loads(path.read_text())['llm']
@@ -373,7 +382,8 @@ def test_failed_models_still_allow_manual_input_and_double_click_is_bounded(live
     card.get_by_role('button', name='編集', exact=True).click()
     form = card.locator('.llm-connection-editor')
     form.get_by_label('宛先 URL', exact=True).fill(url + '/redir')
-    form.get_by_role('button', name='保存', exact=True).click()
+    with rerender(card.get_by_role('button', name='編集', exact=True)):
+        form.get_by_role('button', name='保存', exact=True).click()
     expect(form).to_have_count(0)
     row = card.locator('article').filter(has_text='Local demo')
     button = row.get_by_role('button', name='モデル一覧', exact=True)
@@ -394,7 +404,8 @@ def test_secret_blank_preserves_and_saved_ui_has_no_values(live):
     form.locator('input[type=password]').fill(key)
     form.locator('details').evaluate('(node) => node.open = true')
     form.locator('textarea').fill('X-Dummy: ' + header)
-    form.get_by_role('button', name='保存', exact=True).click()
+    with rerender(card.get_by_role('button', name='編集', exact=True)):
+        form.get_by_role('button', name='保存', exact=True).click()
     expect(form).to_have_count(0)
     card.get_by_role('button', name='編集', exact=True).click()
     form = card.locator('.llm-connection-editor')
