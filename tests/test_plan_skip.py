@@ -1244,14 +1244,19 @@ def saved_then(tmp_path, save, resume, form):
 @pytest.mark.parametrize("save, resume", [
     ([HIDE_A], None), ([HIDE_A], [HIDE_A]), ([HIDE_A], []), ([HIDE_A], [HIDE_B]), ([], [HIDE_A]),
     ([HIDE_A, HIDE_B], None), ([HIDE_A, HIDE_B], [HIDE_A, HIDE_B])])
-def test_a_masked_destination_never_releases_the_chosen_field(tmp_path, save, resume):
-    """止めたフォームの送り先・中身・並びと隣のフォームをどう変えても、止めた欄は飛ぶ。"""
-    paths, contents = ["item?i=0", "item?i=1", "item/1", "v2/item"], [{}, {"labels": "changed"}]
+@pytest.mark.parametrize("stopped", ["item?i=0", "items/0/delete"])
+def test_a_masked_destination_never_releases_the_chosen_field(tmp_path, stopped, save, resume):
+    """止めたフォームの送り先・中身・並びと隣のフォームをどう変えても、止めた欄は飛ぶ。
+
+    送り先の変化には、数字だけ違う送り先（items/0 → items/1、i=0 → i=1）と、同じ path の query の変化を含む。
+    """
+    paths = ["item?i=0", "item?i=1", "item?q=x", "items/0/delete", "items/1/delete", "v2/item"]
+    contents = [{}, {"labels": "changed"}]
     chosen = [nested_form(HIDE_A, path, **extra) for path, extra in itertools.product(paths, contents)]
     chosen.append({**nested_form(HIDE_A), "action": "http://fixture.test/moved"})   # 秘密の無い送り先へ移った
     siblings = [None] + [nested_form(value, path, **extra) for value, path, extra
                          in itertools.product([HIDE_B, "x/y", "other"], paths, contents)]
-    with saved_then(tmp_path, save, resume, nested_form(HIDE_A)) as engine:
+    with saved_then(tmp_path, save, resume, nested_form(HIDE_A, stopped)) as engine:
         for form, sibling, first in itertools.product(chosen, siblings, (True, False)):
             forms = [form] if sibling is None else [form, sibling] if first else [sibling, form]
             assert engine._form_field_skipped(LIST, forms, form, "q"), (form, sibling, first)
