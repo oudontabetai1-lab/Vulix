@@ -56,7 +56,8 @@ def manager(page):
     return result
 
 
-@pytest.mark.parametrize("code", ["ERR_CONNECTION_REFUSED", "ERR_SOCKS_CONNECTION_FAILED", "ERR_HTTP_RESPONSE_CODE_FAILURE"])
+@pytest.mark.parametrize("code", ["ERR_CONNECTION_REFUSED", "ERR_SOCKS_CONNECTION_FAILED", "ERR_HTTP_RESPONSE_CODE_FAILURE",
+                                 "ERR_HTTP2_PROTOCOL_ERROR", "ERR_HTTP_1_1_REQUIRED"])
 @pytest.mark.parametrize("retries", [0, 1])
 @pytest.mark.parametrize("early", [False, True])
 def test_error_page_finishes_before_return_or_retry(code, retries, early):

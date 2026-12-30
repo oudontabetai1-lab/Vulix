@@ -70,7 +70,7 @@ async def _goto_with_error_page(page, *args, **kwargs):
         try:
             return await page.goto(*args, **kwargs)
         except PlaywrightError as exc:
-            code = re.match(r"(?:Page|Frame)\.goto: net::(ERR_[A-Z_]+)\b", str(exc))
+            code = re.match(r"(?:Page|Frame)\.goto: net::(ERR_[A-Z0-9_]+)\b", str(exc))
             if observing and code and code[1] not in {"ERR_ABORTED", "ERR_BLOCKED_BY_CLIENT"}:
                 # 応答・要求を取り直さず、Chromium が遅れて表示する内部文書だけを待つ。
                 # timeout/待機失敗は元の goto の例外を保つ。cancel/AbortScan は伝播する。
