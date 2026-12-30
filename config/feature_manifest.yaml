@@ -39,6 +39,7 @@ stdlib_imports:
 - asyncio
 - atexit
 - base64
+- codecs
 - collections
 - contextlib
 - contextvars

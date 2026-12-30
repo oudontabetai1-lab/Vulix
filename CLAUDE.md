@@ -173,11 +173,23 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 承認した host:port への browser 自身の要求は通る。browser の名前解決は `--host-resolver-rules` で止め、
 `--disable-features` は渡さない（Playwright の既定の無効化一覧を上書きするため）。HTTP(S) 以外の proxy
 を指定した権限付きの検査は開始前に断る。**full の Chromium を起動する試験は loopback 以外を遮断して回す。**
-full 版は headless shell と違い、次の 2 つを応答にせず遷移の失敗にする（状態は `incomplete`。公開前に直す）:
-資格情報の無い対象の Basic 認証の 401、本文が空の 4xx / 5xx。認証の 401 では画面内の `fetch`・iframe も
-返らず、同時実行の上限があると枠が context を閉じるまで戻らず後続が進まない（判定口には応答の通知が
-何も届かない）。HTML 文書の本文で規則らしい tag を
-含む文書と判定できない文書を表示しない扱いと、`_HARDEN_SCRIPT` の除去も残す。本文は書き換えない
+認証要求は、要求を傍受している一番手前の Fetch に届く。権限付きでは **傍受はすべて自分で認証要求に答える**
+（資格情報を出さず打ち切るので、対象の 401 は応答になり枠が戻る）。Playwright の route は自分で `Default` と
+答えて画面を止めるので、範囲と SPA 探索の route は張らず判定口が同じ判定を呼ぶ（CDP で追加ヘッダを
+付けられないときの予備の route は従来どおりで、その経路では認証を求める画面が止まる）。代わりに判定口は
+page ごとに素通しの CDP Fetch を張る。画面遷移で捨てる要求はこの段で消える。無いと捨てる要求まで dispatch して
+枠を取り（取消では枠を返さないので、まれに残る分は従来からある）、一時停止が終わらない。Playwright は proxy の username があると page 単位で傍受して
+対象の 401 にも資格情報を返すので、context ごとに `set_http_credentials(None)`（公開 API の無い版は非公開の channel）で消す（`context.request` の
+proxy 認証は残る。Playwright の版を上げるときは受け入れで確かめる）。新しく `route` や `http_credentials` を
+足すと、認証を求めるページで検査が止まる。
+full 版は本文が空の 4xx / 5xx を遷移の失敗にするので、文字として読まれる型（型の指定なしを含む）の文書だけ
+本文を BOM にして返す（`body()` は空のまま。0 でない `content-length` は外す。残すと Playwright が判定口の外で
+取り直す）。型の指定なしと `text/plain` は DOM に空の `<pre>` が付く。画像など非テキストの空の 4xx / 5xx は
+権限付きの起動では遷移の失敗になる。結果は理由つきの未完了（`incomplete`）とし、ほかのページの検査は続ける。
+失敗した `goto` は Chromium の内部エラー画面の load を最大 0.5 秒待ってから戻り、後続遷移との競合を避ける
+（timeout・ダウンロード等の `ERR_ABORTED` は待たず、成功時の待機も増やさない）。応答の再取得はしない。
+HTML 文書の本文で規則らしい tag を
+含む文書と判定できない文書を表示しない扱いと、`_HARDEN_SCRIPT` の除去も残す。本文のある応答は書き換えない
 （通常 script 内の文字列・CSP hash・元本文の証拠を保つため）。権限付きの起動は site isolation を切り
 （別 process の iframe の遷移が送られないため）、`--site-per-process` は開始前に断る。
 使用数は checkpoint の `budget_ref` が唯一の台帳で、保存は fsync し、失敗したら送らない。止められない構成は

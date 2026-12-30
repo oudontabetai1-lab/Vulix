@@ -11,6 +11,7 @@ import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
+import re
 import socket
 import tempfile
 import threading
@@ -21,11 +22,12 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from wscan import phase_contract as pc, phase_gate
+from wscan import browser as browser_module, phase_contract as pc, phase_gate
 from wscan.browser import BrowserManager
 from wscan.engine import ScanEngine
 from wscan.intervention import AbortScan
 from wscan.phase_runtime import SEND_FACTS, PhaseRunOwner
+from wscan.runtime_scope_guard import ScopePolicy
 
 
 @pytest.mark.parametrize("trial", range(3))
@@ -264,6 +266,59 @@ def test_same_engine_continues_quick_adaptive_and_full_without_replaying_reads(t
 pytestmark = pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="owned loopback Chromium opt-in")
 
 _NO_EXTERNAL = "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE *.localhost"
+
+
+@pytest.mark.parametrize("authority", [False, True])
+@pytest.mark.parametrize("shape", ["refused", "empty_image"])
+def test_navigation_failure_does_not_interrupt_the_next_page(tmp_path, authority, shape):
+    """失敗直後の次ページを再試行なしで検査でき、対象への再取得もない。"""
+    def handle(path):
+        if path == "/empty":
+            return 404, [("Content-Type", "image/png")], b""
+        return 200, [("Content-Type", "text/html")], b"<link rel=icon href=data:,><p>after</p>"
+
+    server, hits = _listen("127.0.0.1", handle)
+    base = f"http://127.0.0.1:{server.server_port}"
+    with socket.socket() as refused:
+        refused.bind(("127.0.0.1", 0))
+        refused_port = refused.getsockname()[1]
+    bad = f"http://127.0.0.1:{refused_port}/refused" if shape == "refused" else base + "/empty"
+
+    async def run():
+        owner = _guarded(tmp_path, base + "/", limits={"concurrency": 1}) if authority else None
+        manager = BrowserManager(headless=True, target_url=base, timeout=2)
+        try:
+            if owner:
+                await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner, wave_errors=[]), manager)
+            else:
+                await manager.init()
+            attempts = []
+            goto = manager.page.goto
+
+            async def counted(url, **kwargs):
+                attempts.append(url)
+                return await goto(url, **kwargs)
+
+            manager.page.goto = counted
+            assert await manager.navigate(bad, retries=0) is False
+            expected_error = ("ERR_SOCKS_CONNECTION_FAILED" if authority else "ERR_CONNECTION_REFUSED") if shape == "refused" else "ERR_HTTP_RESPONSE_CODE_FAILURE" if authority else "HTTP 404"
+            assert expected_error in manager.last_navigation_error
+            assert manager.last_navigation_status == (404 if shape == "empty_image" and not authority else None)
+            assert await manager.navigate(base + "/after", retries=0) is True
+            assert manager.last_navigation_error == ""
+            assert manager.last_navigation_status == 200
+            assert attempts == [bad, base + "/after"]
+            assert hits == (["/empty", "/after"] if shape == "empty_image" else ["/after"])
+        finally:
+            await manager.close()
+            if owner:
+                owner.close()
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), 20))
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 @pytest.fixture(autouse=True)
@@ -2089,6 +2144,40 @@ def test_speculation_the_gate_cannot_see_is_stopped_only_by_the_launch(target, t
         other.server.server_close()
 
 
+async def _paused_page_sends_nothing(owner, target, page, name):
+    """goto は送る前に再開を待ち、画面内の fetch はすぐ断られる。再開で 1 回だけ送り、中止で打ち切る。"""
+    def control(kind, round_name):
+        receipt, _ = owner.apply_command(pc.ControlCommand(
+            command_id=f"{name}-{round_name}-{kind.value}", identity=owner.identity,
+            expected_revision=owner.revision, kind=kind))
+        assert not isinstance(receipt, pc.Rejection), receipt
+
+    async def fetch(path):
+        return await asyncio.wait_for(page.evaluate(
+            "u => fetch(u).then(() => 'sent', () => 'refused')", target.url + path), 5)
+
+    await page.goto(target.url + name)
+    control(pc.ControlCommandKind.PAUSE, "resume")
+    waiting = asyncio.ensure_future(page.goto(target.url + name + "-resumed"))
+    assert await fetch(name + "-fetch") == "refused"
+    await asyncio.sleep(1)
+    assert not waiting.done() and not [hit for hit in target.hits if hit.startswith(f"/{name}-")]
+    control(pc.ControlCommandKind.RESUME, "resume")
+    assert (await asyncio.wait_for(waiting, 10)).status == 200
+    assert target.hits.count(f"/{name}-resumed") == 1
+    assert await fetch(name + "-fetch-again") == "sent"
+    if name != "later":
+        return
+    control(pc.ControlCommandKind.PAUSE, "cancel")
+    waiting = asyncio.ensure_future(page.goto(target.url + name + "-cancelled"))
+    await asyncio.sleep(1)
+    assert not waiting.done()
+    control(pc.ControlCommandKind.CANCEL, "cancel")
+    with pytest.raises(AbortScan):
+        await asyncio.wait_for(waiting, 5)
+    assert f"/{name}-cancelled" not in target.hits
+
+
 def test_the_browsers_own_pages_are_judged_and_nothing_is_sent_before_the_gate(target, tmp_path, profiles):
     owner = _guarded(tmp_path, target.url, limits={"concurrency": 8})
 
@@ -2103,10 +2192,9 @@ def test_the_browsers_own_pages_are_judged_and_nothing_is_sent_before_the_gate(t
             await page.goto(target.url + "plain")
             await asyncio.sleep(1)  # full の Chromium が取りに行く favicon も判定口を通る。
             assert owner.execution_state.budget_ref.used["target_requests"] == len(target.hits) >= 1
-            command(owner, pc.ControlCommandKind.PAUSE)
-            with pytest.raises(Exception, match="ERR_"):
-                await page.goto(target.url + "after")
-            assert "/after" not in target.hits
+            # 起動時の page も後から開いた page も、一時停止中は何も送らず有限の時間で次の状態になる。
+            for name, current in (("default", page), ("later", manager.page)):
+                await _paused_page_sends_nothing(owner, target, current, name)
         finally:
             await manager.close()
 
@@ -2228,7 +2316,7 @@ def test_proxy_and_header_settings_hold_under_the_prefetch_off_launch(tmp_path, 
         return await launch(self, *args, **kwargs)
 
     async def full_browser_401(page, url):
-        # 既知の違い: full の Chromium は、資格情報の無い対象の 401 を応答にせず遷移の失敗にする。
+        # 判定口を張らないこの起動では、full の Chromium は対象の 401 を応答にしない。
         with pytest.raises(Exception, match="ERR_INVALID_AUTH_CREDENTIALS"):
             await page.goto(url)
         await page.wait_for_timeout(500)  # エラー画面への遷移を終える。
@@ -2352,14 +2440,23 @@ _REFLECT = {
 }
 
 
-def test_full_browser_finds_what_the_headless_shell_finds(tmp_path, profiles):
+@pytest.mark.parametrize("status", [200, 401])
+def test_full_browser_finds_what_the_headless_shell_finds(tmp_path, profiles, status):
+    """``status=401`` は、入力を映すページがどれも Basic の認証要求を返す対象。
+
+    401 のページはどちらの起動でも攻撃の対象にならないので、検出と受信した path が同じことを見る。
+    """
+    hits = []
     class Handler(BaseHTTPRequestHandler):
         def do_GET(self):
             parts = urlsplit(self.path)
+            hits.append(parts.path)
             page = _REFLECT.get(parts.path)
             body = (page(parse_qs(parts.query).get("q", [""])[0]) if page
                     else "".join(f"<a href='{p}?q=a'>{p}</a>" for p in _REFLECT)).encode()
-            self.send_response(200)
+            self.send_response(status if page else 200)
+            if page and status == 401:
+                self.send_header("WWW-Authenticate", 'Basic realm="t"')
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -2375,24 +2472,391 @@ def test_full_browser_finds_what_the_headless_shell_finds(tmp_path, profiles):
     def findings(name, owner):
         engine = make_engine(url, tmp_path / name, owner, checks, depth=2)
         asyncio.run(engine.run())
-        return sorted((f.check_type, urlsplit(f.url).path, f.field_name, f.severity)
-                      for f in engine.all_findings)
+        return (sorted((f.check_type, urlsplit(f.url).path, f.field_name, f.severity)
+                       for f in engine.all_findings),
+                sorted(set(engine.wave_errors) & {"phase_navigation_failed", "phase_concurrency_wait_timeout"}))
 
     try:
         shell = findings("shell", None)  # 通常の起動 (headless shell)
+        shell_paths = set(hits) - {"/favicon.ico"}
+        hits.clear()
         assert profiles() == []
         full = findings("full", start_owner(tmp_path, url, checks))
     finally:
         server.shutdown()
         server.server_close()
-    assert shell == full
-    paths = {(check, path) for check, path, _, _ in full}
-    assert ("xss", "/reflect") in paths and ("dom_xss", "/dom") in paths
+    assert shell[0] == full[0] and full[1] == []
+    assert set(hits) - {"/favicon.ico"} == shell_paths >= set(_REFLECT)
+    paths = {(check, path) for check, path, _, _ in full[0]}
+    if status == 200:
+        assert ("xss", "/reflect") in paths and ("dom_xss", "/dom") in paths
     assert not {path for check, path in paths if check != "security_headers"} & {"/reflect-safe", "/dom-safe"}
 
 
-def test_a_target_401_challenge_leaves_the_scan_incomplete(target, tmp_path, monkeypatch):
-    """full の Chromium では認証を求めるページが遷移の失敗になる。黙って done にしない。"""
+@pytest.mark.parametrize("limit", [1, 4])
+@pytest.mark.parametrize("settings", ["plain", "scoped_headers", "proxy", "proxy_scoped_headers"])
+def test_a_target_401_is_a_response_and_the_slot_comes_back(tmp_path, monkeypatch, settings, limit):
+    """遷移・redirect の先・fetch・XHR・iframe・popup の 401。資格情報も余分な要求も出さない。"""
+    from tests import test_proxy_relay as relay
+
+    answered, answer = [], browser_module._fetch_auth_response
+
+    def recorded(source, relay_, seen, key, owner=None):
+        result = answer(source, relay_, seen, key, owner)
+        answered.append((source, result["response"]))
+        return result
+
+    monkeypatch.setattr(browser_module, "_fetch_auth_response", recorded)
+
+    async def run():
+        async with relay.Lab() as lab:
+            base = f"http://127.0.0.1:{lab.http}"
+            owner = _guarded(tmp_path, base + "/", limits={"concurrency": limit})
+            options = dict(headless=True, timeout=5, target_url=base)
+            if "proxy" in settings:
+                options["proxy"] = lab.proxy
+            if "headers" in settings:
+                options.update(extra_headers={"X-K": "v"}, header_scope_origins={base},
+                               popup_header_intercept=True)
+            manager = BrowserManager(**options)
+            try:
+                await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+                # 検査と同じく範囲の判定も張る。route を張ると認証要求が判定口へ来ず、ここで止まる。
+                assert await manager.install_runtime_scope_guard(
+                    ScopePolicy(target_urls=(base,)), target_only=False, allow_passive_assets=True)
+                page = manager.page
+                for path in ("/basic", "/digest", "/go?/basic-after"):
+                    response = await page.goto(base + path)
+                    assert (response.status, await response.body()) == (401, b"401")
+                    assert "www-authenticate" in response.headers
+                    assert await page.evaluate("document.body.innerText") == "401"
+                await page.goto(base + "/")
+                assert await page.evaluate("""async () => {
+                    const status = async url => (await fetch(url)).status;
+                    const xhr = () => new Promise(done => {
+                        const r = new XMLHttpRequest(); r.onloadend = () => done(r.status);
+                        r.open('GET', '/basic-xhr'); r.send(); });
+                    const frame = () => new Promise(done => {
+                        const f = document.createElement('iframe'); f.src = '/basic-frame';
+                        f.onload = () => done(f.contentDocument.body.innerText); document.body.append(f); });
+                    return [await status('/basic-fetch'), await status('/digest-fetch'),
+                            await status('/go?/basic-redirected'), await xhr(), await frame()];
+                }""") == [401, 401, 401, 401, "401"]
+                async with page.expect_popup() as opened:
+                    await page.evaluate("window.open('/basic-popup'); null")
+                popup = await opened.value
+                await popup.wait_for_load_state()
+                assert await popup.evaluate("document.body.innerText") == "401"
+                await popup.close()
+                worker = await manager.create_worker()
+                assert (await worker.page.goto(base + "/basic-worker")).status == 401
+                assert (await page.goto(base + "/after")).status == 200
+                await asyncio.sleep(1)  # full の Chromium が取りに行く favicon も精算し終える。
+                assert owner.in_flight_count == 0
+                # favicon は、送る判定の後で browser が取り消すことがある（数え過ぎる側）。
+                assert owner.execution_state.budget_ref.used["target_requests"] >= len(lab.target_seen)
+                # 判定口を通らない context.request も、対象の 401 に資格情報を返さず proxy は通る。
+                assert (await page.context.request.get(base + "/basic-api")).status == 401
+                await worker.close()
+            finally:
+                await manager.close()
+                owner.close()
+            paths = [path for path, _ in lab.target_seen if path != "/favicon.ico"]
+            assert paths == [
+                "/basic", "/digest", "/go?/basic-after", "/basic-after", "/", "/basic-fetch", "/digest-fetch",
+                "/go?/basic-redirected", "/basic-redirected", "/basic-xhr", "/basic-frame", "/basic-popup",
+                "/basic-worker", "/after", "/basic-api"]
+            names = {name for _, headers in lab.target_seen for name, _ in headers}
+            assert not names & {"authorization", "proxy-authorization"} and lab.leaked() == []
+            # 認証を求める path は browser から 11 件。context.request は browser の認証要求にならない。
+            challenged = [path for path in paths[:-1] if path.startswith(("/basic", "/digest"))]
+            assert [r for source, r in answered if source == "Server"] == ["CancelAuth"] * len(challenged)
+
+    asyncio.run(asyncio.wait_for(run(), 60))
+
+
+@pytest.mark.parametrize("limit", [1, 4])
+def test_a_configured_authorization_header_still_reaches_the_target(tmp_path, limit):
+    """ヘッダで渡した対象の認証は今までどおり届き、通らなければ 401 が応答になる (答え直さない)。"""
+    from tests import test_proxy_relay as relay
+
+    configured = "Basic " + base64.b64encode(b"tu:tp").decode()
+
+    async def run():
+        async with relay.Lab() as lab:
+            base = f"http://127.0.0.1:{lab.http}"
+            owner = _guarded(tmp_path, base + "/", limits={"concurrency": limit})
+            manager = BrowserManager(headless=True, timeout=5, target_url=base, proxy=lab.proxy,
+                                     extra_headers={"Authorization": configured}, header_scope_origins={base})
+            try:
+                await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+                assert (await manager.page.goto(base + "/own")).status == 200
+                assert (await manager.page.goto(base + "/basic")).status == 401
+            finally:
+                await manager.close()
+                owner.close()
+            assert [(path, dict(headers).get("authorization")) for path, headers in lab.target_seen
+                    if path != "/favicon.ico"] == [("/own", configured), ("/basic", configured)]
+            assert lab.leaked() == []
+
+    asyncio.run(asyncio.wait_for(run(), 60))
+
+
+_EMPTY_TYPES = ["", "text/html", "text/plain", "application/json", "application/xml"]
+
+
+@pytest.mark.parametrize("shape", ["length", "chunked", "gzip"])
+def test_an_empty_error_document_is_the_same_response_as_in_the_headless_shell(tmp_path, shape):
+    """本文が空の 4xx / 5xx を、full 版だけのエラー画面にしない。
+
+    状態・本文・Content-Type・Cookie は headless shell と同じ。DOM は full 版が同じ型の 200 を描く形と同じ
+    （full 版は文字の文書を shell と違う形で描くので、shell とは比べない）。
+    """
+    from playwright.async_api import async_playwright
+
+    hits = []
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def do_GET(self):
+            hits.append(self.path)
+            parts = urlsplit(self.path)
+            query = parse_qs(parts.query)
+            if parts.path != "/e":
+                return self._send(200, {"Content-Type": "text/html"}, b"<link rel=icon href=data:,><p>ok</p>")
+            status, kind = int(query["s"][0]), query.get("t", [""])[0]
+            headers = {"X-Empty": "1", "Set-Cookie": f"c{status}=1; Path=/"}
+            if kind:
+                headers["Content-Type"] = kind
+            if status == 401:
+                headers["WWW-Authenticate"] = 'Basic realm="t"'
+            if shape == "gzip":
+                headers["Content-Encoding"] = "gzip"
+            self._send(200 if "ok" in query else status, headers, gzip.compress(b"") if shape == "gzip" else b"")
+
+        def _send(self, status, headers, body):
+            self.send_response(status)
+            for name, value in headers.items():
+                self.send_header(name, value)
+            if shape == "chunked" and not body:
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                self.wfile.write(b"0\r\n\r\n")
+            else:
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{server.server_port}"
+    paths = [f"/e?s={status}&t={kind}" for status in (401, 404, 500) for kind in _EMPTY_TYPES]
+
+    async def observe(page, suffix=""):
+        rows = []
+        for path in paths:
+            response = await page.goto(base + path + suffix)
+            headers = response.headers
+            rows.append((path, response.status, await response.body(), headers.get("x-empty"),
+                         headers.get("content-type"), await page.evaluate("document.cookie"),
+                         await page.content()))
+        return rows
+
+    async def iframe(page):
+        await page.goto(base + "/")
+        return await page.evaluate("""() => new Promise(done => {
+            const f = document.createElement('iframe'); f.src = '/e?s=404&t=text/html';
+            f.onload = () => done([f.contentDocument.URL.endsWith('text/html'), f.contentDocument.body.innerHTML]);
+            document.body.append(f); })""")
+
+    async def run():
+        async with async_playwright() as pw:
+            browser = await pw.chromium.launch(headless=True, args=[_NO_EXTERNAL])
+            try:
+                shell = await observe(await (await browser.new_context()).new_page())
+            finally:
+                await browser.close()
+        owner = _guarded(tmp_path, base + "/", limits={"concurrency": 1})
+        manager = BrowserManager(headless=True, timeout=5, target_url=base)
+        try:
+            await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+            page = manager.page
+            hits.clear()
+            full = await observe(page)
+            assert [hit for hit in hits if hit != "/favicon.ico"] == paths  # 本文の取り直しも無い。
+            ordinary = await observe(page, "&ok=1")
+            frame = await iframe(page)
+            # 画像などは満たすと本文の読み取りに残るので、遷移の失敗のまま（検査は incomplete になる）。
+            with pytest.raises(Exception, match="ERR_HTTP_RESPONSE_CODE_FAILURE"):
+                await page.goto(base + "/e?s=404&t=image/png")
+            return shell, full, ordinary, frame
+        finally:
+            await manager.close()
+            owner.close()
+
+    try:
+        shell, full, ordinary, frame = asyncio.run(asyncio.wait_for(run(), 90))
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert [row[:-1] for row in full] == [row[:-1] for row in shell]
+    for got, usual in zip(full, ordinary):
+        if got[4] in (None, "text/plain"):  # BOM で文字の表示になり、空の <pre> が付く（text は無い）。
+            assert re.sub(r"<[^>]+>", "", got[-1]) == ""
+        else:
+            assert got[-1] == usual[-1]
+    assert {row[2] for row in full} == {b""} and frame == [True, ""]
+
+
+def test_dropping_the_route_does_not_widen_what_reaches_a_server(tmp_path):
+    """route を張る権限なしの起動を対照に、同じ操作で各受信側へ届くものを比べる。"""
+    def page_of(other):
+        return f"""<!doctype html><link rel=icon href=data:,><p>p</p><script>
+            const other = '{other}';
+            window.run = async () => {{
+                const done = node => new Promise(d => {{ node.onload = node.onerror = d; document.body.append(node); }});
+                const frame = url => {{ const f = document.createElement('iframe'); f.src = url; return done(f); }};
+                await fetch(other + '/fetch').catch(() => 0);
+                await fetch('/skip').catch(() => 0);
+                await fetch('/ok').catch(() => 0);
+                await fetch('/redirect').catch(() => 0);
+                const image = new Image(); image.src = other + '/passive.png'; await done(image);
+                await frame(other + '/frame'); await frame('/inner');
+                window.open(other + '/popup'); window.open('/own-popup');
+                await new Promise(d => setTimeout(d, 1500));
+                return typeof Worker;
+            }};</script>""".encode()
+
+    def observe(authority):
+        seen = {"inside": [], "outside": []}
+        other = {}
+
+        def handle(side):
+            def answer(path):
+                if side == "inside" and path == "/redirect":
+                    return 302, [("Location", other["url"] + "/redirected")], b""
+                if side == "inside" and path == "/":
+                    return 200, [("Content-Type", "text/html")], page_of(other["url"])
+                inner = b"<script>fetch('/from-frame'); fetch('" + other["url"].encode() + b"/from-frame-out')</script>"
+                return 200, [("Content-Type", "text/html")], inner if path == "/inner" else b"<p>ok</p>"
+            return answer
+
+        class Seen(list):
+            pass
+
+        servers = {}
+        for side in seen:
+            server, hits = _listen("127.0.0.1", handle(side))
+            original = server.RequestHandlerClass.do_GET
+
+            def do_get(handler, side=side, original=original):
+                if handler.path != "/favicon.ico":
+                    seen[side].append((handler.path, handler.headers.get("X-K")))
+                original(handler)
+
+            server.RequestHandlerClass.do_GET = do_get
+            servers[side] = server
+        base, other["url"] = (f"http://127.0.0.1:{servers[side].server_port}" for side in ("inside", "outside"))
+
+        async def run():
+            options = dict(headless=True, timeout=5, target_url=base, extra_headers={"X-K": "v"},
+                           header_scope_origins={base}, popup_header_intercept=True)
+            manager = BrowserManager(**options)
+            owner = _guarded(tmp_path / str(authority), base + "/") if authority else None
+            try:
+                if authority:
+                    await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+                else:
+                    await manager.init()
+                assert await manager.install_runtime_scope_guard(
+                    ScopePolicy(target_urls=(base,), exclude_urls=(base + "/skip",)),
+                    target_only=False, allow_passive_assets=True)
+                worker = await manager.create_worker()
+                for page in (manager.page, worker.page):
+                    await page.goto(base + "/")
+                    worker_type = await page.evaluate("window.run()")
+                    assert worker_type == ("undefined" if authority else "function")
+                await worker.close()
+            finally:
+                await manager.close()
+                if owner is not None:
+                    owner.close()
+
+        try:
+            asyncio.run(asyncio.wait_for(run(), 60))
+        finally:
+            for server in servers.values():
+                server.shutdown()
+                server.server_close()
+        return {side: {path for path, _ in rows} for side, rows in seen.items()}, seen
+
+    control, _ = observe(False)
+    gated, rows = observe(True)
+    # 範囲内は同じものが届く。範囲外は増えない（redirect の先は route が見ないので、判定口の方が厳しい）。
+    assert gated["inside"] == control["inside"] >= {"/", "/ok", "/redirect", "/inner", "/from-frame", "/own-popup"}
+    assert "/skip" not in gated["inside"]
+    assert gated["outside"] <= control["outside"]
+    assert gated["outside"] == {"/passive.png"} and control["outside"] - gated["outside"] <= {"/redirected"}
+    assert {value for _, value in rows["inside"]} == {"v"} and {value for _, value in rows["outside"]} == {None}
+
+
+def test_the_scope_is_still_enforced_and_recorded_without_the_route(tmp_path):
+    """権限付きでは範囲の route を張らない。同じ判定と記録を判定口で行う。"""
+    servers = [_listen("127.0.0.1", lambda path: (200, [("Content-Type", "text/html")], b"<p>ok</p>"))
+               for _ in range(2)]
+    (inside, inside_hits), (outside, outside_hits) = servers
+    base, other = (f"http://127.0.0.1:{server.server_port}" for server, _ in servers)
+    blocked, routes = [], []
+
+    async def run():
+        owner = _guarded(tmp_path, base + "/")
+        manager = BrowserManager(headless=True, timeout=5, target_url=base)
+        try:
+            await phase_gate.init_guarded_browser(SimpleNamespace(phase_owner=owner), manager)
+            manager._context.route = lambda *args: routes.append(args)
+            assert await manager.install_runtime_scope_guard(
+                ScopePolicy(target_urls=(base,), exclude_urls=(base + "/skip",)),
+                on_block=lambda url, reason, action: blocked.append((urlsplit(url).path, reason, action)),
+                target_only=False, allow_passive_assets=True)
+            page = manager.page
+            await page.goto(base + "/")
+            assert await page.evaluate("""async other => {
+                const got = url => fetch(url).then(() => 'sent', () => 'blocked');
+                const image = new Image(); const loaded = new Promise(d => { image.onload = image.onerror = d; });
+                image.src = other + '/passive.png'; await loaded;
+                return [await got(other + '/x'), await got('/skip'), await got('/ok')];
+            }""", other) == ["blocked", "blocked", "sent"]
+            with pytest.raises(Exception, match="ERR_BLOCKED_BY_CLIENT"):
+                await page.goto(other + "/nav")
+            await page.wait_for_timeout(500)  # エラー画面への遷移を終える。
+            manager._spa_scope_check = (manager._context, lambda url: not url.endswith("/spa"))
+            assert await page.goto(base + "/") and await page.evaluate(
+                "fetch('/spa').then(() => 'sent', () => 'blocked')") == "blocked"
+            await manager.clear_scope_route()
+            assert await page.evaluate("fetch('/spa').then(r => r.status)") == 200
+        finally:
+            await manager.close()
+            owner.close()
+
+    try:
+        asyncio.run(asyncio.wait_for(run(), 60))
+    finally:
+        for server, _ in servers:
+            server.shutdown()
+            server.server_close()
+    assert routes == []
+    assert [path for path in outside_hits if path != "/favicon.ico"] == ["/passive.png"]
+    assert "/skip" not in inside_hits and inside_hits.count("/spa") == 1
+    # CDP は fetch() を XHR と通知するので、記録の種別は固定しない。
+    assert {path for path, _, _ in blocked} >= {"/x", "/skip", "/nav"}
+    assert ("/nav", "navigation") in {(path, action) for path, _, action in blocked}
+
+
+def test_a_target_401_page_does_not_fail_the_scan(target, tmp_path, monkeypatch):
     target.bodies["/"] = b"<a href='/private'>private</a>"
     original = target.server.RequestHandlerClass.send_response
 
@@ -2403,9 +2867,10 @@ def test_a_target_401_challenge_leaves_the_scan_incomplete(target, tmp_path, mon
         handler.send_header("WWW-Authenticate", 'Basic realm="t"')
 
     monkeypatch.setattr(target.server.RequestHandlerClass, "send_response", challenge)
-    _, engine, _ = run_scan(target, tmp_path, checks=["security_headers"], engine_kwargs={"depth": 2})
+    _, engine, _ = run_scan(target, tmp_path, checks=["security_headers"], limits={"concurrency": 1},
+                            engine_kwargs={"depth": 2})
     assert "/private" in target.hits
-    assert engine._terminal_status() == "incomplete" and "phase_navigation_failed" in engine.wave_errors
+    assert not {"phase_navigation_failed", "phase_concurrency_wait_timeout"} & set(engine.wave_errors)
 
 
 def _listen(host, handle):

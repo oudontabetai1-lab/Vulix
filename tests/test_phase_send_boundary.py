@@ -10,7 +10,9 @@ from types import SimpleNamespace
 import httpx
 import pytest
 
-from wscan import checkpoint as cp, llm_gate, phase_contract as pc, phase_gate
+from wscan import browser as browser_module, checkpoint as cp, llm_gate, phase_contract as pc, phase_gate
+from wscan.browser import BrowserManager
+from wscan.runtime_scope_guard import ScopePolicy
 from wscan.intervention import AbortScan, ScanController
 from wscan.phase_runtime import SEND_FACTS, PhaseFenceBlocked, PhaseRunOwner
 
@@ -1033,7 +1035,7 @@ class _EventSurface:
             callback() if event is None else callback(event)
 
 
-async def _browser_guard_fixture(owner, native_goto=None, engine=None):
+async def _browser_guard_fixture(owner, native_goto=None, engine=None, relay=None):
     cdp, network, page, context, browser = (_EventSurface() for _ in range(5))
     page.frames = [object()]
     page.context = context
@@ -1059,7 +1061,8 @@ async def _browser_guard_fixture(owner, native_goto=None, engine=None):
     page.goto = native_goto or nothing
     browser.new_context = nothing
     browser.new_browser_cdp_session = root_session
-    await phase_gate.guard_browser(engine or _engine(owner), SimpleNamespace(_browser=browser))
+    await phase_gate.guard_browser(engine or _engine(owner),
+                                   SimpleNamespace(_browser=browser, _active_proxy_relay=relay))
     return cdp, network, page, context, browser
 
 
@@ -1141,6 +1144,79 @@ def test_an_unapproved_destination_does_not_get_through_the_relay(kind):
             server.close()
 
     asyncio.run(asyncio.wait_for(exercise(), 30))
+
+
+@pytest.mark.parametrize("stop", [None, pc.ControlCommandKind.PAUSE, pc.ControlCommandKind.CANCEL,
+                                  pc.ControlCommandKind.STOP_AT_SAFE_BOUNDARY])
+def test_the_gate_answers_every_authentication_challenge(tmp_path, stop):
+    """対象には資格情報を出さない。proxy には中継の値を 1 回だけ返し、停止後は返さない。"""
+    owner = _owner(tmp_path)
+
+    async def exercise():
+        cdp, *_ = await _browser_guard_fixture(owner, relay=SimpleNamespace(
+            username="u", password="p", authenticates=False))
+        calls = []
+
+        async def send(method, params=None):
+            assert method == "Fetch.continueWithAuth"
+            calls.append(params["authChallengeResponse"])
+
+        cdp.send = send
+        if stop:
+            _cancel(owner, stop)
+        for source in ("Server", "Proxy", "Proxy"):
+            cdp.emit("Fetch.authRequired", {"requestId": "r", "authChallenge": {"source": source}})
+            await _flush_events()
+        cancel = {"response": "CancelAuth"}
+        provide = {"response": "ProvideCredentials", "username": "u", "password": "p"}
+        assert calls == [cancel, cancel if stop else provide, cancel]
+        # 一時停止で打ち切った認証は、407 を結果と読まずに単位をやり直す。
+        assert bool(getattr(owner, "pause_background", 0)) is (stop == pc.ControlCommandKind.PAUSE)
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        owner.close()
+
+
+def test_only_authority_interception_takes_over_target_authentication():
+    """権限の無い実行は今までどおり。権限付きは page 単位の傍受でも認証要求を受けて打ち切る。"""
+    params, answer = browser_module._header_fetch_enable_params, browser_module._fetch_auth_response
+    assert "handleAuthRequests" not in params(None)
+    assert "handleAuthRequests" not in params(SimpleNamespace(authenticates=False))
+    assert params(None, True)["handleAuthRequests"] is True
+    owner = SimpleNamespace(pause_pending=lambda: False, sends_halted=lambda: False)
+    assert answer("Server", None, set(), "r") == {"response": "Default"}
+    assert answer("Server", None, set(), "r", owner) == {"response": "CancelAuth"}
+
+
+@pytest.mark.parametrize("content_type,padded", [
+    (None, True), ("", True), ("text/html; charset=shift_jis", True), ("text/plain", True),
+    ("application/json", True), ("application/problem+json", True), ("application/xhtml+xml", True),
+    ("image/png", False), ("application/pdf", False), ("application/octet-stream", False), ("font/woff2", False),
+])
+def test_an_empty_error_document_is_padded_only_where_the_body_stays_empty(content_type, padded):
+    headers = [] if content_type is None else [{"name": "Content-Type", "value": content_type}]
+    assert phase_gate._can_pad_empty_error(headers) is padded
+    assert phase_gate._can_pad_empty_error(headers + [{"name": "Content-Disposition",
+                                                       "value": "attachment; filename=a"}]) is False
+
+
+def test_authority_registers_no_route_that_would_take_authentication_from_the_gate():
+    async def exercise(authority):
+        routes = []
+
+        async def route(*args):
+            routes.append(args)
+
+        manager = BrowserManager(headless=True)
+        manager._context = SimpleNamespace(route=route)
+        manager.require_prefetch_off = authority
+        assert await manager.install_runtime_scope_guard(ScopePolicy(target_urls=("http://127.0.0.1",)))
+        assert manager._runtime_scope_check is not None
+        return len(routes)
+
+    assert [asyncio.run(exercise(False)), asyncio.run(exercise(True))] == [1, 0]
 
 
 def test_same_url_failure_cannot_settle_another_request_during_handoff(tmp_path):
@@ -2093,7 +2169,6 @@ def test_document_refusal_is_incomplete_only_for_authority(tmp_path, recording):
 
 def test_only_authority_changes_how_the_browser_is_launched(tmp_path, monkeypatch):
     """権限なし・記録専用の起動呼び出しは変えない。権限付きは通常の起動へ戻らない。"""
-    from wscan import browser as browser_module
 
     calls = []
 

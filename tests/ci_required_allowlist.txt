@@ -1,5 +1,6 @@
 # Required CI tests: only synthetic normal-operation smoke is permitted.
 # Keep this file explicit; unknown or newly added tests must be classified before CI use.
+tests/test_browser_navigation_recovery.py # navigation failure recovery with event-emitting fake pages only; no browser, network, server, or scan
 tests/test_agent_episode_step_budget.py # synthetic callback-to-harness episode accounting; no browser, LLM, network or scan
 tests/test_assessment_memory.py # pure lifecycle, isolation and TestClient API; no server, network, browser or scan
 tests/test_normal_smoke.py # synthetic normal-operation smoke; no scan
@@ -230,6 +231,10 @@ tests/test_phase_send_boundary.py::test_document_inspection_never_changes_script
 tests/test_phase_send_boundary.py::test_document_refusal_is_incomplete_only_for_authority # send admission at the transport boundary (tmp_path and MockTransport only; no browser, network, server, or scan)
 tests/test_phase_send_boundary.py::test_only_authority_changes_how_the_browser_is_launched # send admission at the transport boundary (tmp_path and MockTransport only; no browser, network, server, or scan)
 tests/test_phase_send_boundary.py::test_async_send_guard_and_httpx_bound_concurrency_wait # bounded concurrency slot wait for route.fetch and httpx MockTransport (tmp_path only; no browser, network, server, or scan)
+tests/test_phase_send_boundary.py::test_the_gate_answers_every_authentication_challenge # authentication challenge handling with fake CDP and context objects (tmp_path only; no browser, network, server, or scan)
+tests/test_phase_send_boundary.py::test_only_authority_interception_takes_over_target_authentication # authentication challenge handling with fake CDP and context objects (tmp_path only; no browser, network, server, or scan)
+tests/test_phase_send_boundary.py::test_an_empty_error_document_is_padded_only_where_the_body_stays_empty # authentication challenge handling with fake CDP and context objects (tmp_path only; no browser, network, server, or scan)
+tests/test_phase_send_boundary.py::test_authority_registers_no_route_that_would_take_authentication_from_the_gate # authentication challenge handling with fake CDP and context objects (tmp_path only; no browser, network, server, or scan)
 tests/test_phase_runtime_persistence.py # phase runtime canonical checkpoint persistence, OS lock CAS, crash reconciliation, receipts, and source ingress (tmp_path only; no browser, network, server, or scan)
 tests/test_phase_runtime_fences.py # Normal, Agent, and Hybrid transport/action fences with request counters, persistence-before-send, unknown-outcome no-replay, BoundaryPlanUpdate, and negative mutation controls (tmp_path only; no browser, network, server, or scan)
 tests/test_page_check_and_ledger_gaps.py # pure/Playwright-mock regressions for page document fetches, proxy rejection detection, probe execution counting across scanners, evidence plan/scope alignment, and cancellation cleanup (no browser, server socket, or live scan)

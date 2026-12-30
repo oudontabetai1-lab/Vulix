@@ -25,7 +25,7 @@ from urllib.parse import parse_qs, unquote, urlparse as _urlparse
 from typing import Optional, Callable, Any
 from urllib.parse import urljoin, urlparse, urlsplit
 
-from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Request, Response
+from playwright.async_api import async_playwright, Browser, BrowserContext, Page, Request, Response, Error as PlaywrightError
 from rich.console import Console
 
 from . import output_masks, phase_gate, session_guard
@@ -40,6 +40,48 @@ from .tls_config import TLSConfig
 from .token_lifecycle import is_token_field_name
 from .url_normalize import normalize_proxy_server, split_proxy_credentials
 from .url_scope import is_sensitive_query_key, origin_string
+
+
+_ERROR_PAGE_WAIT_SECONDS = 0.5
+
+
+async def _goto_with_error_page(page, *args, **kwargs):
+    """失敗した goto のエラー画面が、次の遷移を中断しないよう短く待つ。"""
+    loaded = asyncio.get_running_loop().create_future()
+
+    def finished():
+        if not loaded.done():
+            loaded.set_result(None)
+
+    def error_loaded():
+        if (page.url or "").startswith("chrome-error://"):
+            finished()
+
+    listeners = (("load", error_loaded), ("close", finished))
+    observing = False
+    try:
+        try:
+            # goto が例外を返す前に load が届くこともある。前文書の load state は使わない。
+            for event, callback in listeners:
+                page.on(event, callback)
+            observing = True
+        except Exception:
+            pass
+        try:
+            return await page.goto(*args, **kwargs)
+        except PlaywrightError as exc:
+            code = re.match(r"(?:Page|Frame)\.goto: net::(ERR_[A-Z0-9_]+)\b", str(exc))
+            if observing and code and code[1] not in {"ERR_ABORTED", "ERR_BLOCKED_BY_CLIENT"}:
+                # 応答・要求を取り直さず、Chromium が遅れて表示する内部文書だけを待つ。
+                # timeout/待機失敗は元の goto の例外を保つ。cancel/AbortScan は伝播する。
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(loaded, _ERROR_PAGE_WAIT_SECONDS)
+            raise
+    finally:
+        loaded.cancel()
+        for event, callback in listeners:
+            with contextlib.suppress(Exception):
+                page.remove_listener(event, callback)
 
 
 def _playwright_proxy_options(proxy: str) -> dict[str, str] | None:
@@ -394,25 +436,32 @@ class _BrowserCDPConnection:
             self._receive_task = None
 
 
-def _header_fetch_enable_params(relay) -> dict:
+def _header_fetch_enable_params(relay, authority: bool = False) -> dict:
     """ヘッダ付与用 Fetch.enable の引数。中継があるときだけ認証要求も受ける。
 
     受けないと、傍受している要求への proxy の認証要求に誰も答えず 407 になる。
+    権限付きの検査では常に受ける（傍受している要求の認証要求は判定口へ来ない）。
     """
     params: dict = {"patterns": [{"urlPattern": "*"}]}
-    if relay is not None and relay.authenticates:
+    if authority or (relay is not None and relay.authenticates):
         params["handleAuthRequests"] = True
     return params
 
 
-def _fetch_auth_response(source: str, relay, answered: set, key) -> dict:
+def _fetch_auth_response(source: str, relay, answered: set, key, owner=None) -> dict:
     """Fetch.authRequired への答え。中継の乱数を返すのは proxy の認証要求だけ。
 
     1 要求につき 1 回まで（2 回目は打ち切り、407 の答え直しを繰り返さない）。
     対象の認証要求は Default にして、ブラウザの既定の扱いに任せる。
+    ``owner`` があるのは権限付きの検査。対象の認証要求は打ち切り（401 が応答になり、枠が戻る）、
+    停止後は proxy にも資格情報を返さない（返すと要求が対象へ進む）。
     """
     if relay is None or source != "Proxy":
-        return {"response": "Default"}
+        return {"response": "Default" if owner is None else "CancelAuth"}
+    if owner is not None and (owner.pause_pending() or owner.sends_halted()):
+        if owner.pause_pending():
+            phase_gate.note_pause(owner)  # 407 を結果と読まず、再開後にやり直す。
+        return {"response": "CancelAuth"}
     if key in answered:
         answered.discard(key)  # 打ち切った要求には次が来ないので、記録を残さない。
         return {"response": "CancelAuth"}
@@ -1341,7 +1390,9 @@ class BrowserManager:
                     pass
 
         try:
-            await self._context.route("**/*", _scope_route)
+            # 権限付きの検査は route を張らない（認証要求が判定口へ来なくなる）。判定口が同じ判定を呼ぶ。
+            if not getattr(self, "require_prefetch_off", False):
+                await self._context.route("**/*", _scope_route)
             self._runtime_scope_route = (self._context, _scope_route)
             self._runtime_scope_check = _allowed
             return True
@@ -1531,7 +1582,7 @@ class BrowserManager:
                 # responseStage は指定せず、応答ストリームを止めない。
                 await cdp.send(
                     "Fetch.enable",
-                    _header_fetch_enable_params(self._active_proxy_relay),
+                    _header_fetch_enable_params(self._active_proxy_relay, getattr(self, "require_prefetch_off", False)),
                     session_id=cdp_session_id,
                 )
                 self._header_auto_target_sessions[target_id] = cdp_session_id
@@ -1671,6 +1722,7 @@ class BrowserManager:
             self._active_proxy_relay,
             self._header_auth_answered.setdefault(getattr(cdp, "_session_id", cdp), set()),
             request_id,
+            getattr(getattr(self, "_browser", None), "_vulix_phase_owner", None),
         )
         try:
             await cdp.send(
@@ -1754,7 +1806,7 @@ class BrowserManager:
                         lambda event: self._dispatch_fetch_auth_required(cdp, event),
                     )
                 # responseStage は指定しない。応答本文を待たずストリームを維持する。
-                await cdp.send("Fetch.enable", _header_fetch_enable_params(relay))
+                await cdp.send("Fetch.enable", _header_fetch_enable_params(relay, getattr(self, "require_prefetch_off", False)))
                 try:
                     target = await cdp.send("Target.getTargetInfo")
                     target_id = str(
@@ -2472,7 +2524,7 @@ class BrowserManager:
             for attempt in range(attempts):
                 self._check_phase_fence(f"navigate:attempt_{attempt}", url)
                 try:
-                    response = await self.page.goto(url, wait_until=wait_until, timeout=self.timeout)
+                    response = await _goto_with_error_page(self.page, url, wait_until=wait_until, timeout=self.timeout)
                     self.last_navigation_status = response.status if response else None
                     if (
                         response is not None
@@ -3978,7 +4030,7 @@ class BrowserManager:
                 except Exception:
                     pass
             scope_guard = getattr(self, "_runtime_scope_route", None)
-            if scope_guard:
+            if scope_guard and not getattr(self, "require_prefetch_off", False):
                 # ヘッダ付与 route の後に張り、先に scope 判定させる（fail-closed）。
                 try:
                     await worker_ctx.route("**/*", scope_guard[1])
@@ -4014,6 +4066,7 @@ class BrowserManager:
         settle/harvest 後に剥がすために使う（遅延リクエストを settle 中も遮断するため
         探索直後には剥がさない）。
         """
+        self._spa_scope_check = None
         handle = getattr(self, "_spa_scope_route", None)
         if not handle:
             return
@@ -4104,7 +4157,10 @@ class BrowserManager:
                         pass
             try:
                 _scope_ctx = page.context
-                await _scope_ctx.route("**/*", _scope_route)
+                if getattr(self, "require_prefetch_off", False):
+                    self._spa_scope_check = (_scope_ctx, is_in_scope)  # route の代わりに判定口が見る。
+                else:
+                    await _scope_ctx.route("**/*", _scope_route)
             except Exception:
                 _scope_route = None
                 _scope_ctx = None
@@ -4275,8 +4331,8 @@ class BrowserManager:
         if aborted:
             for _ in range(2):
                 try:
-                    await page.goto(
-                        current_url_before, wait_until="domcontentloaded", timeout=8000
+                    await _goto_with_error_page(
+                        page, current_url_before, wait_until="domcontentloaded", timeout=8000
                     )
                 except Exception:
                     pass

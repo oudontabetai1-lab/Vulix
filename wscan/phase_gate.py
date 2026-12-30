@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import contextlib
 import contextvars
 from dataclasses import dataclass, field
@@ -19,6 +20,7 @@ import json
 import math
 import re
 import urllib.request
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -632,6 +634,20 @@ def document_body_judgeable(body: bytes) -> bool:
     return True
 
 
+def _can_pad_empty_error(headers: list[dict]) -> bool:
+    """本文が空のエラー文書を BOM で満たしても、本文の読み取りに現れないか。
+
+    現れないのは文字として読まれる型（型の指定なしを含む）だけ。画像などは bytes に残るので満たさない。
+    """
+    for h in headers:
+        name, value = h["name"].lower(), h["value"].strip().lower()
+        if name == "content-disposition" and value.startswith("attachment"):
+            return False
+        if name == "content-type" and not re.match(r"$|text/|[\w.+-]+/[\w.+-]*(json|xml|javascript)", value):
+            return False
+    return True
+
+
 # ── Browser ──────────────────────────────────────────────────────────────
 
 # CDP Fetch が handshake を捕まえない経路は、ページから使えなくする。WebSocket は
@@ -911,6 +927,37 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         for child in tree.get("childFrames", ()):
             _remember_frames(child, page)
 
+    auth_answered: set = set()
+    tasks: set = set()
+
+    def spawn(coroutine) -> None:
+        task = asyncio.ensure_future(coroutine)
+        tasks.add(task)
+        task.add_done_callback(tasks.discard)
+
+    async def send_quietly(session: Any, method: str, params: dict) -> None:
+        with contextlib.suppress(Exception):  # 画面が閉じた要求には答えられない。
+            await session.send(method, params)
+
+    def answer_auth(session: Any, event: dict) -> None:
+        """認証要求は、傍受している一番手前の session に届く。どこに届いても同じ答えを返す。"""
+        from .browser import _fetch_auth_response
+        request_id = event["requestId"]
+        answer = _fetch_auth_response((event.get("authChallenge") or {}).get("source"),
+                                      relay, auth_answered, (id(session), request_id), owner)
+        spawn(send_quietly(session, "Fetch.continueWithAuth",
+                           {"requestId": request_id, "authChallengeResponse": answer}))
+
+    async def pass_through(session: Any) -> None:
+        """画面ごとに素通しの傍受を足す。画面遷移で捨てる要求は、この段で消えて判定口に届かない。
+
+        無いと捨てる要求まで dispatch して枠を取り、取消では枠を返さないので一時停止が終わらない。
+        """
+        session.on("Fetch.requestPaused", lambda e: spawn(send_quietly(
+            session, "Fetch.continueRequest", {"requestId": e["requestId"]})))
+        session.on("Fetch.authRequired", lambda e: answer_auth(session, e))
+        await session.send("Fetch.enable", {"handleAuthRequests": True, "patterns": [{"urlPattern": "*"}]})
+
     async def watch_pages(*, new_pages: bool = False) -> None:
         # Network は browser session には無い。通常 iframe は親、別 process は frame session で観測。
         async with watch_lock:
@@ -928,6 +975,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                             if target is page:
                                 await session.send("Page.enable")
                             await session.send("Network.enable")
+                            await pass_through(session)
                             tree = await session.send("Page.getFrameTree")
                             _remember_frames(tree["frameTree"], page)
                             if target is page:
@@ -951,6 +999,16 @@ async def guard_browser(engine: Any, manager: Any) -> None:
         await route.close()
 
     async def harden(context) -> None:
+        if getattr(relay, "authenticates", False):
+            # Playwright は proxy の username があると page 単位で傍受し、対象の 401 にも資格情報を返す。
+            # 古い版の Python には消す API が無いので channel を直接使う。context.request の proxy 認証は残る。
+            try:
+                if hasattr(context, "set_http_credentials"):
+                    await context.set_http_credentials(None)
+                else:
+                    await context._impl_obj._channel.send("setHTTPCredentials", None, {})
+            except Exception as exc:
+                raise PhaseUnsupported(["proxy_credentials_not_isolated"]) from exc
         await context.add_init_script(_HARDEN_SCRIPT)
         await context.route_web_socket("**/*", close_websocket)
         context.on("close", lambda: [_settle_page(p) for p in watched_pages if p.context is context])
@@ -979,9 +1037,23 @@ async def guard_browser(engine: Any, manager: Any) -> None:
     if hasattr(browser, "on"):
         browser.on("disconnected", _settle_all)
 
-    tasks: set = set()
+    def out_of_scope(event: dict, page: Any) -> bool:
+        """権限付きでは張らない範囲の route と同じ判定（browser.py の関数をそのまま呼ぶ）。"""
+        url, method = event["request"]["url"], event["request"]["method"]
+        kind = str(event.get("resourceType") or "other").lower()
+        check = getattr(manager, "_runtime_scope_check", None)
+        if check is not None and not check(SimpleNamespace(
+                url=url, method=method, resource_type=kind, frame=SimpleNamespace(page=page),
+                redirected_from=event.get("redirectedRequestId"),
+                is_navigation_request=lambda: kind == "document")):
+            return True
+        if spa := getattr(manager, "_spa_scope_check", None):
+            context, allowed = spa
+            return ((page is None or page.context is context)
+                    and url.startswith(("http://", "https://")) and not allowed(url))
+        return False
 
-    async def decide(event: dict, nav: dict | None) -> None:
+    async def decide(event: dict, nav: dict | None, page: Any = None) -> None:
         request_id = event["requestId"]
         answer = {"requestId": request_id}
         if "responseStatusCode" in event or "responseErrorReason" in event:
@@ -998,23 +1070,34 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                     if len(kept) != len(headers):  # 規則ファイル経由の先読みを断つ。
                         answer = {**answer, "responseCode": event["responseStatusCode"], "responseHeaders": kept}
                     status = event.get("responseStatusCode") or 0
-                    if (event.get("resourceType") != "Document" or status < 200 or 300 <= status < 400
-                            or status in (204, 205) or (judge := document_headers_judgeable(headers)) is False):
+                    document = (event.get("resourceType") == "Document" and status >= 200
+                                and not 300 <= status < 400 and status not in (204, 205))
+                    judge = document_headers_judgeable(headers) if document else False
+                    # 本文が空の 4xx / 5xx は、full 版だけがエラー画面に差し替えて遷移を失敗にする。
+                    error = document and status >= 400 and _can_pad_empty_error(headers)
+                    if judge is False and not error:
                         await cdp.send("Fetch.continueResponse", answer)
                         return
-                    judged = False
-                    if judge:
+                    judged, body = judge is False, None
+                    if judge is not None:
                         with contextlib.suppress(Exception):  # 読めなければ判定できない文書として扱う。
                             result = await asyncio.wait_for(
                                 cdp.send("Fetch.getResponseBody", {"requestId": request_id}), _DOCUMENT_BODY_WAIT)
                             body = (base64.b64decode(result["body"]) if result["base64Encoded"]
                                     else result["body"].encode())
-                            judged = document_body_judgeable(body)
+                            judged = judged or document_body_judgeable(body)
                     if stale is not None and stale["cancelled"]:  # 本文を読む間に goto が失敗した。
                         await cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "Aborted"})
                     elif not judged:
                         document_refused()
                         await cdp.send("Fetch.failRequest", {"requestId": request_id, "errorReason": "BlockedByResponse"})
+                    elif error and body == b"":
+                        # BOM は読み捨てられ、本文は空のまま (headless shell と同じ)。0 でない content-length
+                        # (圧縮した空本文) を残すと、Playwright が本文を判定口の外で取り直すので外す。
+                        await cdp.send("Fetch.fulfillRequest", {
+                            "requestId": request_id, "responseCode": status, "responseHeaders": [
+                                h for h in kept if h["name"].lower() != "content-length" or h["value"].strip() == "0"],
+                            "body": base64.b64encode(codecs.BOM_UTF8).decode()})
                     else:
                         await cdp.send("Fetch.continueResponse", answer)  # 元の本文・圧縮・CSP を保つ。
             except Exception:
@@ -1031,6 +1114,8 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                     if nav["ambiguous"] and hasattr(engine, "wave_errors"):
                         engine.wave_errors.append("phase_navigation_identity_ambiguous")
                     raise PhaseFenceBlocked("navigation_cancelled")
+                if out_of_scope(event, page):
+                    raise PhaseFenceBlocked("out_of_scope")
                 # 上限 1 で header 待ちが残ると navigation は呼出元の timeout まで待つ。
                 try:
                     ticket = await asyncio.wait_for(owner.reserve_send_async(
@@ -1080,7 +1165,7 @@ async def guard_browser(engine: Any, manager: Any) -> None:
             pass  # 応答できなければ要求は止まったまま（送られない）
 
     def on_paused(event: dict) -> None:
-        nav = operation_page = None
+        nav = page = operation_page = None
         if "responseStatusCode" not in event and "responseErrorReason" not in event:
             page = frame_pages.get(event.get("frameId"))
             if page is not None:
@@ -1090,15 +1175,17 @@ async def guard_browser(engine: Any, manager: Any) -> None:
                 if nav is None and (active := _current_nav(page)) is not None:
                     nav = active
                     nav["ambiguous"] = True  # Network identity が不明な main Document は送らない。
-        task = asyncio.ensure_future(decide(event, nav))
+        task = asyncio.ensure_future(decide(event, nav, page))
         if operation_page is not None:
             waiting[event["requestId"]] = (task, nav, operation_page)
         tasks.add(task)
         task.add_done_callback(tasks.discard)
 
     cdp.on("Fetch.requestPaused", on_paused)
+    cdp.on("Fetch.authRequired", lambda e: answer_auth(cdp, e))
     await watch_pages(new_pages=True)
     await cdp.send("Fetch.enable", {
+        "handleAuthRequests": True,
         "patterns": [
             {"urlPattern": "*", "requestStage": "Request"},
             {"urlPattern": "*", "requestStage": "Response"},
