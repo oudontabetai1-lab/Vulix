@@ -270,6 +270,7 @@ def test_capability_check_selection_retention_and_tabs(ui_harness: UIHarness):
 
 def _record_submissions(page) -> None:
     """送信した start_scan と、その手前の確認の問い合わせをページ内で数える。"""
+    page.wait_for_function("() => state.ws && state.ws.readyState === WebSocket.OPEN")
     page.evaluate("""() => {
         window.__sentMessages = [];
         window.__checkRequests = 0;
@@ -359,8 +360,12 @@ def test_capability_submission_guards_and_agent_nonregression(ui_harness: UIHarn
     page3 = ui_harness.new_page(width=1280, height=800)
     held_manifest_routes = []
     try:
+        # 初期 manifest を止めると boot 自体が止まり、WebSocket が作られない。
+        # 接続後の再取得を保留し、未接続による拒否ではなく loading のガードを確かめる。
+        page3.goto(f"{ui_harness.server_url}/monitor")
+        page3.wait_for_function("() => state.ws && state.ws.readyState === WebSocket.OPEN")
         page3.route("**/api/capability-manifest*", lambda route: held_manifest_routes.append(route))
-        page3.goto(f"{ui_harness.server_url}/monitor", wait_until="domcontentloaded")
+        page3.evaluate("() => { window.VulixCapabilityReader.defaultReader.loadCapabilities({force: true}); }")
         page3.wait_for_selector(".main")
         page3.wait_for_function(
             "() => window.VulixCapabilityReader && window.VulixCapabilityReader.defaultReader.status === 'loading'"

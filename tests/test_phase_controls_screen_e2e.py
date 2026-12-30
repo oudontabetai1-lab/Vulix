@@ -317,6 +317,45 @@ def test_full_confirmation_survives_reload_and_approves(serve, browser, target):
     shot(page, "monitor-finished", "#phaseControlsPanel")
 
 
+@pytest.mark.parametrize("after", ["prepare", "discover", "explore", "validate"])
+def test_each_full_boundary_waits_with_no_target_requests(serve, browser, target, after):
+    page = new_page(browser)
+    setup(page, serve, target, "full", limits=(200, 90, 200, 1), boundary=(after, "confirm"))
+    scan_id = start(page)
+    expect(page.locator("#phaseConfirm")).to_be_visible()
+    pending = execution(page, serve, scan_id)["operator"]["confirmation"]
+    assert pending["from_phase"] == after
+    seen = list(target.hits)
+    if after == "prepare":
+        assert seen == []
+    time.sleep(0.4)
+    assert target.hits == seen
+    page.locator("#phaseCmd-confirm_boundary").click()
+    wait_until(lambda: execution(page, serve, scan_id)["operator"]["status"] in ("partial", "completed"))
+    assert execution(page, serve, scan_id)["operator"]["confirmation"] is None
+
+
+def test_quick_confirmation_pause_then_continue_deeper(serve, browser, target):
+    target.delay = 3.0
+    page = new_page(browser)
+    setup(page, serve, target, "quick", limits=(200, 90, 200, 1), boundary=("prepare", "confirm"))
+    expect(page.locator("#cfgExecBoundary-prepare")).to_be_visible()
+    approve_reads(page)
+    scan_id = start(page)
+    expect(page.locator("#phaseConfirm")).to_be_visible()
+    assert target.hits == []
+    page.locator("#phaseCmd-confirm_boundary").click()
+    wait_until(lambda: target.hits)
+    page.locator("#phaseCmd-pause").click()
+    expect(page.locator("#phaseCmd-continue_with_depth-full")).to_be_visible()
+    page.locator("#phaseCmd-continue_with_depth-full").click()
+    wait_until(lambda: execution(page, serve, scan_id)["operator"]["depth"] == "full")
+    wait_until(lambda: execution(page, serve, scan_id)["operator"]["status"] in ("partial", "completed"))
+    view = execution(page, serve, scan_id)["operator"]
+    assert view["visits"]["explore"] >= 1 and view["visits"]["validate"] >= 1
+    assert view["budget"]["target_requests"]["used"] > 1
+
+
 def test_full_refusal_sends_no_attack(serve, browser, target):
     page = new_page(browser)
     start_full_confirm(page, serve, target)

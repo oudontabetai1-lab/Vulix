@@ -280,7 +280,9 @@ def test_operator_stops_a_running_scan(monkeypatch, tmp_path, targets, kind):
     body = start_body(target, "adaptive", extras=("a", "b", "c"))
     saved = serve_once(monkeypatch, tmp_path, lambda op: op.start(body), operate)
     assert target.hits == ["/"], "受理した停止の後は新しい送信を始めない"
-    assert saved.execution["status"] == "canceled"
+    assert saved.execution["status"] == ("partial" if kind == "stop_at_safe_boundary" else "canceled")
+    if kind == "stop_at_safe_boundary":
+        assert saved.execution["reason_code"] == "stopped_at_safe_boundary"
 
 
 def test_resent_start_during_the_run_does_not_create_a_second(monkeypatch, tmp_path, targets):

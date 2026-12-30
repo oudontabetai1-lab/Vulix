@@ -50,7 +50,9 @@ def test_opened_gate_declares_only_what_the_driver_does(opened, server):
     declared = client(server).get("/api/v1/settings/schema").json()["execution"]
     assert declared == phase_api.capability()
     assert declared["depths"] == ["quick", "adaptive", "full"]
-    assert declared["start_phases"] == ["prepare"] and declared["confirm_phases"] == ["discover"]
+    assert declared["start_phases"] == ["prepare"]
+    assert declared["confirm_phases"] == [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES]
+    assert declared["confirm_phases_by_depth"]["quick"] == ["prepare", "discover"]
 
 
 # ── 受け付けた指定は必ず守られる ─────────────────────────
@@ -69,6 +71,13 @@ def settings(depth="full", end="finalize", stop=(), confirm=(), **extra):
 
 
 ACCEPTED = [
+    *[settings(confirm=[p.value]) for p in pc.SUPPORTED_BOUNDARY_PHASES],
+    settings("quick", confirm=["discover"]),
+    settings("adaptive", confirm=["prepare"], target_urls=["http://127.0.0.1:9/a"]),
+    settings(confirm=["discover"], end="discover"),
+    settings(interactive_plan=True, use_planner=False),
+    settings(interactive_plan=True, use_planner=0),
+    settings(interactive_plan=True, use_planner=""),
     settings(confirm=["discover"]), settings(confirm=["discover"], end="explore"),
     settings(confirm=["discover"], login_url="http://127.0.0.1:9/login"),
     settings(stop=["prepare"]), settings(stop=["discover"]), settings(stop=["explore"]),
@@ -79,20 +88,14 @@ ACCEPTED = [
     settings(interactive_crawl_review=False, interactive_plan=False),
 ]
 REFUSED = [
-    (settings("quick", confirm=["discover"]), "boundaries.discover"),
-    (settings("adaptive", confirm=["prepare"], target_urls=["http://127.0.0.1:9/a"]), "boundaries.prepare"),
-    (settings(confirm=["prepare"]), "boundaries.prepare"),
-    (settings(confirm=["explore"]), "boundaries.explore"),
-    (settings(confirm=["validate"]), "boundaries.validate"),
-    (settings(confirm=["discover"], end="discover"), "boundaries.discover"),
+    (settings("quick", confirm=["explore"]), "boundaries.explore"),
+    (settings("adaptive", confirm=["validate"], target_urls=["http://127.0.0.1:9/a"]), "boundaries.validate"),
+    (settings(confirm=["discover"], end="prepare"), "boundaries.discover"),
     (settings("quick", interactive_crawl_review=True), "interactive_crawl_review"),
     (settings(stop=["discover"], interactive_crawl_review=True), "interactive_crawl_review"),
     (settings(end="discover", interactive_crawl_review=True), "interactive_crawl_review"),
     (settings("quick", interactive_plan=True), "interactive_plan"),
     (settings(end="discover", interactive_plan=True), "interactive_plan"),
-    (settings(interactive_plan=True, use_planner=False), "interactive_plan"),
-    (settings(interactive_plan=True, use_planner=0), "interactive_plan"),
-    (settings(interactive_plan=True, use_planner=""), "interactive_plan"),
     (settings(interactive_plan=True, login_url="http://127.0.0.1:9/login"), "interactive_plan"),
     (settings(plan_review_required=True, login_url="http://127.0.0.1:9/login"), "plan_review_required"),
     (settings(plan_review_required=True, end="prepare"), "plan_review_required"),
@@ -151,7 +154,7 @@ def test_buttons_follow_the_reducer(opened, server, live):
     paused = view_of(server)
     assert "resume" in paused["commands"] and "pause" not in paused["commands"]
     # 古い revision の操作は適用しない。
-    stale = send(server, view, "cancel", "old")
+    stale = send(server, view, "resume", "old")
     assert stale.status_code == 409 and stale.json()["reason_code"] == "stale_revision"
     assert view_of(server)["status"] != "canceled"
 
@@ -235,7 +238,7 @@ const m = require('./templates/ui/phase-controls-module.js');
 const capability = {json.dumps({
     "depths": ["quick", "adaptive", "full"], "phases": [p.value for p in pc.PHASE_ORDER],
     "boundary_phases": [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES], "start_phases": ["prepare"],
-    "confirm_phases": ["discover"], "finite_checks": ["security_headers"]})};
+    "confirm_phases": [p.value for p in pc.SUPPORTED_BOUNDARY_PHASES], "finite_checks": ["security_headers"]})};
 const limits = {{ target_requests: '3', active_seconds: '30', work_steps: '3', concurrency: '1' }};
 const none = {{ target_requests: '', active_seconds: '', work_steps: '', concurrency: '' }};
 const form = (depth, extra) => ({{ depth, start_phase: 'prepare', end_phase: 'finalize', boundaries: {{}}, limits, ...extra }});
@@ -254,12 +257,13 @@ console.log(JSON.stringify({{
     block(form('quick'), {{ ...payload, checks: ['xss'] }}), block(form('quick'), {{ ...payload, llm: 'ollama' }}),
     block(form('full'), {{ ...payload, hybrid_mode: true }}), block(form('full'), {{ ...payload, output_dir: 'x' }}),
     block(form('full', {{ limits: {{ ...none, concurrency: '1' }} }})),
-    block(form('full', {{ limits: none, end_phase: 'discover', boundaries: {{ discover: 'confirm' }} }})),
+    block(form('quick', {{ boundaries: {{ explore: 'confirm' }} }})),
     block(form('quick'), {{ ...payload, interactive_crawl_review: true }}),
     block(form('full', {{ limits: none, boundaries: {{ discover: 'stop' }} }}), {{ ...payload, interactive_crawl_review: true }}),
     block(form('full', {{ limits: none }}), {{ ...payload, interactive_plan: true, login_url: 'http://127.0.0.1/login' }}),
   ],
-  allowed: [block(form('')), block(form('quick')), block(form('full', {{ limits: none }}))],
+  allowed: [block(form('')), block(form('quick')), block(form('full', {{ limits: none }})),
+    block(form('full', {{ limits: none, end_phase: 'discover', boundaries: {{ discover: 'confirm' }} }}))],
   stale: m.isStale({{ identity, revision: 5 }}, {{ identity, revision: 4 }}),
   fresh: [m.isStale({{ identity, revision: 5 }}, {{ identity, revision: 5 }}),
           m.isStale({{ identity, revision: 5 }}, {{ identity: {{ ...identity, run_id: 'n' }}, revision: 1 }})],
@@ -273,9 +277,9 @@ console.log(JSON.stringify({{
     assert result["same"]
     assert all(result["blocked"]) and not any(result["allowed"])
     actions = {b["after"]: b["action"] for b in result["full"]["execution"]["boundaries"]}
-    assert actions["discover"] == "confirm" and actions["explore"] == "auto"
+    assert actions["discover"] == "confirm" and actions["explore"] == "confirm"
     assert "execution_limits" not in result["full"]
-    assert {b["action"] for b in result["quick"]["execution"]["boundaries"]} == {"auto"}
+    assert next(b["action"] for b in result["quick"]["execution"]["boundaries"] if b["after"] == "discover") == "confirm"
     assert result["quick"]["execution_limits"]["target_requests"] == 3
     assert result["stale"] and not any(result["fresh"])
     assert result["ids"][0] != result["ids"][1] and len(result["ids"][0]) <= 64
@@ -407,7 +411,7 @@ async function press(shown, command, latest, scanId = 's') {
 """)
     assert result["finishMoved"] == []
     assert result["finishMovedOnRetry"] == [[5, "v1"]]
-    assert result["pause"] == [[9, None]] * 5  # 送信を減らす操作は取り直して送り直す
+    assert result["pause"] == [[5, None]]  # 送信を減らす操作は古い表示のまま 1 回で送る
     assert result["resume"] == [[5, None]]
     assert result["deeper"] == [[5, "v1"]]
     assert result["approve"] == [[9, "v1"]] and result["refuse"] == [[5, "v1"]]
@@ -505,3 +509,72 @@ def test_screen_code_keeps_ids_out_of_storage_and_markup():
         assert forbidden not in source
     for page in ("templates/app.html", "templates/dashboard.html"):
         assert "/ui/phase-controls-module.js" in (ROOT / page).read_text(encoding="utf-8")
+
+
+# ── フェーズからのやり直し ───────────────────────────────
+
+
+def test_rerun_is_offered_only_for_finished_or_stored_runs():
+    result = node(_FAKE_PAGE + r"""
+const panel = m.createMonitorPanel(doc, () => 's');
+const view = (extra) => ({ identity: { scan_id: 's', run_id: 'r' }, live: true, depth: 'full', status: 'running',
+  boundaries: {}, visits: {}, budget: {}, commands: [], confirmation: null, rerun_phases: ['prepare', 'discover'], ...extra });
+const box = find(panel.element, 'phaseRerun');
+const shown = [view({}), view({ status: 'partial' }), view({ live: false }), view({ status: 'partial', rerun_phases: [] })]
+  .map((v) => { panel.show(v); return !box.hidden; });
+panel.show(view({ status: 'completed' }));
+console.log(JSON.stringify([shown, find(panel.element, 'phaseRerun-discover').attrs.href]));
+""")
+    assert result == [[False, True, True, False], "/app#/setup?resume=s&rerun=discover"]
+
+
+def test_rerun_fixes_the_range_shows_the_rest_and_sends_nothing_until_start():
+    result = node(_START_PAGE + r"""
+const budget = (used) => ({ target_requests: { limit: 20, used }, active_seconds: { limit: 90, used: 1 },
+  work_steps: { limit: 40, used: 2 }, concurrency: { limit: 1, used: 0 } });
+async function open(used, language = 'ja') {
+  doc.documentElement.lang = language;
+  const posted = [];
+  global.fetch = async (url, init) => {
+    if (init?.method === 'POST') {
+      posted.push(JSON.parse(init.body));
+      return reply(200, url.endsWith('/check') ? { read_targets: ['u'], read_approval: 't' } : { scan_id: 'n' });
+    }
+    return reply(200, { operator: { depth: 'quick', resumable: false, rerun_phases: ['prepare', 'discover'],
+      budget: budget(used), source: { scan_id: 'old', run_id: 'r', revision: 7, phase_visit_id: 'v' } } });
+  };
+  const payload = { url: 'http://127.0.0.1/', checks: ['security_headers'], llm: 'none', resume_scan_id: 'old' };
+  const sec = m.createStartSection({ document: doc, capability, getPayload: () => payload, onChange() {},
+    onAccepted() {}, getRerun: () => 'discover' });
+  const at = (id) => find(sec.element, id);
+  sec.refresh(); await tick();
+  const state = { posted: posted.length, active: sec.active(), blocked: sec.blocked(),
+    fixed: ['cfgExecDepth', 'cfgExecStart', 'cfgExecEnd'].map((id) => [at(id).value, at(id).disabled]),
+    limitsLocked: at('cfgExecMax-target_requests').disabled,
+    summary: at('cfgExecSummary').children.map((n) => n.textContent).join('\n'), status: at('cfgExecStatus').textContent };
+  at('cfgExecPreview').click(); await tick();
+  at('cfgExecApprove').checked = true; sec.refresh();
+  await sec.submit(); await tick();
+  state.sent = posted.slice(1).map((b) => [b.start_intent.kind, b.start_intent.rerun_phase, b.start_intent.source.revision]);
+  return state;
+}
+(async () => { console.log(JSON.stringify([await open(5), await open(20), await open(5, 'en')])); process.exit(0); })();
+""")
+    ready, exhausted, english = result
+    assert ready["posted"] == 0 and ready["active"] and ready["blocked"]  # 承認するまで始められない
+    assert ready["fixed"] == [["quick", True], ["discover", True], ["discover", True]]
+    assert ready["limitsLocked"]
+    assert "要求数 15" in ready["summary"] and "承認" in ready["summary"]
+    assert "元の検査からは再開できなくなります（記録と結果は残ります）" in ready["summary"]
+    assert "the original scan can no longer be resumed (its records and results are kept)" in english["summary"]
+    assert ready["sent"] == [["phase_rerun", "discover", 7]]
+    assert exhausted["blocked"] and "使い切" in exhausted["status"] and exhausted["sent"] == []
+
+
+@pytest.mark.parametrize("after,action", [("prepare", "confirm"), ("prepare", "stop")])
+def test_boundaries_before_the_rerun_phase_are_refused(after, action):
+    config = settings(**{action: [after]})
+    config["execution"].update(start_phase="discover", end_phase="discover")
+    refused = normalize_execution(config)
+    assert refused.reason_code == "confirm_boundary_unsupported"
+    assert refused.details["field"] == f"boundaries.{after}"

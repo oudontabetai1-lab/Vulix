@@ -1203,7 +1203,7 @@ def _load_checkpoint_execution(scan_dir: Path) -> tuple[cp.CheckpointState | Non
     try:
         _ensure_not_symlink(cpath)
         raw = json.loads(cpath.read_text(encoding="utf-8"))
-    except (OSError, ValueError, PhaseStorageError) as exc:
+    except (OSError, ValueError, RecursionError, PhaseStorageError) as exc:
         return None, None, None, f"checkpoint_unreadable:{type(exc).__name__}"
     if not isinstance(raw, dict):
         return None, None, None, "checkpoint_not_object"
@@ -2666,12 +2666,15 @@ class PhaseRunOwner:
                 new_visits, new_transitions = reconciled_visits_res
 
                 # Inherit cumulative budget, completed work refs, and unknown work refs ONCE from latest head.
+                # やり直し（phase_rerun）は完了の印を引き継がない（済みとして黙って飛ばさない）。
+                rerun = validated.kind == pc.StartIntentKind.PHASE_RERUN
                 head_budget = elig.inherited_budget or head_state.budget_ref
                 used, reserved = dict(head_budget.used), dict(head_budget.reserved)
                 # 並行数は現在値。送ったか不明な予約（reserved）は戻さない。
                 used["concurrency"] = reserved["concurrency"] = 0
                 inherited_budget = replace(head_budget, used=used, reserved=reserved, as_of_revision=1)
-                inherited_work_refs = tuple(head_state.work_refs)
+                inherited_work_refs = tuple(w for w in head_state.work_refs
+                                            if not (rerun and w.state == pc.WorkState.COMPLETE))
                 inherited_artifacts = tuple(elig.reused_artifact_refs or head_state.artifact_refs)
                 next_plan_rev = head_state.plan_revision + 1
                 coverage = _compute_initial_coverage(
@@ -2721,7 +2724,7 @@ class PhaseRunOwner:
                         phase_visit_id=next_visit_id,
                         pending_work_ref_ids=(
                             head_state.resume_cursor.pending_work_ref_ids
-                            if head_state.resume_cursor is not None
+                            if head_state.resume_cursor is not None and not rerun
                             else ()
                         ),
                     ),
@@ -2737,14 +2740,18 @@ class PhaseRunOwner:
                 )
 
                 # Carry forward canonical checkpoint state (including frozen V1 test_values!) from head.
-                dest_cp = cp.CheckpointState.from_dict(copy.deepcopy(head_cp.to_dict()))
+                # やり直しは使用数・飛ばす指定・正常値だけを持ち越し、進捗と検出は新しい検査で作る。
+                dest_cp = (cp.CheckpointState(user_skipped=copy.deepcopy(head_cp.user_skipped),
+                                              llm_usage=copy.deepcopy(head_cp.llm_usage))
+                           if rerun else cp.CheckpointState.from_dict(copy.deepcopy(head_cp.to_dict())))
                 dest_cp.target_url = output_masks.mask(target_url)
                 dest_cp.checks = list(checks)
                 if test_value_runtime is not None and hasattr(test_value_runtime, "snapshot"):
                     dest_cp.test_values = test_value_runtime.snapshot()
                 elif head_cp.test_values is not None:
                     dest_cp.test_values = copy.deepcopy(head_cp.test_values)
-                dest_adapter = copy.deepcopy(head_cp.adapter_state) if isinstance(head_cp.adapter_state, dict) else {}
+                dest_adapter = (copy.deepcopy(head_cp.adapter_state)
+                                if not rerun and isinstance(head_cp.adapter_state, dict) else {})
 
                 owner = cls(
                     output_base=base,
@@ -2835,6 +2842,11 @@ class PhaseRunOwner:
         state = self.execution_state
         if command.command_id in state.receipts:
             return None
+        if isinstance(command, pc.BoundaryPlanUpdate) and command.boundary_action == pc.BoundaryAction.CONFIRM:
+            from .phase_settings import confirm_phases, CONFIRM_UNSUPPORTED
+            if state.phase not in confirm_phases(state.spec.depth, state.spec.end_phase):
+                return pc.Rejection(CONFIRM_UNSUPPORTED, "the scan cannot wait for this confirmation",
+                                    details={"field": f"boundaries.{state.phase.value}"})
         kinds = pc.ControlCommandKind
         kind = command.kind
         intent = state.control_intent.kind if state.control_intent else None
@@ -3699,6 +3711,11 @@ class PhaseRunOwner:
             st = self.execution_state
             pending = st.pending_confirmation
             if pending is None:
+                if (st.phase == pc.Phase.FINALIZE and st.status == pc.Status.STOPPING
+                        and st.phase_transitions
+                        and st.phase_transitions[-1].boundary_decision_ref == confirmation_id
+                        and st.phase_transitions[-1].outcome == pc.TransitionOutcome.ENTERED):
+                    return pc.ConfirmationDecision.APPROVED, "boundary_approved"
                 if st.status == pc.Status.RUNNING and not st.admission_closed:
                     return pc.ConfirmationDecision.APPROVED, "boundary_approved"
                 return pc.ConfirmationDecision.SUPERSEDED, st.reason_code or "approval_expired"
@@ -4085,6 +4102,8 @@ class PhaseRunOwner:
         if self.recording_only or self.execution_state.phase in (phase, pc.Phase.FINALIZE):
             return
         self._unit_open = False
+        if self.execution_state.phase == self.execution_state.spec.end_phase:
+            phase = pc.Phase.FINALIZE
         command = self._boundary_command(phase, interrupted)
         receipt = self._drive(command)
         if isinstance(receipt, pc.Rejection) and receipt.reason_code == "planned_boundary_stop":
@@ -4241,7 +4260,7 @@ class PhaseRunOwner:
                       next_visit_id=f"visit-{uuid.uuid4().hex}",
                       exit_transition_id=f"tr-{uuid.uuid4().hex}",
                       enter_transition_id=f"tr-{uuid.uuid4().hex}")
-        if phase == pc.Phase.FINALIZE:
+        if phase == pc.Phase.FINALIZE and (self.recording_only or interrupted or self.fence_active()):
             return pc.CloseToFinalizeCommand(
                 **fields, exit_outcome=(pc.PhaseVisitOutcome.PARTIAL if interrupted
                                         else pc.PhaseVisitOutcome.COMPLETED),
@@ -4260,6 +4279,8 @@ class PhaseRunOwner:
             observed_status, "execution_finished_coverage_unknown")
         if self._stopping_at_boundary():
             status, reason = pc.Status.PARTIAL, "stopped_at_safe_boundary"
+        elif st.reason_code == "planned_boundary_stop":
+            status, reason = pc.Status.PARTIAL, "planned_boundary_stop"
         elif not self.recording_only and observed_status == "done":
             if st.spec.depth in (pc.Depth.QUICK, pc.Depth.ADAPTIVE):
                 status, reason = pc.Status.PARTIAL, "planned_depth_stop"
@@ -4353,5 +4374,5 @@ def stored_phase_projection(scan_dir: Path) -> dict[str, Any]:
         if state.status not in pc.TERMINAL_STATUSES and not _RecordingWriterLease.active(scan_dir):
             return unavailable_phase_projection("phase_writer_interrupted")
         return view
-    except (OSError, ValueError, TypeError, KeyError, PhaseRuntimeError):
+    except (OSError, ValueError, TypeError, KeyError, RecursionError, PhaseRuntimeError):
         return unavailable_phase_projection("phase_history_unreadable")

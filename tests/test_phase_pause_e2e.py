@@ -13,6 +13,7 @@ import pytest
 
 from wscan import phase_contract as pc, phase_runtime as runtime
 from wscan.engine import ScanEngine
+from wscan.monitor import MonitorServer
 
 
 pytestmark = pytest.mark.skipif(os.environ.get("WSCAN_E2E") != "1", reason="owned loopback Chromium opt-in")
@@ -83,7 +84,7 @@ def wait_status(owner, *statuses, timeout=40):
     return owner.execution_state.status
 
 
-def start(tmp_path, url, confirm=None, *, checks=None, concurrency=1):
+def start(tmp_path, url, confirm=None, *, checks=None, concurrency=1, monitor=None):
     checks = CHECKS if checks is None else checks
     spec = pc.ExecutionSpec(
         schema_version=1, depth=pc.Depth.FULL, start_phase=pc.Phase.PREPARE, end_phase=pc.Phase.FINALIZE,
@@ -96,7 +97,7 @@ def start(tmp_path, url, confirm=None, *, checks=None, concurrency=1):
                               source=None, rerun_phase=None, config={}))
     engine = ScanEngine(
         url=url, output_dir=str(owner.scan_dir), phase_owner=owner, checks=checks, llm_provider="none",
-        concurrency=concurrency,
+        concurrency=concurrency, monitor=monitor,
         request_delay=0, depth=1, max_payloads=8, open_report=False, enable_ai_analysis=False, enable_waf_detection=False,
         enable_payload_learning=False, enable_community_payloads=False, enable_component_intel=False,
         enable_tls_scan=False)
@@ -182,24 +183,55 @@ def test_pause_in_every_phase_then_resume_matches_an_uninterrupted_scan(target, 
 
 
 def test_pause_around_a_confirmation(target, tmp_path):
-    owner, engine = start(tmp_path, target["url"], confirm=pc.Phase.DISCOVER)
-    log, asked = [], []
-    original = engine._await_authority_cli_confirmation
+    monitor = MonitorServer(port=0)
+    owner, engine = start(tmp_path, target["url"], confirm=pc.Phase.DISCOVER, monitor=monitor)
+    monitor.bind_phase_owner(owner)
+    log, asked, threads = [], [], []
+    original = monitor._wait_authority_confirmation
+    record_phase = engine._record_phase
+    before_confirmation = []
 
     def pause_from_thread(phase):
         thread = threading.Thread(target=pause_and_resume, args=(target, owner, log), kwargs={"phase": phase})
+        threads.append(thread)
         thread.start()
-        wait_status(owner, pc.Status.PAUSED)
+        assert wait_status(owner, pc.Status.PAUSED) == pc.Status.PAUSED
         return thread
 
-    async def confirm(**kwargs):
-        threads = [pause_from_thread("before")]  # 確認を開く前
-        approved = await original(input_fn=lambda prompt: asked.append(prompt) or "y", **kwargs)
-        threads.append(pause_from_thread("after"))  # 承認の直後
+    async def record(phase, **kwargs):
+        if phase == "explore" and not before_confirmation:
+            assert owner.execution_state.pending_confirmation is None
+            before_confirmation.append(owner.revision)
+            pause_from_thread("before")  # 確認待ちが作られる直前
+        return await record_phase(phase, **kwargs)
+
+    async def confirm(owner, pending, **kwargs):
+        assert kwargs["interactive_kind"] == "phase_boundary"
+        count = len(target["hits"])
+        waiter = asyncio.create_task(original(owner, pending, **kwargs))
+        await asyncio.sleep(0)
+        assert monitor._phase_disconnect_event is not None and not waiter.done()
+        assert len(target["hits"]) == count
+        asked.append(pending.confirmation_id)
+        approved, _ = owner.apply_operator_command(pc.ControlCommand(
+            command_id="approve", identity=owner.identity, expected_revision=owner.revision,
+            kind=pc.ControlCommandKind.CONFIRM_BOUNDARY,
+            phase_visit_id=pending.phase_visit_id, confirmation_id=pending.confirmation_id), principal="test")
+        assert not isinstance(approved, pc.Rejection), approved
+        approved = await asyncio.wait_for(waiter, 5)
+        assert approved[0] is True
+        pause_from_thread("after")  # Monitor が承認を返した直後
         return approved
 
-    engine._await_authority_cli_confirmation = confirm
-    drive(owner, engine)
+    monitor._wait_authority_confirmation = confirm
+    engine._record_phase = record
+    try:
+        drive(owner, engine)
+    finally:
+        monitor.cancel_disconnect_grace()
+        for thread in threads:
+            thread.join(10)
+            assert not thread.is_alive()
     findings, _, execution = outcome(owner, engine, target["url"])
     assert asked and [e[1:3] for e in log] == [(pc.Status.PAUSED, 0)] * 2, (log, engine.wave_errors)
     assert any(f[0] == "xss" for f in findings)

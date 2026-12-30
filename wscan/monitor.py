@@ -992,7 +992,7 @@ class MonitorServer:
         active = self.api_scan_id or self.current_scan_id
         return bool(self.scan_in_progress and active and scan_id == active)
 
-    def resume_error(self, config: dict) -> Optional[tuple[int, str]]:
+    def resume_error(self, config: dict, intent=None) -> Optional[tuple[int, str]]:
         """``resume_scan_id`` を持つ開始要求を断る ``(HTTP status, 理由)``。再開でなければ None。"""
         scan_id = config.get("resume_scan_id")
         if scan_id in (None, ""):
@@ -1003,9 +1003,13 @@ class MonitorServer:
         if d is None or not d.is_dir():
             return 404, "再開する検査が見つかりません。"
         checks, args = self._engine_checks(config)
+        from wscan.phase_contract import StartIntentKind
+        if intent is None and self._typed_resume:
+            intent = self._typed_resume[0]  # serve の実行ループは intent を持たずに確かめ直す
         return scan_resume.request_error(
             d, config, checks,
-            running=self._scan_running(scan_id), checkpoint=bool(args.get("enable_checkpoint", True)))
+            running=self._scan_running(scan_id), checkpoint=bool(args.get("enable_checkpoint", True)),
+            rerun=getattr(intent, "kind", None) == StartIntentKind.PHASE_RERUN)
 
     @staticmethod
     def _engine_checks(config: dict) -> tuple[list, dict]:
@@ -1045,9 +1049,6 @@ class MonitorServer:
         if settings is None or isinstance(settings, pc.Rejection):
             return phase_api.start_refusal(settings)
         resume_id = resolved.get("resume_scan_id") or ""
-        if intent.kind == pc.StartIntentKind.PHASE_RERUN:
-            return phase_api.error("unsupported_execution_contract", 422,
-                                   reasons=["continuation_not_available"])
         if ((intent.kind == pc.StartIntentKind.START) == bool(resume_id)
                 or (resume_id and intent.source.scan_id != resume_id)):
             return phase_api.error("invalid_start_intent", 400)
@@ -1071,6 +1072,10 @@ class MonitorServer:
             return phase_api.error("phase_storage_unavailable", 503)
         if saved:
             return self._typed_accepted(*saved)
+        from wscan.phase_depth import RERUN_PHASES, restart_available
+        if intent.kind == pc.StartIntentKind.PHASE_RERUN and intent.rerun_phase not in RERUN_PHASES:
+            # 巡回結果と計画の本文は保存していないので、前の送信を繰り返して補わない。
+            return phase_api.error("continuation_artifact_unavailable", 409)
         if resume_id:
             source, failed = scan_resume.phase_source_ingress_check(
                 source_dir, intent, output_base=OUTPUT_BASE,
@@ -1082,7 +1087,6 @@ class MonitorServer:
             if settings.limits is not None and any(limits.get(k) != v for k, v in settings.limits.items()):
                 # 上限は元の検査から引き継ぐ。違う値は渡せないので断る。
                 return phase_api.error("budget_limits_mismatch", 409)
-            from wscan.phase_depth import restart_available
             if not restart_available(source[3], intent):
                 return phase_api.error("continuation_artifact_unavailable", 409)
             artifacts = source[3].artifact_refs
@@ -2702,7 +2706,7 @@ class MonitorServer:
                 self.request_paths(config)
             except RequestPathError as exc:
                 return JSONResponse({"error": str(exc), "field": exc.field}, status_code=400)
-            if resume_err := self.resume_error(resolved):
+            if resume_err := self.resume_error(resolved, intent):
                 return JSONResponse(
                     {"error": resume_err[1], "reason_code": scan_resume.rejection_code(resume_err[1])},
                     status_code=resume_err[0])
@@ -3387,7 +3391,7 @@ class MonitorServer:
             )
 
         @app.get("/api/v1/scans/{scan_id}/resume")
-        async def api_scan_resume_info(scan_id: str):
+        async def api_scan_resume_info(scan_id: str, rerun: bool = False):
             """再開できるか・できない理由・対象・検査項目・元の設定（秘密と伏せ字を除く）。"""
             d = self._scan_dir(scan_id)
             if d is None or not d.is_dir():
@@ -3395,7 +3399,8 @@ class MonitorServer:
             view = await asyncio.to_thread(self._phase_operator_view, scan_id, d)
             info = await asyncio.to_thread(
                 scan_resume.resume_info, d, running=self._scan_running(scan_id),
-                execution_ready=bool(view and view["resumable"]))
+                execution_ready=bool(view and view["rerun_phases" if rerun else "resumable"]),
+                rerun=rerun)
             if view and info.get("reason") == scan_resume.EXECUTION_REQUIRED:
                 info["reason"] = _NO_RESUME_BOUNDARY
             return JSONResponse(self._masked(info), headers={"Cache-Control": "no-store"})
@@ -5677,7 +5682,7 @@ class MonitorServer:
                 except RuntimeError:
                     pass
                 return
-            if resume_err := self.resume_error(resolved):
+            if resume_err := self.resume_error(resolved, intent):
                 try:
                     asyncio.get_running_loop().create_task(
                         self.emit("scan_rejected", rejection_data(

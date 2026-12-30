@@ -161,8 +161,12 @@ Finalize の訪問として `PhaseRunOwner` に記録する（Plan と Attack �
 記録専用は系譜管理ファイルを作らず、checkpoint 内の execution と検査内の writer lock のみを使う。
 再開では元の検査 ID と履歴非継承を残して新しい記録を始める。書き手不在の実行は読取りで不明とし、保存内容を修復しない。
 
-権限付きの owner（記録専用でない。現状は内部の土台で CLI・画面・API からは作らない）を渡した検査だけ、
-対象への送信を `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。通ることを
+権限付きの owner（記録専用でない。公開の開始入口は閉じたまま）を渡した検査は、
+`engine._record_phase` が区切りの PENDING を Monitor の共通待ちへ渡す。全網羅は準備・巡回・攻撃・検証の後、
+軽量・適応型は準備・巡回の後で待ち、再訪は毎回確認する。拒否・期限切れ・切断は送信を閉じて後始末へ進む。
+正常な Finalize 進入にも区切りを適用し、中断時の後始末は確認を再要求しない。待てない区切り、画面なしの確認、
+ログイン URL と計画確認の組は開始前に断る。手動の空計画も確認を省かない。
+対象への送信は `phase_gate.py` が owner の `reserve_send`→`dispatch_send`→`settle_send` に通す。通ることを
 確かめたのは試した経路に限る。先読み (Speculation Rules) の要求は CDP Fetch に出ないので、権限付きの起動は
 先読みオフを書いた一時 profile で full の Chromium (`channel="chromium"`) を使い、読まれた値を
 `chrome://prefs-internals` で確かめる。起動できない・読まれていないときは何も送らずに断り、headless shell や
@@ -199,8 +203,15 @@ process が落ちた検査は、commit lock の内側で writer lock を実際�
 lock は head を書いた owner と同じ file（保存ごとに inode を記録）でなければ断る（出力先のコピー・復元後は続けられない）。
 権限の記録と head pointer のシステム生成の欄（ID・digest・列挙値）は伏せず、全文置換も当てない
 （`phase_runtime._STRUCTURAL_KEYS`。execution に欄を足すときはここを確かめる）。
+フェーズからのやり直し（`phase_rerun`）は準備・巡回だけ（`phase_depth.RERUN_PHASES`）。巡回結果と計画の本文を
+保存していないので、攻撃・検証は `continuation_artifact_unavailable`。完了した検査も元にでき、関門は通常の
+再開と同じ。使用数・結果不明の作業・利用者が飛ばした欄は引き継ぎ、完了の印と検出は引き継がない（元の検査は
+書き換えない）。画面は `/resume?rerun=1` で設定を戻し、利用者が開始ボタンを押すまで何も送らない。開始
+フェーズより前の「確認する」「区切りで止める」は断り、権限付きで終点が巡回の検査は認証前のログイン画面の
+攻撃を省いてログインと巡回を行う。
 
-一時停止は中止ではない（`AbortScan` を投げず fence で待つ）。要求は保留せず**送る前に断り**（`PhaseInterrupted`）、
+一時停止・区切り停止・取消は同じ run / owner なら古い revision でも現在の状態に適用する（未来の revision は拒否）。
+他の操作は完全一致を求め、同じ command ID の再送は先に照合する。一時停止は中止ではない（`AbortScan` を投げず fence で待つ）。要求は保留せず**送る前に断り**（`PhaseInterrupted`）、
 再開後にやり直す。保留すると page の timeout や空の画面を陰性と読み、応答時間の判定に停止時間が混ざる。
 ただし scanner の試行とフォーム送信は、状態を変える要求（GET/HEAD/OPTIONS 以外）を送ったあとなら
 やり直さず（`unsafe_dispatches`）、単位を未完に残す。`navigate` / `auto_login` はやり直す。

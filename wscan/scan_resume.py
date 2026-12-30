@@ -67,24 +67,25 @@ def evidence_status(scan_dir: Path) -> str:
     return "done" if isinstance(data.get("findings"), list) else ""
 
 
-def blocked_reason(scan_dir: Path, status: str, snapshot: dict) -> Optional[tuple[int, str]]:
+def blocked_reason(scan_dir: Path, status: str, snapshot: dict, *,
+                   rerun: bool = False) -> Optional[tuple[int, str]]:
     """再開できない理由 ``(HTTP status, 文)``。checkpoint の中身は読まない（履歴の一覧でも使う）。"""
     if status == "scanning":
         return 409, "実行中の検査は再開できません。"
     if (snapshot.get("agent_mode") or scan_dir.name.startswith("agent_")
             or (scan_dir / "agent_state.json").is_file()):
         return 409, AGENT_MESSAGE
-    if status == "done":
+    if status == "done" and not rerun:  # フェーズからのやり直しは完了した検査も元にできる
         return 409, "完了した検査は再開する必要がありません。"
     if not cp.checkpoint_path(scan_dir).is_file():
         return 404, "再開用の記録（checkpoint.json）がないため再開できません。"
     return None
 
 
-def open_source(scan_dir: Path, *, running: bool):
+def open_source(scan_dir: Path, *, running: bool, rerun: bool = False):
     """``(state, None)``、再開できなければ ``(None, (HTTP status, 理由))``。"""
     status = "scanning" if running else evidence_status(scan_dir)
-    blocked = blocked_reason(scan_dir, status, read_snapshot(scan_dir))
+    blocked = blocked_reason(scan_dir, status, read_snapshot(scan_dir), rerun=rerun)
     if blocked:
         return None, blocked
     state = cp.load_checkpoint(scan_dir)
@@ -187,12 +188,13 @@ def source_lineage(scan_dir: Optional[Path]) -> str:
     return str(identity.get("lineage_id") or "") if isinstance(identity, dict) else ""
 
 
-def resume_info(scan_dir: Path, *, running: bool, execution_ready: bool = False) -> dict:
+def resume_info(scan_dir: Path, *, running: bool, execution_ready: bool = False,
+                rerun: bool = False) -> dict:
     """``GET /api/v1/scans/{id}/resume`` の本体。"""
-    state, blocked = open_source(scan_dir, running=running)
+    state, blocked = open_source(scan_dir, running=running, rerun=rerun)
     if blocked:
         return {"resumable": False, "reason": blocked[1]}
-    if requires_execution(state) and not execution_ready:
+    if (rerun or requires_execution(state)) and not execution_ready:
         return {"resumable": False, "reason": EXECUTION_REQUIRED}
     snapshot = read_snapshot(scan_dir)
     # 保存の時点で伏せてあるはずの URL も、返す前にもう一度同じ規則を通す。
@@ -216,13 +218,13 @@ def resume_info(scan_dir: Path, *, running: bool, execution_ready: bool = False)
 
 
 def request_error(scan_dir: Path, config: dict, checks: list[str], *,
-                  running: bool, checkpoint: bool) -> Optional[tuple[int, str]]:
+                  running: bool, checkpoint: bool, rerun: bool = False) -> Optional[tuple[int, str]]:
     """再開の開始要求を断る理由。受け付けられれば ``None``。
 
     *checks* は engine が実際に使う集合（``resolve_engine_checks``）、*checkpoint* は engine に渡る
     ``enable_checkpoint``（偽だと進捗を復元せず最初から送り直す）。
     """
-    state, blocked = open_source(scan_dir, running=running)
+    state, blocked = open_source(scan_dir, running=running, rerun=rerun)
     if blocked:
         return blocked
     if config.get("agent_mode"):

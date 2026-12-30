@@ -1068,12 +1068,12 @@ def test_duplicate_command_lookup_precedes_revision_rejection_and_rejects_body_c
     rej = reduce_command(s2, cmd_conflict, _valid_facts())
     assert isinstance(rej, Rejection) and rej.reason_code == "command_id_conflict"
 
-    # 新しい ID で古い expected_revision=1 を送ると stale_revision。
+    # 送信を再開する操作は、新しい ID でも古い revision では受け付けない。
     cmd_stale = ControlCommand(
         command_id="cmd-fresh-stale",
         identity=state.identity,
         expected_revision=1,
-        kind=ControlCommandKind.PAUSE,
+        kind=ControlCommandKind.RESUME,
     )
     rej_stale = reduce_command(s2, cmd_stale, _valid_facts())
     assert isinstance(rej_stale, Rejection) and rej_stale.reason_code == "stale_revision"

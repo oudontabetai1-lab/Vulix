@@ -64,8 +64,9 @@
     'continue_with_depth:full': ['全網羅で深く続ける', 'Continue as Full'],
   };
   const LIMITS = ['target_requests', 'active_seconds', 'work_steps', 'concurrency'];
+  const RERUN_PHASES = ['prepare', 'discover'];
+  const TERMINAL = ['completed', 'partial', 'canceled', 'failed'];
   // 送信を減らす操作だけは、実行中に revision が進んで断られたら取り直して送り直す。
-  const FAIL_SAFE = ['pause', 'stop_at_safe_boundary', 'finish_current_phase_then_boundary', 'cancel'];
   const LEGACY = ['interventionBar', 'crawlReviewOverlay', 'planModalOverlay', 'manualPayloadPanel'];
 
   const english = (doc) => String(doc.documentElement?.lang || 'ja').toLowerCase().startsWith('en');
@@ -96,12 +97,15 @@
       return say('このフェーズから始めるには、前の検査の成果物が必要です。新しい検査は「準備」から始めます。', 'Starting here needs artifacts from an earlier scan. New scans start at Prepare.');
     }
     if (capability.phases.indexOf(form.start_phase) > capability.phases.indexOf(form.end_phase)) return say('終了フェーズは開始フェーズ以降にしてください。', 'End phase must not precede start phase.');
-    // サーバーが断る組を先に出す（確認を待てるのは全網羅の巡回の後と、攻撃前の計画確認だけ）。
+    // 実際に訪問する区切りの確認だけを選べる。
     const reachesExplore = !finite && capability.phases.indexOf(form.end_phase) >= capability.phases.indexOf('explore');
-    const stopped = form.boundaries.discover === 'stop';
-    if (!finite && !reachesExplore && form.boundaries.discover === 'confirm') return say('巡回の後の確認を待つには、終了フェーズを「攻撃」以降にしてください。', 'To confirm after Discover, end at Explore or later.');
-    if (payload.interactive_crawl_review && !(reachesExplore && !stopped)) return say('巡回レビューは、全網羅で「巡回」の後に止めず、「攻撃」以降まで進める場合だけ使えます。', 'Crawl review needs Full depth, no stop after Discover, and an end phase of Explore or later.');
-    if (payload.interactive_plan && (!reachesExplore || String(payload.login_url || '').trim() || payload.use_planner === false)) return say('計画の確認は、全網羅で「攻撃」以降まで進め、ログイン URL がなく AI プランナーが有効な場合だけ使えます。', 'Plan review needs Full depth reaching Explore, no login URL, and the AI planner enabled.');
+    const stoppedAfter = Math.min(capability.phases.indexOf(form.end_phase),
+      ...capability.boundary_phases.filter((p) => form.boundaries[p] === 'stop').map((p) => capability.phases.indexOf(p)));
+    if (capability.boundary_phases.some((p) => form.boundaries[p] === 'confirm' &&
+        (!confirmPhases(capability, form.depth).includes(p) || capability.phases.indexOf(p) > stoppedAfter))) return label('confirm_boundary_unsupported', en);
+    const reachesPlan = reachesExplore && stoppedAfter >= capability.phases.indexOf('explore');
+    if (payload.interactive_crawl_review && !reachesPlan) return say('巡回レビューは、全網羅で「巡回」の後に止めず、「攻撃」以降まで進める場合だけ使えます。', 'Crawl review needs Full depth, no stop after Discover, and an end phase of Explore or later.');
+    if ((payload.interactive_plan || payload.execution?.plan_review_required) && (!reachesPlan || String(payload.login_url || '').trim())) return say('計画の確認は、全網羅で「攻撃」以降まで進め、ログイン URL がない場合だけ使えます。', 'Plan review needs Full depth reaching Explore and no login URL.');
     if (String(payload.output_dir || '').trim()) return say('出力先の指定と同時には使えません。空にしてください。', 'Clear the output directory to use execution depth.');
     const filled = LIMITS.filter((k) => form.limits[k] !== '');
     if (filled.length && filled.length < LIMITS.length) return say('上限は 4 つすべて指定するか、すべて空にしてください。', 'Set all four limits or none.');
@@ -114,12 +118,15 @@
   }
 
   /** payload に execution を足した設定。深さの指定が無ければ payload をそのまま返す。 */
+  function confirmPhases(capability, depth) {
+    return capability.confirm_phases_by_depth?.[depth] || (depth === 'full' ? capability.confirm_phases : ['prepare', 'discover']);
+  }
+
   function withExecution(capability, form, payload) {
     if (!form.depth) return payload;
     const boundaries = capability.boundary_phases.map((after) => {
       const action = form.boundaries[after] || 'auto';
-      const waits = form.depth === 'full' && capability.confirm_phases.includes(after);
-      return { after, action: form.depth !== 'full' || (action === 'confirm' && !waits) ? 'auto' : action };
+      return { after, action };
     });
     const config = { ...payload, execution: { schema_version: 1, depth: form.depth, start_phase: form.start_phase, end_phase: form.end_phase, boundaries } };
     if (LIMITS.every((k) => form.limits[k] !== '')) config.execution_limits = Object.fromEntries(LIMITS.map((k) => [k, Number(form.limits[k])]));
@@ -128,7 +135,7 @@
 
   /** 深さ・状態・止まった理由。書き手のいない未終了の記録は、実行中と見せない。 */
   function statusText(view, en) {
-    const gone = !view.live && !['completed', 'partial', 'canceled', 'failed'].includes(view.status);
+    const gone = !view.live && !TERMINAL.includes(view.status);
     const state = gone ? (en ? `Not running (last recorded: ${label(view.status, en)})` : `実行していません（最後の記録: ${label(view.status, en)}）`) : label(view.status, en);
     const cause = view.cause ? `（${label(view.cause, en)}）` : '';
     const why = view.reason_code ? ` — ${label(view.reason_code, en)}${cause}` : '';
@@ -174,19 +181,24 @@
 .phase-box button:disabled{opacity:.55;cursor:default}
 .phase-box ul{margin:4px 0;padding-left:20px}
 .phase-box [aria-current=step]{font-weight:700;color:var(--accent)}
+.phase-box a{color:var(--accent)}
 .phase-confirm{border:2px solid var(--accent);border-radius:8px;padding:8px 10px;margin:6px 0}
 .phase-monitor{margin:6px 10px;max-height:45vh;overflow:auto;flex-shrink:0}
 .phase-sr{position:absolute;width:1px;height:1px;margin:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 `;
 
   // ─── Setup: 深さ・フェーズ・上限・読み取り先の承認 ──────────────────
-  function createStartSection({ document: doc, capability, getPayload, onChange, onAccepted }) {
+  function createStartSection({ document: doc, capability, getPayload, onChange, onAccepted, getRerun = () => '' }) {
     const en = english(doc);
     const say = (ja, e) => (en ? e : ja);
     let approval = null; // { key, token }
     let pending = null; // 応答不明の開始要求 { key, body }
     let busy = false;
     let shown = ''; // 欄の状態が変わらない再描画で、サーバーの拒否理由を消さない。
+    let mode = ''; // やり直すフェーズ（空なら新規か続き）
+    let entered = ''; // mode と元の検査の組
+    let origin = null; // やり直しの元の検査の投影
+    let originError = '';
 
     const select = (id, values, initial) => {
       const node = el(doc, 'select', { id }, ...values.map(([value, text]) => el(doc, 'option', { value, text })));
@@ -224,6 +236,10 @@
     const config = () => withExecution(capability, form(), getPayload());
 
     function reason() {
+      if (mode && !origin) return originError || say('元の検査の記録を読み込んでいます。', 'Loading the source scan.');
+      if (mode && Object.entries(origin.budget).some(([k, b]) => k !== 'concurrency' && b.limit != null && b.used >= b.limit)) {
+        return say('上限を使い切っているため、やり直せません。', 'The limit is used up, so this scan cannot be redone.');
+      }
       if (!depth.value) return '';
       const current = config();
       const blocked = blockReason(capability, form(), current, en);
@@ -243,19 +259,64 @@
           `No crawling or form/parameter submission. Checks not run: ${(payload.checks || []).filter((c) => !capability.finite_checks.includes(c)).join(', ') || 'none'}`)
         : say(`実行しないフェーズ: ${capability.phases.slice(capability.phases.indexOf(current.end_phase) + 1).filter((p) => p !== 'finalize').map((p) => label(p, en)).join('、') || 'なし'}`,
           `Phases not run: ${capability.phases.slice(capability.phases.indexOf(current.end_phase) + 1).filter((p) => p !== 'finalize').map((p) => label(p, en)).join(', ') || 'none'}`);
-      const gates = finite
-        ? say('承認の境界: 開始前の読み取り先の承認だけです（途中の確認はありません）。', 'Approval: the read list before start only (no mid-run confirmation).')
-        : say(`承認の境界: ${capability.confirm_phases.filter((p) => current.boundaries[p] === 'confirm').map((p) => `「${label(p, en)}」の後`).join('、') || 'なし'}`,
+      const gates = say(`承認の境界: ${capability.confirm_phases.filter((p) => current.boundaries[p] === 'confirm').map((p) => `「${label(p, en)}」の後`).join('、') || 'なし'}`,
           `Approval after: ${capability.confirm_phases.filter((p) => current.boundaries[p] === 'confirm').map((p) => label(p, en)).join(', ') || 'none'}`);
       const bounds = LIMITS.map((k) => `${label(k, en)} ${current.limits[k] || say('上限なし', 'unlimited')}`).join(' / ');
       summary.replaceChildren(...[say(`対象: ${payload.url || '未入力'}`, `Target: ${payload.url || 'not set'}`), skipped, say(`上限: ${bounds}`, `Limits: ${bounds}`), gates]
         .map((text) => el(doc, 'li', { text })));
+      if (!mode || !origin) return;
+      const resend = mode === 'prepare' ? say('準備の区切りだけをやり直します。対象へは何も送りません。', 'Only Prepare is redone. Nothing is sent to the target.')
+        : finite ? say('巡回だけをやり直します。承認した読み取り先を GET で送り直し、応答ヘッダを検査します。', 'Only Discover is redone: the approved URLs are read with GET again and their headers checked.')
+          : say('巡回だけをやり直します（ログイン URL があればログインも行います）。攻撃と検証は行いません。', 'Only Discover is redone (with login if a login URL is set). No attacks or validation.');
+      const left = LIMITS.map((k) => {
+        const b = origin.budget[k] || {};
+        const rest = b.limit == null ? say('上限なし', 'unlimited') : b.used == null ? say('不明', 'unknown')
+          : k === 'concurrency' ? known(b.limit) : known(Math.max(0, b.limit - b.used));
+        return `${label(k, en)} ${rest}`;
+      }).join(' / ');
+      summary.replaceChildren(...[say(`対象: ${payload.url || '未入力'}`, `Target: ${payload.url || 'not set'}`), resend,
+        say(`残りの上限: ${left}`, `Remaining: ${left}`),
+        finite ? say(`必要な承認: 下の読み取り先の承認。${gates}`, `Approval needed: the read list below. ${gates}`) : gates,
+        say('前の検査の記録・レポート・検出は変えません。結果は新しい検査に保存します。使った上限は引き継ぎ、前の検査の完了の印では飛ばしません（飛ばすと指定した欄は飛ばします）。やり直すと、元の検査からは再開できなくなります（記録と結果は残ります）。',
+          'The earlier scan is not changed; results are saved as a new scan. Used budget carries over, finished marks do not (skipped fields stay skipped). Once you redo it, the original scan can no longer be resumed (its records and results are kept).')]
+        .map((text) => el(doc, 'li', { text })));
+    }
+
+    /** やり直しの指定が変わったら、範囲を固定して元の記録を読む。始めるのは開始ボタンだけ。 */
+    function enterRerun(next) {
+      mode = next;
+      origin = approval = pending = null;
+      originError = '';
+      agree.checked = false;
+      targets.replaceChildren();
+      start.value = mode || 'prepare';
+      end.value = mode || 'finalize';
+      depth.value = '';
+      for (const [phase, node] of Object.entries(boundaries)) {
+        if (mode && phase !== mode) node.value = 'auto';
+        node.disabled = Boolean(mode) && phase !== mode;
+      }
+      depth.disabled = start.disabled = end.disabled = Boolean(mode);
+      for (const node of Object.values(limits)) node.disabled = Boolean(mode);  // 上限は元の検査から引き継ぐ
+      if (mode) loadSource().then((loaded) => { originError = loaded.error || ''; refresh(); });
     }
 
     function refresh() {
+      const rerun = getRerun();
+      const wanted = rerun && `${rerun}:${getPayload().resume_scan_id}`;
+      if (wanted !== entered) {
+        entered = wanted;
+        enterRerun(rerun);
+      }
       const finite = Boolean(depth.value) && depth.value !== 'full';
-      body.hidden = !depth.value;
-      boundaryBox.hidden = finite;
+      body.hidden = !(depth.value || mode);
+      boundaryBox.hidden = false;
+      for (const [phase, node] of Object.entries(boundaries)) {
+        for (const option of node.children) {
+          if (option.value === 'confirm') option.disabled = !confirmPhases(capability, depth.value).includes(phase)
+            || capability.phases.indexOf(phase) > capability.phases.indexOf(end.value);
+        }
+      }
       if (approval && approval.key !== JSON.stringify(config())) {
         approval = null;
         targets.replaceChildren();
@@ -264,7 +325,7 @@
       preview.hidden = !finite;
       targets.hidden = agreeRow.hidden = !(finite && approval);
       if (depth.value) renderSummary();
-      const next = depth.value ? JSON.stringify([config(), reason()]) : '';
+      const next = depth.value || mode ? JSON.stringify([config(), reason()]) : '';
       if (next !== shown) {
         shown = next;
         setText(status, reason());
@@ -275,11 +336,15 @@
     /** 再開は元の検査の上限を引き継ぐ。続けられないなら理由を返す。 */
     async function loadSource() {
       const id = getPayload().resume_scan_id;
+      const rerun = mode;
       if (!id) return { source: null };
       const res = await request(`/api/v1/scans/${encodeURIComponent(id)}/execution`);
       const view = res.data.operator;
-      if (!view || !view.resumable) return { error: say('この検査は続きから始められません。', 'This scan cannot be continued.') };
+      if (rerun && !view?.rerun_phases?.includes(rerun)) return { error: say('この検査はフェーズからやり直せません。', 'This scan cannot be redone from a phase.') };
+      if (!rerun && !view?.resumable) return { error: say('この検査は続きから始められません。', 'This scan cannot be continued.') };
       for (const key of LIMITS) if (view.budget[key]?.limit != null) limits[key].value = String(view.budget[key].limit);
+      // 読み取りの方針は深さに結び付くので、やり直しは元の深さのまま。
+      if (rerun && rerun === mode && id === getPayload().resume_scan_id) { origin = view; depth.value = view.depth; }
       return { source: view.source };
     }
 
@@ -350,15 +415,15 @@
       const cancelled = () => { busy = false; onChange(); };
       const start = (confirmed) => {
         const id = newId();
-        const intent = { command_id: id, kind: loaded.source ? 'checkpoint_resume' : 'start', config: confirmed, execution: confirmed.execution,
-          ...(loaded.source ? { source: loaded.source } : {}) };
+        const intent = { command_id: id, kind: mode ? 'phase_rerun' : loaded.source ? 'checkpoint_resume' : 'start', config: confirmed, execution: confirmed.execution,
+          ...(mode ? { rerun_phase: mode } : {}), ...(loaded.source ? { source: loaded.source } : {}) };
         return send(key, { config: confirmed, command_id: id, start_intent: intent, ...(token ? { read_approval: token } : {}) });
       };
       if (!global.VulixConfirmRisk.checkScan(current, start, cancelled)) cancelled();
     }
 
     refresh();
-    return { element, refresh, submit, active: () => Boolean(depth.value), blocked: () => busy || Boolean(reason()) };
+    return { element, refresh, submit, active: () => Boolean(depth.value || mode), blocked: () => busy || Boolean(reason()) };
   }
 
   // ─── Monitor: 進捗・確認・操作 ───────────────────────────────
@@ -382,8 +447,15 @@
     const kinds = ['pause', 'resume', 'stop_at_safe_boundary', 'finish_current_phase_then_boundary', 'cancel', 'continue_with_depth:adaptive', 'continue_with_depth:full'];
     const buttons = Object.fromEntries(kinds.map((kind) => [kind, button(kind)]));
     const log = el(doc, 'ul', { id: 'phaseCommandLog', 'aria-live': 'polite' });
+    // 押しても始めない。範囲・残りの上限・承認を見せる開始画面へ移るだけ。
+    const rerunLinks = Object.fromEntries(RERUN_PHASES.map((phase) => [phase,
+      el(doc, 'a', { id: `phaseRerun-${phase}`, text: label(phase, en) })]));
+    const rerunBox = el(doc, 'div', { class: 'phase-row', id: 'phaseRerun', role: 'group', 'aria-label': say('フェーズからやり直す', 'Redo from a phase') },
+      el(doc, 'span', { text: say('このフェーズからやり直す（選んだフェーズだけを実行します）:', 'Redo from this phase (only that phase runs):') }),
+      ...Object.values(rerunLinks),
+      el(doc, 'span', { text: say('攻撃・検証は、巡回結果と計画を保存していないためやり直せません。', 'Explore and Validate cannot be redone because crawl results and plans are not stored.') }));
     const element = el(doc, 'section', { class: 'phase-box phase-monitor', id: 'phaseControlsPanel', 'aria-label': say('実行の進捗と操作', 'Execution progress and controls') },
-      el(doc, 'style', { text: STYLE }), status, phases, budget, announce, confirmBox, el(doc, 'div', { class: 'phase-row' }, ...Object.values(buttons)), log);
+      el(doc, 'style', { text: STYLE }), status, phases, budget, announce, confirmBox, el(doc, 'div', { class: 'phase-row' }, ...Object.values(buttons)), rerunBox, log);
     element.hidden = true;
 
     function toggleLegacy(authority) {
@@ -428,6 +500,13 @@
         setText(remaining, say(`期限まで ${c.remaining_seconds} 秒`, `${c.remaining_seconds}s left`));
       }
       for (const kind of kinds) buttons[kind].hidden = !view.commands.includes(kind);
+      const rerunnable = !view.live || TERMINAL.includes(view.status) ? view.rerun_phases || [] : [];
+      rerunBox.hidden = !rerunnable.length;
+      const app = element.ownerDocument?.defaultView?.location.pathname === '/app' ? '' : '/app';
+      for (const [phase, node] of Object.entries(rerunLinks)) {
+        node.hidden = !rerunnable.includes(phase);
+        node.setAttribute('href', `${app}#/setup?resume=${encodeURIComponent(view.identity.scan_id)}&rerun=${phase}`);
+      }
       renderLog();
     }
 
@@ -482,9 +561,9 @@
       sent = [...sent.slice(-4), item];
       log.replaceChildren(...sent.map((entry) => entry.entry));
       renderLog();
-      // 取り直すのは送信を減らす操作と確認の回答だけ。再開と深く続けるは見えていた値で送り、古ければサーバーが断る。
-      const refetch = boundary || FAIL_SAFE.includes(name);
-      for (let attempt = 0; attempt < (FAIL_SAFE.includes(name) ? 5 : 1); attempt += 1) {
+      // 確認と訪問に束縛された区切り計画だけを取り直す。他は表示中の値で 1 回送る。
+      const refetch = boundary || name === 'finish_current_phase_then_boundary';
+      {
         // 取れなければ表示中の値で送り、サーバーの判断に任せる。
         const latest = (refetch && await fetchView(item.scanId)) || shown;
         // 見ていた確認・フェーズと違うもの、別の実行には送らない。
@@ -494,11 +573,11 @@
         if (stale) {
           Object.assign(item, { state: 'rejected', reason: stale });
           renderLog();
-          break;
+          await poll();
+          return;
         }
         item.body = commandBody(name, latest);
         await transmit(item);
-        if (item.reason !== 'stale_revision' || item.state !== 'rejected') break;
       }
       await poll();
     }

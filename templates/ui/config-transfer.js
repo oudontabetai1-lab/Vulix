@@ -732,9 +732,11 @@
     }
 
     function showResume(info) {
+      const phase = { prepare: '準備', discover: '巡回' }[resume.rerun];
       banner.replaceChildren(
-        make('strong', `この検査の続きから: ${resume.id}`),
-        make('p', `完了した ${info.completed_units} 単位は送り直しません。結果は新しい検査として保存します。`),
+        make('strong', phase ? `この検査の「${phase}」をやり直す: ${resume.id}` : `この検査の続きから: ${resume.id}`),
+        make('p', phase ? '前の検査の記録は変えません。結果は新しい検査として保存します。開始ボタンを押すまで何も送りません。'
+          : `完了した ${info.completed_units} 単位は送り直しません。結果は新しい検査として保存します。`),
       );
       if (info.test_values_snapshot) {
         const snap = info.test_values_snapshot;
@@ -771,17 +773,17 @@
         });
         banner.append(group);
       }
-      banner.append(button('再開を解除して新しい検査にする', 'setupResumeRelease', () => {
+      banner.append(button(phase ? 'やり直しを解除して新しい検査にする' : '再開を解除して新しい検査にする', 'setupResumeRelease', () => {
         releaseResume();
         report(['再開を解除しました。開始すると新しい検査になります。']);
       }));
       banner.hidden = false;
     }
 
-    async function loadResume(id) {
+    async function loadResume(id, rerun = '') {
       releaseResume();
       const left = watchLeave();
-      const res = await client.get(`/api/v1/scans/${encodeURIComponent(id)}/resume`);
+      const res = await client.get(`/api/v1/scans/${encodeURIComponent(id)}/resume${rerun ? '?rerun=1' : ''}`);
       if (left()) return;
       const info = res.data;
       if (!res.ok || !info?.resumable) {
@@ -797,15 +799,16 @@
         extraRejected.push({ label: '対象 URL', reason: '秘密を含むため入力し直してください' });
       } else input.url = target;
       const accepted = await review(input, {
-        title: '中断した検査の再開',
+        title: rerun ? 'フェーズからのやり直し' : '中断した検査の再開',
         mode: info.mode,
         allowDangerous: true,
         extraRejected,
         messages: info.config ? [] : ['元の設定は保存されていません。対象と検査項目だけを戻します。'],
       });
       if (!accepted || left()) return;
-      resume = { id, mode: info.mode, reconChosen: info.mode !== 'hybrid' };
+      resume = { id, rerun, mode: info.mode, reconChosen: info.mode !== 'hybrid' };
       showResume(info);
+      env.onResume?.();
     }
 
     // 利用者が画面で実際に触った LLM の欄だけを覚える（反映の処理が起こすイベントは数えない）。
@@ -816,8 +819,9 @@
     return {
       element,
       plan,
-      startResume: (id) => (busy ? fail('別の処理中のため再開を始めていません。終わってから、もう一度「再開」を押してください。')
-        : run(() => loadResume(id), () => (banner.hidden ? status : banner))),
+      startResume: (id, rerun) => (busy ? fail('別の処理中のため再開を始めていません。終わってから、もう一度「再開」を押してください。')
+        : run(() => loadResume(id, rerun), () => (banner.hidden ? status : banner))),
+      rerunPhase: () => resume?.rerun || '',
       /** 開始できない理由（無ければ空）。 */
       blockReason: () => (resume && !resume.reconChosen ? 'Hybrid の偵察をやり直すかを選んでください。' : ''),
       decorate: (payload) => {
