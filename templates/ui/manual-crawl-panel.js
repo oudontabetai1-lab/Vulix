@@ -118,6 +118,8 @@
     let running = false;
     let streaming = false;
     let selectingMfa = false;
+    let attachingAdvisor = false;
+    const english = String(doc.documentElement?.lang || 'ja').toLowerCase().startsWith('en');
 
     const getTargetUrl = typeof options.getTargetUrl === 'function'
       ? options.getTargetUrl
@@ -265,6 +267,20 @@
     actionBar.appendChild(stopBtn);
     actionBar.appendChild(refreshBtn);
     section.appendChild(actionBar);
+
+    const advisorBtn = doc.createElement('button');
+    advisorBtn.type = 'button';
+    advisorBtn.id = 'manualCrawlAdvisorBtn';
+    advisorBtn.className = 'history-btn';
+    advisorBtn.textContent = english ? 'Attach to Advisor (read-only)' : 'Advisor へ添付（読取専用）';
+    advisorBtn.setAttribute('aria-describedby', 'manualCrawlAdvisorHint');
+    actionBar.appendChild(advisorBtn);
+    const advisorHint = doc.createElement('div');
+    advisorHint.id = 'manualCrawlAdvisorHint';
+    advisorHint.className = 'ui-hint';
+    advisorHint.setAttribute('role', 'status');
+    advisorHint.setAttribute('aria-live', 'polite');
+    section.appendChild(advisorHint);
 
     const urlsWrap = doc.createElement('div');
     urlsWrap.className = 'manual-crawl-urls-wrap';
@@ -458,6 +474,52 @@
       sendTabBtn.disabled = !running || !streaming;
       sendEscBtn.disabled = !running || !streaming;
       sendTextBtn.disabled = !running || !streaming;
+      advisorBtn.setAttribute('aria-disabled', advisorReason() || attachingAdvisor ? 'true' : 'false');
+      if (!attachingAdvisor) advisorHint.textContent = advisorReason() || (english
+        ? 'Attach saved evidence matching the selected URL. No requests are sent to the target.'
+        : '選択URLに一致する保存済み証跡を添付します。対象への通信は行いません。');
+    }
+
+    function advisorReason() {
+      if (!running || !streaming) return english ? 'The remote browser is not running.' : '遠隔ブラウザが動いていません。';
+      if (typeof global.VulixContextChat?.attachPageUrl !== 'function' ||
+          typeof global.VulixContextChat?.syncActiveScope !== 'function') {
+        return english ? 'Advisor is unavailable in this workspace.' : 'このワークスペースでは Advisor を利用できません。';
+      }
+      if (!global.VulixAppShell?.getActiveScanId?.()) return english ? 'Select a Scan with saved evidence.' : '保存済み証跡のある Scan を選択してください。';
+      return '';
+    }
+
+    async function attachToAdvisor() {
+      if (destroyed || !active || attachingAdvisor) return;
+      const reason = advisorReason();
+      if (reason) { advisorHint.textContent = reason; return; }
+      const advisor = global.VulixContextChat;
+      const scan = global.VulixAppShell.getActiveScanId();
+      const assessment = global.VulixWorkspace?.getActiveAssessmentId?.() || 'default';
+      advisor.syncActiveScope(assessment, scan);
+      attachingAdvisor = true;
+      const started = generation;
+      updateButtons();
+      try {
+        // 旧画面と同じ保存済み文脈・scope 検査。画面像や入力値・認証情報は渡さない。
+        const attached = await advisor.attachPageUrl(String(navUrlInput.value || '').slice(0, 4096), {
+          assessmentId: assessment, scanId: scan,
+          isCurrent: () => !destroyed && active && started === generation &&
+            global.VulixAppShell?.getActiveScanId?.() === scan &&
+            (global.VulixWorkspace?.getActiveAssessmentId?.() || 'default') === assessment,
+        });
+        if (destroyed || started !== generation) return;
+        advisorHint.textContent = attached
+          ? (english ? 'Saved evidence attached to Advisor.' : '保存済み証跡を Advisor に添付しました。')
+          : (english ? 'Could not attach saved evidence. See Advisor for the reason.' : '保存済み証跡を添付できませんでした。Advisor の理由表示を確認してください。');
+      } catch (_) {
+        if (!destroyed && started === generation) advisorHint.textContent = english
+          ? 'Could not attach saved evidence to Advisor.' : '保存済み証跡を Advisor に添付できませんでした。';
+      } finally {
+        attachingAdvisor = false;
+        if (!destroyed) advisorBtn.setAttribute('aria-disabled', advisorReason() ? 'true' : 'false');
+      }
     }
 
     function renderUrls(urls) {
@@ -743,6 +805,7 @@
     stopBtn.addEventListener('click', () => { stopCrawl(); });
     refreshBtn.addEventListener('click', () => { runAction('状態を取得中…', refreshStatus); });
     importBtn.addEventListener('click', () => { importUrls(); });
+    advisorBtn.addEventListener('click', attachToAdvisor);
 
     navBtn.addEventListener('click', () => {
       const target = (navUrlInput.value || '').trim();

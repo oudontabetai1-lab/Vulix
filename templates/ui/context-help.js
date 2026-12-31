@@ -745,7 +745,7 @@
     const belowSpace = viewportHeight - anchor.bottom - 6;
     let top;
     if (belowSpace < box.height && anchor.top - box.height - 6 >= margin) {
-      top = anchor.top - box.height - 6;
+      top = Math.min(anchor.top - box.height - 6, viewportHeight - box.height - margin);
     } else {
       top = Math.min(anchor.bottom + 6, viewportHeight - box.height - margin);
     }

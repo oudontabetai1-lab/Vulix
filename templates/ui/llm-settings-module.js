@@ -111,6 +111,19 @@
     const api = options.api.createScope(); // This module owns an isolated cancellation scope.
     const ui = make();
     let gone = false, generation = 0, busy = false, data = null, loadSerial = 0;
+    const runningActions = new WeakSet();
+    let savedControls = null;
+    const setActionRunning = (control, running) => {
+      if (running) runningActions.add(control); else runningActions.delete(control);
+      if (!gone) control.disabled = busy || runningActions.has(control) || (savedControls?.get(control) ?? false);
+    };
+    const lockForSave = () => {
+      ui.root.querySelectorAll('input, select, textarea, button').forEach((control) => {
+        // 接続操作の一時的な無効化を、保存後に戻す固定状態へ混ぜない。
+        if (!savedControls.has(control)) savedControls.set(control, control.disabled && !runningActions.has(control));
+        control.disabled = true;
+      });
+    };
     const cleanup = () => { gone = true; generation++; api.cancelAll('LLM settings view left'); ui.root.querySelectorAll('[data-secret]').forEach((x) => { x.value = ''; }); };
     const alive = (g) => !gone && g === generation;
     const setStatus = (text, error = false) => { if (gone) return; ui.status.textContent = text; ui.status.className = error ? 'ui-status error' : 'ui-status'; ui.status.setAttribute('role', error ? 'alert' : 'status'); };
@@ -133,7 +146,11 @@
       setStatus('確認画面を開けません。画面を読み直して再実行してください。', true); return null;
     };
     async function checkedSave(path, method, payload, trigger, onSuccess, forceConfirm = false) {
-      if (busy) return; busy = true; const g = generation; if (trigger) trigger.disabled = true;
+      if (busy) return; busy = true; const g = generation;
+      savedControls = new Map();
+      const triggerText = trigger?.textContent;
+      lockForSave();
+      setStatus('保存中…');
       try {
         const checked = await request(method, path, { ...payload, check: true });
         if (!alive(g)) return;
@@ -149,7 +166,15 @@
         setStatus('保存しました'); await onSuccess?.(saved.data);
       } catch (_) {
         if (alive(g)) setStatus('サーバーに接続できません。serve の状態を確認してください。', true);
-      } finally { busy = false; if (alive(g) && trigger) trigger.disabled = false; }
+      } finally {
+        busy = false;
+        if (alive(g)) {
+          savedControls.forEach((disabled, control) => { if (control.isConnected) control.disabled = disabled || runningActions.has(control); });
+          const focusTarget = trigger?.isConnected ? trigger : [...ui.root.querySelectorAll('button')].find((button) => button.textContent === triggerText);
+          (focusTarget || ui.panels.connections.querySelector('button'))?.focus();
+        }
+        savedControls = null;
+      }
     }
     function renderConnections() {
       const panel = ui.panels.connections;
@@ -223,7 +248,7 @@
       const inputLimit = field(doc, details, '入力上限（見積 token・空欄は従来どおり）', c?.input_limit ?? '', 'number', { min: 1, step: 1 });
       const retryKinds = [['rate_limit', '429 レート制限の再試行'], ['server_error', '5xx・過負荷の再試行'], ['connection_error', '接続・タイムアウトの再試行']];
       const retryInputs = retryKinds.map(([key, label]) => [key, field(doc, details, label, c?.retry_limits?.[key] ?? '', 'number', { min: 0, max: 10, step: 1 })]);
-      details.appendChild(element(doc, 'p', '空欄の種類どうしの再試行合計を、合計の再試行回数と比べます。Agent では合計回数だけが効きます。入力上限は確認済み context window を広げません。Agent の画像は固定 token 見積りで数え、未知の型は送信しません。', 'ui-note'));
+      details.appendChild(element(doc, 'p', '空欄の種類どうしの再試行合計を、合計の再試行回数と比べます。Agent にも種類別の再試行回数が適用されます。入力上限は確認済み context window を広げません。Agent の画像は固定 token 見積りで数え、未知の型は送信しません。', 'ui-note'));
       const maxOutput = field(doc, details, '最大出力 token', c?.max_output ?? '', 'number', { min: 1, step: 1 });
       const concurrency = field(doc, details, '同時実行', c?.concurrency ?? '', 'number', { min: 1, max: 64, step: 1 });
       const rpm = field(doc, details, 'RPM', c?.rpm ?? '', 'number', { min: 0, step: 1 });
@@ -262,13 +287,13 @@
         if (clearHdr.checked || Object.keys(parsedHeaders).length) payload.headers = parsedHeaders;
         if (c) payload.revision = c.revision;
         const path = c ? `/connections/${encodeURIComponent(c.id)}` : '/connections';
-        await checkedSave(path, c ? 'PUT' : 'POST', payload, save, async () => { key.value = ''; hdrs.value = ''; form.remove(); await load(); });
+        await checkedSave(path, c ? 'PUT' : 'POST', payload, save, async () => { if (await load()) { key.value = ''; hdrs.value = ''; form.remove(); } });
       });
       actions.append(save, cancel); form.appendChild(actions); p.prepend(form); name.focus();
     }
     async function action(c, kind, button) {
       const g = generation; if (button.disabled || busy) return;
-      button.disabled = true;
+      setActionRunning(button, true);
       try {
         if (kind === 'infer' && await confirmWarnings([], button, true, ['固定文を送信します。利用量と費用が発生します。']) === null) return;
         if (!alive(g)) return;
@@ -310,20 +335,26 @@
           manual.addEventListener('input', updateCapabilities);
           manual.addEventListener('change', updateCapabilities); updateCapabilities();
           const saveCaps = element(doc, 'button', '能力を保存', 'history-btn'); saveCaps.type = 'button'; saveCaps.addEventListener('click', async () => {
-            if (saveCaps.disabled) return; const at = generation; saveCaps.disabled = true;
-            const values = {}; Object.entries(entries).forEach(([key, x]) => { values[key] = { state: x.state.value }; if (x.value && x.state.value === 'supported') values[key].value = x.value.value === '' ? null : Number(x.value.value); });
-            const saved = await request('POST', `/connections/${encodeURIComponent(c.id)}/capabilities`, { revision: currentConnection(c).revision || 0, model: manual.value, capabilities: values });
-            if (!alive(at)) return; saveCaps.disabled = false;
-            if (!saved.ok) setStatus(err(saved, '能力を保存できません'), true); else { setStatus('能力を保存しました'); await load(); }
+            if (saveCaps.disabled || busy) return;
+            const at = generation; setActionRunning(saveCaps, true);
+            try {
+              const values = {}; Object.entries(entries).forEach(([key, x]) => { values[key] = { state: x.state.value }; if (x.value && x.state.value === 'supported') values[key].value = x.value.value === '' ? null : Number(x.value.value); });
+              const saved = await request('POST', `/connections/${encodeURIComponent(c.id)}/capabilities`, { revision: currentConnection(c).revision || 0, model: manual.value, capabilities: values });
+              if (!alive(at)) return;
+              if (!saved.ok) setStatus(err(saved, '能力を保存できません'), true); else { setStatus('能力を保存しました'); await load(); }
+            } catch (_) {
+              if (alive(at)) setStatus('能力を保存できません。サーバーとの接続を確認してください。', true);
+            } finally { setActionRunning(saveCaps, false); }
           }); caps.appendChild(saveCaps); box.appendChild(caps);
           ui.panels.connections.prepend(box);
+          if (busy) lockForSave();
         }
         await load({ connectionsOnly: true, quiet: true });
         if (!alive(g)) return;
         if (!res.ok || result.ok === false) setStatus('一覧を取得できませんでした。宛先・認証・許可する操作を確認するか、モデル名を手入力してください。', true);
         else setStatus(`${words(kind)} 完了: ${words(result.status, '成功')}${result.latency_ms == null ? '' : ` · ${result.latency_ms} ms`}`);
       } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。serve の状態を確認して再実行してください。', true); }
-      finally { if (alive(g)) button.disabled = false; }
+      finally { setActionRunning(button, false); }
     }
     function currentConnection(c) {
       return (data?.connections || []).find((item) => item.id === c.id && item.source === c.source) || c;
@@ -338,7 +369,7 @@
       const save = element(doc, 'button', '複製を保存', 'history-btn primary'); save.type = 'button';
       save.addEventListener('click', () => checkedSave(`/connections/${encodeURIComponent(c.id)}/duplicate`, 'POST',
         { id: id.value.trim(), name: name.value, copy_secret: copy.checked }, save,
-        async () => { form.remove(); await load(); }));
+        async () => { if (await load()) form.remove(); }));
       const cancel = element(doc, 'button', '閉じる', 'history-btn'); cancel.type = 'button'; cancel.addEventListener('click', () => form.remove());
       form.append(save, cancel); ui.panels.connections.prepend(form); id.focus();
     }
@@ -426,8 +457,8 @@
     async function load(settings = {}) {
       if (gone) return; const g = generation, requestId = ++loadSerial; if (!settings.quiet) setStatus('LLM 設定を読み込み中…');
       const res = await request('GET', '', null); if (!alive(g) || requestId !== loadSerial) return;
-      if (!res.ok) { setStatus(err(res, 'LLM 設定を読み込めません'), true); return; }
-      data = res.data || {}; renderConnections(); if (!settings.connectionsOnly) { renderRoles(); renderLimits(); } if (!settings.quiet) setStatus('LLM 設定を読み込みました');
+      if (!res.ok) { setStatus(err(res, 'LLM 設定を読み込めません'), true); return false; }
+      data = res.data || {}; renderConnections(); if (!settings.connectionsOnly) { renderRoles(); renderLimits(); } if (busy) lockForSave(); if (!settings.quiet) setStatus('LLM 設定を読み込みました'); return true;
     }
     ui.root.appendChild(element(doc, 'p', 'API キーと追加ヘッダの秘密値は読み戻さず、入力欄は常に空です。保存済みの秘密は空欄の保存で維持されます。', 'ui-note'));
     options.container.appendChild(ui.root); load();

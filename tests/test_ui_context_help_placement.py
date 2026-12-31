@@ -961,3 +961,18 @@ def test_context_help_tooltip_is_hoverable_wcag_1_4_13(ui_harness: UIHarness):
         page.close()
 
 
+
+
+def test_help_reposition_stays_visible_when_anchor_moves_below_viewport(ui_harness: UIHarness):
+    require_browser()
+    page = ui_harness.new_page(**STANDARD_VIEWPORTS[1280])
+    _open_route(page, ui_harness.server_url, "#/portal", "#summarySurface")
+    trigger = page.locator('[data-context-help-id="portal.scan_id"]')
+    trigger.click()
+    popover = page.locator('aside.context-help-popover[role="dialog"]')
+    popover.wait_for(state="visible")
+    trigger.evaluate("el => { el.getBoundingClientRect = () => ({top: innerHeight + 1000, bottom: innerHeight + 1020, left: 100, right: 120, width: 20, height: 20}); }")
+    page.evaluate("() => window.dispatchEvent(new Event('resize'))")
+    page.wait_for_timeout(100)
+    box = popover.bounding_box()
+    assert box and box['y'] >= 0 and box['y'] + box['height'] <= page.evaluate('innerHeight')

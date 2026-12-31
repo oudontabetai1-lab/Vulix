@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from functools import cached_property
+from types import SimpleNamespace
 from typing import Any, Mapping
 
 import httpx
@@ -1117,15 +1118,27 @@ def note(pg: Any, entry: str) -> None:
         wave_errors.append(entry)
 
 
-def _retry_delay(bound: Bind, exc: Exception, attempt: int) -> float | None:
+def _retry_delay(bound: Bind, exc: Exception, attempt: int, call: Any, counts: dict[str, int]) -> float | None:
     """一時的な失敗なら次の試行までの秒数、再試行しないなら None。分類は ``llm_client`` と同じ。"""
     from . import llm_client  # llm_client はこのモジュールを読むので、呼ぶときに読む
 
     if bound.denied or bound.redirect_status or not bound.sent:
         return None
     # 応答があれば HTTP の状態で、無ければ例外で判定する（SDK は読み取りの失敗も 502 にする）。
-    if not llm_client.is_retryable(exc if bound.response is None else bound.response.status_code):
+    failure = exc if bound.response is None else bound.response.status_code
+    if bound.response is None and call.retry_limits:
+        # SDK が包んだ実際の通信例外を使う。合成された 502 を接続障害に読み替えない。
+        cause, seen = exc, set()
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            if llm_client.retry_kind(cause) == "connection_error":
+                failure = cause
+                break
+            cause = cause.__cause__ if cause.__cause__ is not None else (
+                None if cause.__suppress_context__ else cause.__context__)
+    if not (llm_client.retryable_for(call, failure) and llm_client.retry_allowed(call, failure, attempt, counts)):
         return None
+    llm_client.record_retry(call, failure, counts)
     after = llm_client._retry_after_seconds(bound.response)
     return llm_client.backoff_seconds(attempt) if after is None else after
 
@@ -1144,16 +1157,18 @@ def connection_semaphore(connection_id: str, revision: int, limit: int) -> async
 
 def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
                 policy: llm_privacy.LLMPrivacyPolicy, max_retries: int = 0,
+                retry_limits: Mapping[str, int] | None = None,
                 concurrency: int | None = None, budget_owner=None,
                 context_call=None, context_owner=None) -> Any:
     """browser-use のモデルの呼び出しを bind の中で行う。
 
-    ``ainvoke`` / ``invoke`` は一時的な失敗を ``max_retries`` 回まで試し直す（試行ごとに bind する）。
+    ``ainvoke`` / ``invoke`` は通常経路と同じ種類別・未指定種別の共有上限で試し直す（試行ごとに bind する）。
     逐次の呼び出しは試し直さない。一度拒否されたら、以後は SDK を呼ばずに同じ
     :class:`LLMDenied` を返す。
     """
     operation = "POST /api/chat" if spec.provider == "ollama" else INFERENCE[spec.provider]
     state = {"denied": ""}
+    retry_call = SimpleNamespace(max_retries=max_retries, retry_limits=dict(retry_limits or {}))
 
     def _input(args, kwargs):
         if context_call is None or getattr(context_call, "input_limit", None) is None:
@@ -1208,6 +1223,7 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
     def _wrap_async(original):
         async def call(*args, **kwargs):
             _input(args, kwargs)
+            retry_counts: dict[str, int] = {}
             for attempt in itertools.count():
                 _check()
                 sem = _sem()
@@ -1222,7 +1238,7 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
                                     budget_owner.note_usage(response)
                                 return response
                         except Exception as exc:
-                            delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
+                            delay = _retry_delay(bound, exc, attempt, retry_call, retry_counts)
                             if delay is None:
                                 raise
                         finally:
@@ -1254,13 +1270,14 @@ def guard_model(llm: Any, spec: ConnectionSpec, *, role: str,
             _input(args, kwargs)
             if budget_owner is not None and budget_owner.limited:
                 raise LLMDenied("budget")
+            retry_counts: dict[str, int] = {}
             for attempt in itertools.count():
                 _check()
                 with _bind() as bound:
                     try:
                         return original(*args, **kwargs)
                     except Exception as exc:
-                        delay = _retry_delay(bound, exc, attempt) if attempt < max_retries else None
+                        delay = _retry_delay(bound, exc, attempt, retry_call, retry_counts)
                         if delay is None:
                             raise
                     finally:

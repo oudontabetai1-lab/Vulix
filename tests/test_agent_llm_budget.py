@@ -25,7 +25,7 @@ pytestmark = pytest.mark.usefixtures("loopback_only")
 
 @pytest.fixture
 def server(monkeypatch):
-    state = SimpleNamespace(sent=[], fail=0, usage=True, delay=0, content="ok", provider="openai")
+    state = SimpleNamespace(sent=[], fail=0, statuses=[], usage=True, delay=0, content="ok", provider="openai")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -35,9 +35,12 @@ def server(monkeypatch):
             import time
             state.sent.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
             time.sleep(state.delay)
-            status = 429 if state.fail else 200
+            status = state.statuses.pop(0) if state.statuses else (429 if state.fail else 200)
             state.fail = max(0, state.fail - 1)
-            if status == 429:
+            if status == 0:
+                self.close_connection = True
+                return
+            if status >= 400:
                 data = {"error": {"type": "rate_limit_error", "message": "busy"}}
             elif self.path.endswith("messages"):
                 data = {"id": "m", "type": "message", "role": "assistant", "model": "m",
@@ -129,11 +132,59 @@ async def test_input_ceiling_covers_agent_helpers_and_library_retries(server, tm
 @pytest.mark.asyncio
 async def test_input_ceiling_unset_keeps_sdk_and_agent_total_retries(server):
     conn = LLMConnection(id="legacy", provider="openai", raw_provider="openai", base_url=server.base,
-                         model="m", api_key_env="", retry_limits={"rate_limit": 0})
+                         model="m", api_key_env="")
     _scanner, _owner, model = make(server, tokens=None, conn=conn)
     server.fail = 1
     await model.ainvoke(MESSAGES)
     assert len(server.sent) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("provider", ["openai", "claude", "ollama"])
+@pytest.mark.parametrize("kind,status", [("rate_limit", 429), ("server_error", 501)])
+@pytest.mark.parametrize("limit", [0, 2])
+async def test_agent_category_retries_settle_each_sdk_send(server, provider, kind, status, limit):
+    conn = LLMConnection(id="limited", provider=provider, raw_provider=provider, base_url=server.base,
+                         model="m", api_key_env="", retry_limits={kind: limit})
+    scanner, owner, model = make(server, provider=provider, conn=conn)
+    server.statuses = [status] * (limit + 1)
+    snapshots = []
+    scanner.scan_budget_state.on_change = lambda: snapshots.append(scanner.scan_budget_state.snapshot())
+    with pytest.raises(Exception):
+        await model.ainvoke(MESSAGES)
+    assert len(server.sent) == limit + 1
+    usage = scanner.scan_budget_state.snapshot()
+    assert usage["requests"] == limit + 1 and usage["pending"]["requests"] == 0
+    assert [row["pending"]["requests"] for row in snapshots] == [1, 0] * (limit + 1)
+    assert not scanner.scan_budget_state.ledger.active
+
+
+@pytest.mark.asyncio
+async def test_saved_agent_category_retries_without_budget_owner(server):
+    conn = LLMConnection(id="saved", provider="openai", raw_provider="openai_compatible", base_url=server.base,
+                         model="m", api_key_env="", auth_type="none", allow_private=True,
+                         allowed_ops=("POST /chat/completions",),
+                         max_retries=0, retry_limits={"rate_limit": 1})
+    model = _build_llm("openai_compatible", "m", server.base, saved_connection=conn,
+                       secret_store=llm_gate.RuntimeSecretStore(), max_retries=0)
+    server.fail = 1
+    await model.ainvoke(MESSAGES)
+    assert len(server.sent) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", [0, 2])
+async def test_agent_connection_retry_uses_actual_sdk_cause(server, limit):
+    conn = LLMConnection(id="limited", provider="openai", raw_provider="openai", base_url=server.base,
+                         model="m", api_key_env="", retry_limits={"connection_error": limit, "server_error": 0})
+    scanner, owner, model = make(server, conn=conn)
+    server.statuses = [0] * (limit + 1)
+    with pytest.raises(Exception):
+        await model.ainvoke(MESSAGES)
+    assert len(server.sent) == limit + 1
+    usage = scanner.scan_budget_state.snapshot()
+    assert usage["requests"] == limit + 1 and usage["pending"]["requests"] == 0
+    assert not scanner.scan_budget_state.ledger.active
 
 
 @pytest.mark.asyncio
@@ -451,3 +502,18 @@ async def test_real_agent_loop_exhausts_failures_without_sending(server, tmp_pat
     await asyncio.wait_for(agent.run(max_steps=20), 10)
     assert len(attempts) == agent.state.consecutive_failures == 3
     assert server.sent == [] and scanner.llm_input_block_gaps
+
+
+@pytest.mark.asyncio
+async def test_agent_timeout_retries_explicit_sdk_cause(server):
+    conn = LLMConnection(id="limited", provider="openai", raw_provider="openai", base_url=server.base,
+                         model="m", api_key_env="", retry_limits={"connection_error": 1, "server_error": 0})
+    scanner, owner, model = make(server, conn=conn)
+    server.delay = .05
+    model = _build_llm("openai", "m", server.base, base_url=server.base, timeout=.005,
+                       llm_send_policy="external_explicit", allow_external_llm=True,
+                       api_key_override="test-key", budget_owner=owner, max_retries=0)
+    with pytest.raises(Exception):
+        await model.ainvoke(MESSAGES)
+    assert len(server.sent) == 2
+    assert scanner.scan_budget_state.snapshot()["pending"]["requests"] == 0

@@ -16,7 +16,7 @@ LLM 接続の入力上限 `input_limit` と種類別再試行 `retry_limits` は
 接続の優先順位と revision は既存の接続設定と同じで、要求/CLI > env > YAML > 保存 > 内蔵です。
 未指定なら既存の入力判定・再試行を維持し、解除は `null` です。
 `input_limit` は確認済み context window を拡張しません。Agent は文字入力のみ見積もり、
-画像は固定 token 見積りを加算し、未知の型は理由付きで拒否します。Agent の種類別 retry は未対応で、合計回数のみ有効です。
+画像は固定 token 見積りを加算し、未知の型は理由付きで拒否します。Agent の種類別 retry も通常経路と同じ判定・回数バケットを使います。未指定種別は `max_retries` を共有し、指定種別は独立に数えます。種類別未指定時は従来どおりです。
 
 serve のサーバー設定には NVD / OSV / endoflife.date の個別接続テストがあります。
 `POST /api/v1/settings/server/test/{nvd|osv|eol}` は保存済み・運用者指定の宛先を使い、

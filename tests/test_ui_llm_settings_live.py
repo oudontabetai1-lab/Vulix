@@ -54,7 +54,7 @@ def test_input_ceiling_and_category_retry_form(live, width):
     editor.get_by_label('429 レート制限の再試行', exact=True).fill('0')
     editor.get_by_label('5xx・過負荷の再試行', exact=True).fill('3')
     editor.get_by_label('接続・タイムアウトの再試行', exact=True).fill('1')
-    expect(editor.get_by_text('Agent では合計回数だけが効きます。', exact=False)).to_be_visible()
+    expect(editor.get_by_text('Agent にも種類別の再試行回数が適用されます。', exact=False)).to_be_visible()
     assert not page.evaluate('document.documentElement.scrollWidth > innerWidth')
     with rerender(card.get_by_role('button', name='編集', exact=True)), page.expect_response(lambda r: r.url.endswith('/connections/demo') and r.request.method == 'PUT' and not r.request.post_data_json.get('check')):
         editor.get_by_role('button', name='保存', exact=True).focus()
@@ -706,3 +706,230 @@ def test_seven_capabilities_keep_source_and_timestamp(live):
     assert caps['vision']['state'] == 'supported'
     assert caps['vision']['source'] == 'user'
     assert caps['vision']['updated_at']
+
+
+@pytest.mark.parametrize('area', ['roles', 'limits', 'connection', 'duplicate'])
+@pytest.mark.parametrize('failure', ['none', 'save', 'reload'])
+def test_save_blocks_inputs_until_reload_and_restores_on_failure(live, area, failure):
+    _, page, card, path, _, _ = live
+    if area == 'roles':
+        tab(card, 'モデルと役割')
+        card.get_by_label('計画 の予備接続を個別指定', exact=True).check()
+        field = card.get_by_label('計画 の予備接続', exact=True)
+        value, later, label, endpoint = '', 'demo', '役割を保存', '/roles'
+    elif area == 'limits':
+        tab(card, '上限と切り替え')
+        field = card.get_by_label('検査全体の token 上限（空欄で上限なし）', exact=True)
+        value, later, label, endpoint = '100', '50', '上限を保存', '/limits'
+    elif area == 'connection':
+        card.get_by_role('button', name='編集', exact=True).click()
+        field = card.get_by_label('名前', exact=True)
+        value, later, label, endpoint = 'Updated demo', 'Later demo', '保存', '/connections/demo'
+    else:
+        card.get_by_role('button', name='複製', exact=True).click()
+        field = card.get_by_label('複製後の ID', exact=True)
+        value, later, label, endpoint = 'demo-copy', '', '複製を保存', '/connections/demo/duplicate'
+    field.fill(value)
+    save = card.get_by_role('button', name=label, exact=True)
+    disabled_before = card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)')
+    held = []
+    def reload(route):
+        if not held: held.append(route)
+        else: route.continue_()
+    page.route('**/api/v1/settings/llm', reload)
+    if failure == 'save':
+        def reject(route):
+            if route.request.post_data_json.get('check'): route.continue_()
+            else: route.fulfill(status=500, content_type='application/json', body='{"error":"save failed"}')
+        page.route('**/api/v1/settings/llm' + endpoint, reject)
+    save.click()
+    if area == 'duplicate': page.get_by_role('button', name='続ける', exact=True).click()
+    if failure != 'save':
+        for _ in range(100):
+            if held: break
+            page.wait_for_timeout(20)
+        assert held
+        expect(field).to_be_disabled()
+        expect(save).to_be_disabled()
+        if failure == 'reload': held[0].fulfill(status=500, content_type='application/json', body='{"error":"reload failed"}')
+        else: held[0].continue_()
+    if failure != 'none':
+        expect(card.locator('.ui-status').first).to_contain_text('failed')
+        expect(field).to_be_enabled()
+        expect(field).to_have_value(value)
+        expect(save).to_be_enabled()
+        expect(save).to_be_focused()
+        assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == disabled_before
+    elif area in {'connection', 'duplicate'}:
+        expect(card.locator('.llm-connection-editor')).to_have_count(0)
+    else:
+        expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+        expect(save).to_be_enabled()
+        expect(save).to_be_focused()
+        field.fill(later)
+        with page.expect_response(lambda r: r.url.endswith(endpoint) and r.request.method == 'POST' and not r.request.post_data_json.get('check')):
+            save.click()
+        expect(card.locator('.ui-status').first).to_have_text('LLM 設定を読み込みました')
+        stored = json.loads(path.read_text())['llm']
+        if area == 'roles': assert stored['role_fallbacks'] == {'planner': ['demo']}
+        else: assert stored['budget']['tokens'] == 50
+
+
+@pytest.mark.parametrize('first', ['probe', 'save'])
+def test_overlapping_probe_and_failed_save_release_only_their_own_lock(live, first):
+    _, page, card, _, _, _ = live
+    probe = card.locator('article').filter(has_text='Local demo').get_by_role('button', name='接続テスト', exact=True, include_hidden=True)
+    held_probe, held_save = [], []
+    page.route('**/api/v1/settings/llm/connections/demo/test', lambda route: held_probe.append(route))
+    page.route('**/api/v1/settings/llm/roles', lambda route: held_save.append(route))
+    probe.click()
+    expect(probe).to_be_disabled()
+    tab(card, 'モデルと役割')
+    save = card.get_by_role('button', name='役割を保存', exact=True)
+    before = card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)')
+    save.click()
+    for _ in range(100):
+        if held_probe and held_save: break
+        page.wait_for_timeout(20)
+    assert held_probe and held_save
+    assert held_save[0].request.post_data_json['check'] is True
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.every(node => node.disabled)')
+    routes = {'probe': held_probe[0], 'save': held_save[0]}
+    status = card.locator('.ui-status').first
+    routes[first].fulfill(status=500, content_type='application/json', body=json.dumps({'error': first + ' failed'}))
+    expect(status).to_contain_text(first + ' failed')
+    if first == 'probe':
+        # Finishing the probe must not release the still-pending save lock.
+        assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.every(node => node.disabled)')
+    else:
+        expect(save).to_be_enabled()
+        expect(save).to_be_focused()
+        expect(probe).to_be_disabled()
+        assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == before
+    second = 'save' if first == 'probe' else 'probe'
+    routes[second].fulfill(status=500, content_type='application/json', body=json.dumps({'error': second + ' failed'}))
+    expect(status).to_contain_text(second + ' failed')
+    expect(save).to_be_enabled()
+    expect(probe).to_be_enabled()
+    # Fixed controls retain their original state; only the finished probe changes.
+    expected = before.copy()
+    probe_index = probe.evaluate('(node) => [...document.querySelectorAll("#llmSettingsCard input, #llmSettingsCard select, #llmSettingsCard textarea, #llmSettingsCard button")].indexOf(node)')
+    expected[probe_index] = False
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == expected
+    save.click()
+    expect(save).to_be_disabled()
+    for _ in range(100):
+        if len(held_save) == 2: break
+        page.wait_for_timeout(20)
+    assert len(held_save) == 2
+    held_save[1].fulfill(status=500, content_type='application/json', body='{"error":"save retry failed"}')
+    expect(save).to_be_enabled()
+    tab(card, '接続')
+    probe.click()
+    for _ in range(100):
+        if len(held_probe) == 2: break
+        page.wait_for_timeout(20)
+    assert len(held_probe) == 2
+    held_probe[1].fulfill(status=500, content_type='application/json', body='{"error":"probe retry failed"}')
+    expect(probe).to_be_enabled()
+
+
+def test_probe_refresh_preserves_pending_save_lock_on_new_controls(live):
+    _, page, card, _, _, _ = live
+    probe = card.locator('article').filter(has_text='Local demo').get_by_role('button', name='接続テスト', exact=True, include_hidden=True)
+    held_probe, held_save = [], []
+    page.route('**/api/v1/settings/llm/connections/demo/test', lambda route: held_probe.append(route))
+    page.route('**/api/v1/settings/llm/roles', lambda route: held_save.append(route))
+    probe.click()
+    tab(card, 'モデルと役割')
+    save = card.get_by_role('button', name='役割を保存', exact=True)
+    before = card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)')
+    probe_index = probe.evaluate('(node) => [...document.querySelectorAll("#llmSettingsCard input, #llmSettingsCard select, #llmSettingsCard textarea, #llmSettingsCard button")].indexOf(node)')
+    before[probe_index] = False
+    save.click()
+    for _ in range(100):
+        if held_probe and held_save: break
+        page.wait_for_timeout(20)
+    assert held_probe and held_save
+    held_probe[0].fulfill(status=200, content_type='application/json', body='{"ok":true,"status":"connected"}')
+    expect(card.locator('.ui-status').first).to_contain_text('接続テスト 完了')
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.every(node => node.disabled)')
+    held_save[0].fulfill(status=500, content_type='application/json', body='{"error":"save failed"}')
+    expect(save).to_be_enabled()
+    expect(save).to_be_focused()
+    assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == before
+    tab(card, '接続')
+    expect(probe).to_be_enabled()
+
+
+def test_model_list_controls_added_during_save_remain_locked(live):
+    _,page,card,_,_,_=live
+    held_models,held_save,held_get=[],[],[]
+    page.route('**/api/v1/settings/llm/connections/demo/models',lambda route:held_models.append(route))
+    page.route('**/api/v1/settings/llm/roles',lambda route:held_save.append(route))
+    page.route('**/api/v1/settings/llm',lambda route:held_get.append(route))
+    card.locator('article').filter(has_text='Local demo').get_by_role('button',name='モデル一覧',exact=True).click()
+    tab(card,'モデルと役割')
+    card.get_by_role('button',name='役割を保存',exact=True).click()
+    page.wait_for_function('() => [...document.querySelectorAll("#llmSettingsCard input, #llmSettingsCard button")].every(n=>n.disabled)')
+    assert held_models and held_save
+    held_models[0].fulfill(status=200,content_type='application/json',body=json.dumps({'ok':True,'models':['m']}))
+    page.wait_for_function('() => document.querySelector("#llmSettingsCard .llm-model-result input")!==null')
+    for _ in range(100):
+        if held_get: break
+        page.wait_for_timeout(20)
+    assert held_get
+    states=card.locator('.llm-model-result input, .llm-model-result select, .llm-model-result button').evaluate_all('(nodes)=>nodes.map(n=>({tag:n.tagName,disabled:n.disabled}))')
+    print('NEW_MODEL_CONTROLS',states)
+    try:
+        assert all(s['disabled'] for s in states), 'New model-list controls are enabled while save and refresh are pending'
+    finally:
+        held_get[0].continue_()
+        held_save[0].fulfill(status=500,content_type='application/json',body='{"error":"save failed"}')
+
+    expect(card.get_by_role('button', name='役割を保存', exact=True)).to_be_enabled()
+    assert card.locator('.llm-model-result input, .llm-model-result select, .llm-model-result button').evaluate_all('(nodes) => nodes.every(node => !node.disabled)')
+    tab(card, '接続')
+    card.get_by_label('モデル名（一覧が空・取得失敗・未対応でも入力できます）', exact=True).fill('after-save')
+
+
+@pytest.mark.parametrize('first', ['capability', 'save'])
+def test_capability_save_completion_preserves_pending_settings_lock(live, first):
+    _,page,card,_,_,_=live
+    card.locator('article').filter(has_text='Local demo').get_by_role('button',name='モデル一覧',exact=True).click()
+    page.wait_for_selector('.llm-model-result')
+    expect(card.locator('.ui-status').first).to_contain_text('モデル一覧 完了')
+    card.locator('.llm-model-result details summary').click()
+    caps=card.get_by_role('button',name='能力を保存',exact=True,include_hidden=True)
+    held_caps,held_save=[],[]
+    page.route('**/api/v1/settings/llm/connections/demo/capabilities',lambda route:held_caps.append(route))
+    page.route('**/api/v1/settings/llm/roles',lambda route:held_save.append(route))
+    caps.click()
+    tab(card,'モデルと役割')
+    card.get_by_role('button',name='役割を保存',exact=True).click()
+    for _ in range(100):
+        if held_caps and held_save: break
+        page.wait_for_timeout(20)
+    assert held_caps and held_save
+    routes = {'capability': held_caps[0], 'save': held_save[0]}
+    routes[first].fulfill(status=500, content_type='application/json', body=json.dumps({'error': first + ' failed'}))
+    expect(card.locator('.ui-status').first).to_contain_text(first + ' failed')
+    save = card.get_by_role('button', name='役割を保存', exact=True)
+    if first == 'capability':
+        expect(caps).to_be_disabled()
+        expect(save).to_be_disabled()
+    else:
+        expect(save).to_be_enabled()
+        expect(caps).to_be_disabled()
+    second = 'save' if first == 'capability' else 'capability'
+    routes[second].fulfill(status=500, content_type='application/json', body=json.dumps({'error': second + ' failed'}))
+    expect(save).to_be_enabled()
+    expect(caps).to_be_enabled()
+    tab(card, '接続')
+    caps.click()
+    for _ in range(100):
+        if len(held_caps) == 2: break
+        page.wait_for_timeout(20)
+    assert len(held_caps) == 2
+    held_caps[1].fulfill(status=500, content_type='application/json', body='{"error":"retry failed"}')
+    expect(caps).to_be_enabled()

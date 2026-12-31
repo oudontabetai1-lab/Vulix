@@ -550,6 +550,13 @@ def retry_allowed(call: Any, failure: Any, attempt: int, counts: dict[str, int])
     return counts.get(kind, 0) < limits[kind]
 
 
+def record_retry(call: Any, failure: Any, counts: dict[str, int]) -> None:
+    """指定種別は独立、未指定種別は共通のバケットへ再試行を1回記録する。"""
+    kind = retry_kind(failure)
+    bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
+    counts[bucket] = counts.get(bucket, 0) + 1
+
+
 def build_provider_payload(
     provider: str,
     model: str,
@@ -754,9 +761,7 @@ async def run_stream_attempts(
                     bound.denied = "phase_fenced"
                 break
             attempt += 1
-            kind = retry_kind(failure)
-            bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
-            retry_counts[bucket] = retry_counts.get(bucket, 0) + 1
+            record_retry(call, failure, retry_counts)
             continue
         break
     return raw, bound, attempt, call, "", blocked
@@ -1258,6 +1263,4 @@ async def _complete_once(
             bound.denied = "phase_fenced"
             return _finish(None, "denied", attempt)
         attempt += 1
-        kind = retry_kind(failure)
-        bucket = kind if kind in (getattr(call, "retry_limits", None) or {}) else ""
-        retry_counts[bucket] = retry_counts.get(bucket, 0) + 1
+        record_retry(call, failure, retry_counts)

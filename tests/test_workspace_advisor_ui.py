@@ -171,6 +171,100 @@ def test_advisor_review_buttons_popover_and_browser_workbench_bridge():
         harness.assert_no_errors(page)
 
 
+def test_manual_crawl_advisor_attachment_uses_saved_context_only():
+    from contextlib import ExitStack
+    import json
+    import os
+    from urllib.parse import urlsplit
+    from tests.test_workspace_advisor_and_exploration import _start_counting_target_server
+
+    require_browser()
+    with ExitStack() as cleanup, UIHarness(auth_token="local-ui-fixture") as harness:
+        harness.seed_representative_scans()
+        target, target_url, target_hits = _start_counting_target_server()
+        cleanup.callback(target.server_close)
+        cleanup.callback(target.shutdown)
+        for path in harness.output_dir.rglob("*.json"):
+            text = path.read_text()
+            path.write_text(text.replace("http://store.internal.local", target_url))
+        page = harness.new_page(**STANDARD_VIEWPORTS[1280])
+        page.context.add_cookies([{"name": SESSION_COOKIE, "value": _session_value("local-ui-fixture"), "url": harness.server_url}])
+        remote = {"running": True, "streaming": True, "urls": [], "url_count": 0}
+        page.route("**/api/v1/manual-crawl/status", lambda route: route.fulfill(
+            content_type="application/json", body=json.dumps(remote)))
+        page.goto(harness.server_url + "/app#/setup?scan=20261026_100000&focus=manual-crawl")
+        panel = page.locator("#manualCrawlPanel")
+        panel.wait_for()
+        page.wait_for_function("() => !document.getElementById('manualCrawlRemoteWrap').hidden")
+        evidence = os.environ.get("WSCAN_EVIDENCE_DIR")
+        button = panel.get_by_role("button", name="Advisor へ添付（読取専用）", exact=True)
+        if evidence and button.count() == 0:
+            panel.screenshot(path=str(Path(evidence) / "manual-crawl-before.png"))
+        assert button.count() == 1
+
+        requests = []
+        page.on("request", lambda req: requests.append(req))
+        page.locator("#manualCrawlNavUrl").fill(target_url + "/search?q=test")
+        button.focus()
+        page.keyboard.press("Enter")
+        page.wait_for_function("() => document.querySelector('#ctxChatStatusRegion').textContent.includes('を添付しました')")
+        writes = [req.post_data_json for req in requests if req.method == "PUT" and req.url.endswith("/context")]
+        assert len(writes) == 1
+        assert writes[0]["item"]["kind"] == "page"
+        assert writes[0]["scan_id"] == "20261026_100000"
+        assert writes[0]["assessment_id"] == "default"
+        assert set(writes[0]["item"]) == {"kind", "item_id", "scan_id", "assessment_id"}
+        assert all(req.url.startswith(harness.server_url + "/") for req in requests)
+        assert not any(req.url.endswith("/messages") for req in requests)
+        assert target_hits == []
+        if evidence:
+            page.screenshot(path=str(Path(evidence) / "manual-crawl-after.png"))
+            (Path(evidence) / "advisor-api-trace.json").write_text(json.dumps({
+                "requests": [{"method": req.method, "path": urlsplit(req.url).path} for req in requests],
+                "context_writes": writes, "target_request_count": len(target_hits),
+                "remote_status": "mocked", "advisor_api": "real",
+            }, ensure_ascii=False, indent=2))
+        page.keyboard.press("Escape")
+
+        # 秘密付き・未保存URLは本文や認証情報を送らず、既存の理由表示に進む。
+        requests.clear()
+        page.locator("#manualCrawlNavUrl").fill("http://user:dummy-password@store.internal.local/unsaved?token=dummy-token")
+        button.focus()
+        page.keyboard.press("Space")
+        page.wait_for_function("() => document.querySelector('#ctxChatStatusRegion').textContent.includes('保存済み証跡がありません')")
+        assert not any(req.method == "PUT" and req.url.endswith("/context") for req in requests)
+        assert "dummy-password" not in " ".join(req.post_data or "" for req in requests)
+        assert "dummy-token" not in " ".join(req.url + (req.post_data or "") for req in requests)
+        assert target_hits == []
+        page.keyboard.press("Escape")
+
+        page.evaluate("() => { window.VulixContextChat = null; }")
+        button.click()
+        assert "Advisor を利用できません" in page.locator("#manualCrawlAdvisorHint").text_content()
+        remote.update(running=False, streaming=False)
+        page.locator("#manualCrawlRefreshBtn").click()
+        page.wait_for_function("() => document.getElementById('manualCrawlRemoteWrap').hidden")
+        assert "遠隔ブラウザが動いていません" in page.locator("#manualCrawlAdvisorHint").text_content()
+        if evidence:
+            panel.screenshot(path=str(Path(evidence) / "manual-crawl-unavailable.png"))
+        page.evaluate("""() => {
+            document.documentElement.lang = 'en';
+            document.getElementById('manualCrawlPanel').remove();
+            const host = document.createElement('div'); document.body.append(host);
+            window.englishManualPanel = VulixManualCrawlPanel.mount(host, {
+                api: {get:async()=>({ok:true,data:{running:false}}), post:async()=>({ok:true})},
+            });
+        }""")
+        english = page.get_by_role("button", name="Attach to Advisor (read-only)", exact=True)
+        english.focus()
+        page.keyboard.press("Enter")
+        assert english.get_attribute("aria-disabled") == "true"
+        assert english.get_attribute("aria-describedby") == "manualCrawlAdvisorHint"
+        assert "The remote browser is not running" in page.locator("#manualCrawlAdvisorHint").last.text_content()
+        page.evaluate("() => englishManualPanel.destroy()")
+        harness.assert_no_errors(page)
+
+
 def test_notification_panel_reports_remaining_and_loads_more():
     require_browser()
     import json
@@ -194,3 +288,76 @@ def test_notification_panel_reports_remaining_and_loads_more():
         titles = panel.locator("details details summary", has_text="受動アラート")
         assert titles.count() == 120
         harness.assert_no_errors(page)
+
+
+@pytest.mark.parametrize('transition', ['scan', 'deactivate', 'destroy', 'none'])
+@pytest.mark.parametrize('stage', ['status', 'catalog', 'create', 'conversation'])
+def test_pending_manual_attachment_is_cancelled(transition, stage):
+    import json
+    require_browser()
+    with UIHarness(auth_token='local-ui-fixture') as harness:
+        harness.seed_representative_scans()
+        root=harness.output_dir
+        # Two saved scans for the same site: the page identity must stay scan-bound.
+        source=json.loads((root/'20261026_100000'/'evidence.json').read_text())
+        (root/'20261026_102000'/'evidence.json').write_text(json.dumps(source))
+        page=harness.new_page(**STANDARD_VIEWPORTS[1280])
+        page.set_default_timeout(5000)
+        page.context.add_cookies([{'name':SESSION_COOKIE,'value':_session_value('local-ui-fixture'),'url':harness.server_url}])
+        page.route('**/api/v1/manual-crawl/status', lambda route: route.fulfill(
+            content_type='application/json',body=json.dumps({'running':True,'streaming':True,'urls':[]})))
+        page.goto(harness.server_url+'/app#/setup?scan=20261026_100000&focus=manual-crawl')
+        page.wait_for_function("() => !document.getElementById('manualCrawlRemoteWrap').hidden")
+        if transition in {'destroy', 'deactivate'}:
+            page.evaluate("""() => {
+                document.getElementById('manualCrawlPanel').remove();
+                const host=document.createElement('div');document.body.append(host);
+                window.reviewPanel=VulixManualCrawlPanel.mount(host,{api:new VulixApiClient.ApiClient(),
+                  getTargetUrl:()=>'', getAuthToken:()=>''});
+            }""")
+            # Use local status as in the normal panel; no remote browser runs here.
+            page.wait_for_function("() => !document.getElementById('manualCrawlRemoteWrap').hidden")
+        if stage == 'conversation':
+            response = page.request.post(harness.server_url + '/api/v1/context-chat/conversations', data={
+                'assessment_id': 'default', 'scan_id': '20261026_100000', 'attached_items': []})
+            assert response.status == 201
+        held=[]
+        def hold(route):
+            matches = route.request.method == ('POST' if stage == 'create' else 'GET')
+            if matches and not held:
+                held.append(route)
+            else:
+                route.continue_()
+        endpoint = 'conversations/*' if stage == 'conversation' else ('conversations' if stage == 'create' else stage)
+        page.route('**/api/v1/context-chat/' + endpoint + '*', hold)
+        page.evaluate("""() => {
+            const original=VulixContextChat.attachPageUrl;
+            VulixContextChat.attachPageUrl=async(...args)=> {
+                try {return await original(...args);}
+                finally {window.reviewAttachFinished=true;}
+            };
+        }""")
+        requests=[]
+        page.on('request',lambda req: requests.append(req))
+        page.locator('#manualCrawlNavUrl').fill('http://store.internal.local/search?q=test')
+        page.locator('#manualCrawlAdvisorBtn').click()
+        for _ in range(100):
+            if held: break
+            page.wait_for_timeout(20)
+        assert held
+        if transition=='scan':
+            page.evaluate("() => {location.hash='#/findings?scan=20261026_102000';}")
+            page.wait_for_function("() => VulixAppShell.getActiveScanId()==='20261026_102000'")
+        elif transition in {'destroy', 'deactivate'}:
+            page.evaluate('method => reviewPanel[method]()', transition)
+        held[0].continue_()
+        page.wait_for_function('() => window.reviewAttachFinished===true')
+        writes=[r.post_data_json for r in requests if r.method=='PUT' and r.url.endswith('/context')]
+        assert len(writes) == (1 if transition == 'none' else 0)
+        if writes: assert writes[0]['scan_id'] == '20261026_100000'
+        assert page.locator('#contextChatPanel').is_visible()
+        page.wait_for_function("() => document.getElementById('ctxChatAdvisorBanner').dataset.state !== 'loading'")
+        expected_scan = '20261026_102000' if transition == 'scan' else '20261026_100000'
+        assert page.locator('#ctxChatScanSelect').input_value() == expected_scan
+        if transition != 'none' and stage != 'create':
+            assert not [r for r in requests if r.method == 'POST' and r.url.endswith('/context-chat/conversations')]

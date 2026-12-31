@@ -84,7 +84,7 @@
 | 遠隔ブラウザでの手動巡回の開始・操作・停止 | `/monitor` 対応 (`startRemoteBrowser`, `stopManualCrawl`) | Setup (`manual-crawl-panel.js` + `VulixAppBridge`) | `manual-crawl`, `scan --manual-crawl` | `POST /api/v1/manual-crawl/start`, `POST /api/v1/manual-crawl/stop`, `GET /api/v1/manual-crawl/status`, `WS /ws` | 動作 (`tests/test_ui_manual_crawl_remote_serve.py::test_remote_browser_end_to_end`。可視ブラウザの開始 `manualCrawlStartBtn` は通し未確認) | 実際に動作 |
 | 手動巡回 URL リスト取込 | `/monitor` 対応 (`importManualCrawl`) | Setup (`manual-crawl-panel.js`) | `manual-crawl` | `POST /api/v1/manual-crawl/import` | 未確認（画面側モック: `tests/test_ui_ops_manual_crawl.py::test_manual_crawl_panel_start_stop_import_and_errors`） | 新UI実装 |
 | 遠隔ブラウザでの TOTP 入力・MFA セレクタ指定 | `/monitor` 対応 (`fillRemoteTotp`, `armMfaFieldSelection`) | Setup (`manual-crawl-panel.js`) | なし | `POST /api/v1/manual-crawl/fill-totp`, `POST /api/v1/manual-crawl/mfa-selector` | 未確認 | 新UI実装 |
-| 遠隔ブラウザの「Advisor へ添付（読取専用）」 | `/monitor` 対応 (`templates/dashboard.html`) | 未実装 | なし | `PUT /api/v1/context-chat/conversations/{conv_id}/context` | 未確認（`/monitor` iframe 経路のみ: `tests/test_workspace_advisor_ui.py::test_advisor_review_buttons_popover_and_browser_workbench_bridge`） | 旧UI実装（`/app` の `manual-crawl-panel.js` は未実装） |
+| 遠隔ブラウザの「Advisor へ添付（読取専用）」 | `/monitor` 対応 (`templates/dashboard.html`) | Setup (`manual-crawl-panel.js` → 既存 `attachPageUrl`、現在の Assessment / Scan) | なし | `PUT /api/v1/context-chat/conversations/{conv_id}/context` | 動作 (`tests/test_workspace_advisor_ui.py::test_manual_crawl_advisor_attachment_uses_saved_context_only`。遠隔状態はモック、Advisor API は実経路。対象への追加通信なし、未保存URL・秘密・利用不可理由・キーボード・英語を確認) | 実際に動作 |
 
 ---
 

@@ -104,6 +104,7 @@
     let scopes = [];
     let currentAssessmentId = 'default';
     let currentScanId = '';
+    let scopeVersion = 0;
     let catalog = null;
     let conversations = [];
     let activeConversation = null;
@@ -225,6 +226,7 @@
       assessSelect.id = 'ctxChatAssessmentSelect';
       assessSelect.className = 'ctx-chat-select';
       assessSelect.addEventListener('change', () => {
+        scopeVersion += 1;
         currentAssessmentId = assessSelect.value || 'default';
         const matchingScans = scopes.filter((s) => (s.assessment_id || 'default') === currentAssessmentId);
         if (matchingScans.length > 0 && !matchingScans.some((s) => s.scan_id === currentScanId)) {
@@ -245,6 +247,7 @@
       scanSelect.id = 'ctxChatScanSelect';
       scanSelect.className = 'ctx-chat-select';
       scanSelect.addEventListener('change', () => {
+        scopeVersion += 1;
         currentScanId = scanSelect.value || '';
         const match = scopes.find((s) => s.scan_id === currentScanId);
         if (match && match.assessment_id) {
@@ -1064,12 +1067,14 @@
       }
     }
 
-    async function ensureConversation() {
+    async function ensureConversation(isCurrent = () => true) {
+      if (!isCurrent()) return null;
       if (activeConversation && activeConversation.id) return activeConversation;
-      return createNewConversation();
+      return createNewConversation([], isCurrent);
     }
 
-    async function createNewConversation(initialItems = []) {
+    async function createNewConversation(initialItems = [], isCurrent = () => true) {
+      if (!isCurrent()) return null;
       if (!scopeClient || !currentScanId) {
         announceStatus('先にスキャンを選択してください。');
         return null;
@@ -1080,12 +1085,14 @@
         scan_id: currentScanId,
         attached_items: initialItems,
       });
-      if (originAssessment !== currentAssessmentId || originScan !== currentScanId) return null;
+      if (!isCurrent() || originAssessment !== currentAssessmentId || originScan !== currentScanId) return null;
       if (res && res.isSuccess() && res.data && res.data.conversation) {
         activeConversation = res.data.conversation;
         resolvedContext = res.data.resolved_context || null;
         const q = `assessment_id=${encodeURIComponent(currentAssessmentId)}&scan_id=${encodeURIComponent(currentScanId)}`;
+        if (!isCurrent()) return null;
         const convRes = await scopeClient.get(`/api/v1/context-chat/conversations?${q}`);
+        if (!isCurrent()) return null;
         conversations = (convRes && convRes.isSuccess() && convRes.data && Array.isArray(convRes.data.conversations))
           ? convRes.data.conversations
           : conversations;
@@ -1100,10 +1107,13 @@
       return null;
     }
 
-    async function attachItem(item) {
+    async function attachItem(item, isCurrent = () => true) {
+      if (!isCurrent()) return false;
       if (!item || !item.kind || !item.item_id) return false;
       if (!isOpen) await open();
+      if (!isCurrent()) return false;
       if (item.scan_id && item.scan_id !== currentScanId) {
+        scopeVersion += 1;
         currentScanId = item.scan_id;
         currentAssessmentId = item.assessment_id || 'default';
         activeConversation = null;
@@ -1111,8 +1121,8 @@
         renderScopeSelectors();
         await loadScopeData();
       }
-      const conv = await ensureConversation();
-      if (!conv) return false;
+      const conv = await ensureConversation(isCurrent);
+      if (!isCurrent() || !conv) return false;
       const res = await scopeClient.put(`/api/v1/context-chat/conversations/${encodeURIComponent(conv.id)}/context`, {
         assessment_id: currentAssessmentId,
         scan_id: currentScanId,
@@ -1124,6 +1134,7 @@
           scan_id: currentScanId,
         },
       });
+      if (!isCurrent()) return false;
       if (res && res.isSuccess() && res.data) {
         activeConversation = res.data.conversation;
         resolvedContext = res.data.resolved_context;
@@ -1136,8 +1147,14 @@
       return false;
     }
 
-    async function attachPageUrl(url) {
+    async function attachPageUrl(url, operation) {
+      const version = scopeVersion;
+      const isCurrent = operation ? () => scopeVersion === version &&
+        currentAssessmentId === operation.assessmentId && currentScanId === operation.scanId &&
+        operation.isCurrent() : () => true;
+      if (!isCurrent()) return false;
       await open();
+      if (!isCurrent()) return false;
       const redact = global.VulixWorkspaceModule ? global.VulixWorkspaceModule.redactWorkspaceText : String;
       const match = catalog && (catalog.pages || []).find(item => redact(item.url) === redact(url));
       if (!match) {
@@ -1145,7 +1162,7 @@
         switchTab('context');
         return false;
       }
-      return attachItem({ kind: 'page', item_id: match.item_id, scan_id: currentScanId, assessment_id: currentAssessmentId });
+      return attachItem({ kind: 'page', item_id: match.item_id, scan_id: currentScanId, assessment_id: currentAssessmentId }, isCurrent);
     }
 
     async function detachItem(kind, itemId) {
@@ -1246,6 +1263,7 @@
 
     function syncActiveScan(scanId) {
       if (scanId && scanId !== currentScanId && isOpen) {
+        scopeVersion += 1;
         currentScanId = scanId;
         activeConversation = null;
         resolvedContext = null;
@@ -1257,6 +1275,7 @@
     function syncActiveScope(nextAssessmentId, nextScanId) {
       const targetAid = nextAssessmentId || 'default';
       if (targetAid !== currentAssessmentId || (nextScanId && nextScanId !== currentScanId)) {
+        scopeVersion += 1;
         currentAssessmentId = targetAid;
         currentScanId = nextScanId || '';
         activeConversation = null;
@@ -1291,6 +1310,7 @@
     doc.addEventListener('keydown', onKeyDown);
 
     function destroy() {
+      scopeVersion += 1;
       doc.removeEventListener('keydown', onKeyDown);
       if (scopeClient && typeof scopeClient.cancelAll === 'function') {
         scopeClient.cancelAll('Context chat destroyed');
