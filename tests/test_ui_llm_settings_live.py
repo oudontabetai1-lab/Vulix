@@ -860,3 +860,76 @@ def test_probe_refresh_preserves_pending_save_lock_on_new_controls(live):
     assert card.locator('input, select, textarea, button').evaluate_all('(nodes) => nodes.map(node => node.disabled)') == before
     tab(card, '接続')
     expect(probe).to_be_enabled()
+
+
+def test_model_list_controls_added_during_save_remain_locked(live):
+    _,page,card,_,_,_=live
+    held_models,held_save,held_get=[],[],[]
+    page.route('**/api/v1/settings/llm/connections/demo/models',lambda route:held_models.append(route))
+    page.route('**/api/v1/settings/llm/roles',lambda route:held_save.append(route))
+    page.route('**/api/v1/settings/llm',lambda route:held_get.append(route))
+    card.locator('article').filter(has_text='Local demo').get_by_role('button',name='モデル一覧',exact=True).click()
+    tab(card,'モデルと役割')
+    card.get_by_role('button',name='役割を保存',exact=True).click()
+    page.wait_for_function('() => [...document.querySelectorAll("#llmSettingsCard input, #llmSettingsCard button")].every(n=>n.disabled)')
+    assert held_models and held_save
+    held_models[0].fulfill(status=200,content_type='application/json',body=json.dumps({'ok':True,'models':['m']}))
+    page.wait_for_function('() => document.querySelector("#llmSettingsCard .llm-model-result input")!==null')
+    for _ in range(100):
+        if held_get: break
+        page.wait_for_timeout(20)
+    assert held_get
+    states=card.locator('.llm-model-result input, .llm-model-result select, .llm-model-result button').evaluate_all('(nodes)=>nodes.map(n=>({tag:n.tagName,disabled:n.disabled}))')
+    print('NEW_MODEL_CONTROLS',states)
+    try:
+        assert all(s['disabled'] for s in states), 'New model-list controls are enabled while save and refresh are pending'
+    finally:
+        held_get[0].continue_()
+        held_save[0].fulfill(status=500,content_type='application/json',body='{"error":"save failed"}')
+
+    expect(card.get_by_role('button', name='役割を保存', exact=True)).to_be_enabled()
+    assert card.locator('.llm-model-result input, .llm-model-result select, .llm-model-result button').evaluate_all('(nodes) => nodes.every(node => !node.disabled)')
+    tab(card, '接続')
+    card.get_by_label('モデル名（一覧が空・取得失敗・未対応でも入力できます）', exact=True).fill('after-save')
+
+
+@pytest.mark.parametrize('first', ['capability', 'save'])
+def test_capability_save_completion_preserves_pending_settings_lock(live, first):
+    _,page,card,_,_,_=live
+    card.locator('article').filter(has_text='Local demo').get_by_role('button',name='モデル一覧',exact=True).click()
+    page.wait_for_selector('.llm-model-result')
+    expect(card.locator('.ui-status').first).to_contain_text('モデル一覧 完了')
+    card.locator('.llm-model-result details summary').click()
+    caps=card.get_by_role('button',name='能力を保存',exact=True,include_hidden=True)
+    held_caps,held_save=[],[]
+    page.route('**/api/v1/settings/llm/connections/demo/capabilities',lambda route:held_caps.append(route))
+    page.route('**/api/v1/settings/llm/roles',lambda route:held_save.append(route))
+    caps.click()
+    tab(card,'モデルと役割')
+    card.get_by_role('button',name='役割を保存',exact=True).click()
+    for _ in range(100):
+        if held_caps and held_save: break
+        page.wait_for_timeout(20)
+    assert held_caps and held_save
+    routes = {'capability': held_caps[0], 'save': held_save[0]}
+    routes[first].fulfill(status=500, content_type='application/json', body=json.dumps({'error': first + ' failed'}))
+    expect(card.locator('.ui-status').first).to_contain_text(first + ' failed')
+    save = card.get_by_role('button', name='役割を保存', exact=True)
+    if first == 'capability':
+        expect(caps).to_be_disabled()
+        expect(save).to_be_disabled()
+    else:
+        expect(save).to_be_enabled()
+        expect(caps).to_be_disabled()
+    second = 'save' if first == 'capability' else 'capability'
+    routes[second].fulfill(status=500, content_type='application/json', body=json.dumps({'error': second + ' failed'}))
+    expect(save).to_be_enabled()
+    expect(caps).to_be_enabled()
+    tab(card, '接続')
+    caps.click()
+    for _ in range(100):
+        if len(held_caps) == 2: break
+        page.wait_for_timeout(20)
+    assert len(held_caps) == 2
+    held_caps[1].fulfill(status=500, content_type='application/json', body='{"error":"retry failed"}')
+    expect(caps).to_be_enabled()

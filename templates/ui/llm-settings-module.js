@@ -113,6 +113,10 @@
     let gone = false, generation = 0, busy = false, data = null, loadSerial = 0;
     const runningActions = new WeakSet();
     let savedControls = null;
+    const setActionRunning = (control, running) => {
+      if (running) runningActions.add(control); else runningActions.delete(control);
+      if (!gone) control.disabled = busy || runningActions.has(control) || (savedControls?.get(control) ?? false);
+    };
     const lockForSave = () => {
       ui.root.querySelectorAll('input, select, textarea, button').forEach((control) => {
         // 接続操作の一時的な無効化を、保存後に戻す固定状態へ混ぜない。
@@ -289,7 +293,7 @@
     }
     async function action(c, kind, button) {
       const g = generation; if (button.disabled || busy) return;
-      runningActions.add(button); button.disabled = true;
+      setActionRunning(button, true);
       try {
         if (kind === 'infer' && await confirmWarnings([], button, true, ['固定文を送信します。利用量と費用が発生します。']) === null) return;
         if (!alive(g)) return;
@@ -331,20 +335,26 @@
           manual.addEventListener('input', updateCapabilities);
           manual.addEventListener('change', updateCapabilities); updateCapabilities();
           const saveCaps = element(doc, 'button', '能力を保存', 'history-btn'); saveCaps.type = 'button'; saveCaps.addEventListener('click', async () => {
-            if (saveCaps.disabled) return; const at = generation; saveCaps.disabled = true;
-            const values = {}; Object.entries(entries).forEach(([key, x]) => { values[key] = { state: x.state.value }; if (x.value && x.state.value === 'supported') values[key].value = x.value.value === '' ? null : Number(x.value.value); });
-            const saved = await request('POST', `/connections/${encodeURIComponent(c.id)}/capabilities`, { revision: currentConnection(c).revision || 0, model: manual.value, capabilities: values });
-            if (!alive(at)) return; saveCaps.disabled = false;
-            if (!saved.ok) setStatus(err(saved, '能力を保存できません'), true); else { setStatus('能力を保存しました'); await load(); }
+            if (saveCaps.disabled || busy) return;
+            const at = generation; setActionRunning(saveCaps, true);
+            try {
+              const values = {}; Object.entries(entries).forEach(([key, x]) => { values[key] = { state: x.state.value }; if (x.value && x.state.value === 'supported') values[key].value = x.value.value === '' ? null : Number(x.value.value); });
+              const saved = await request('POST', `/connections/${encodeURIComponent(c.id)}/capabilities`, { revision: currentConnection(c).revision || 0, model: manual.value, capabilities: values });
+              if (!alive(at)) return;
+              if (!saved.ok) setStatus(err(saved, '能力を保存できません'), true); else { setStatus('能力を保存しました'); await load(); }
+            } catch (_) {
+              if (alive(at)) setStatus('能力を保存できません。サーバーとの接続を確認してください。', true);
+            } finally { setActionRunning(saveCaps, false); }
           }); caps.appendChild(saveCaps); box.appendChild(caps);
           ui.panels.connections.prepend(box);
+          if (busy) lockForSave();
         }
         await load({ connectionsOnly: true, quiet: true });
         if (!alive(g)) return;
         if (!res.ok || result.ok === false) setStatus('一覧を取得できませんでした。宛先・認証・許可する操作を確認するか、モデル名を手入力してください。', true);
         else setStatus(`${words(kind)} 完了: ${words(result.status, '成功')}${result.latency_ms == null ? '' : ` · ${result.latency_ms} ms`}`);
       } catch (_) { if (alive(g)) setStatus('サーバーに接続できません。serve の状態を確認して再実行してください。', true); }
-      finally { runningActions.delete(button); if (alive(g)) button.disabled = busy; }
+      finally { setActionRunning(button, false); }
     }
     function currentConnection(c) {
       return (data?.connections || []).find((item) => item.id === c.id && item.source === c.source) || c;
